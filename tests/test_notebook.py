@@ -370,6 +370,42 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
     assert "Favor economy over extra comfort" in reeval_prompts[-1]
     assert "motion sensor may miss still viewers" in reeval_prompts[-1]
 
+    # Committing a future-dated calendar event + playbook must NOT trigger today's intraday revision
+    future_date = (
+        dt_util.now().date().replace(day=1)
+        if dt_util.now().month == 12
+        else dt_util.now().date()
+    )
+    future_start = f"{future_date.year + 1}-12-05T15:30:00-05:00"
+    future_end = f"{future_date.year + 1}-12-05T22:00:00-05:00"
+    before_count = len(captured_prompts)
+    future_commit = await coordinator.async_commit_briefing(
+        [{"role": "user", "content": "Save Bad Movie Night for next year."}],
+        proposed_actions=[
+            {
+                "action": "add",
+                "summary": "Bad Movie Night",
+                "description": "6 guests",
+                "playbook": "Bad Movie Night",
+                "start": future_start,
+                "end": future_end,
+                "all_day": False,
+                "spaces": ["tv_room"],
+            }
+        ],
+        proposed_note_actions=[
+            {
+                "action": "add",
+                "scope": PLAYBOOK_SCOPE,
+                "name": "Bad Movie Night",
+                "text": "Pre-warm TV Room by 15:30.",
+            }
+        ],
+    )
+    await hass.async_block_till_done()
+    assert future_commit["triggered_reeval"] is False
+    assert len(captured_prompts) == before_count
+
 
 @pytest.mark.asyncio
 async def test_playbooks_calendar_and_weather_gates_zero_waste(

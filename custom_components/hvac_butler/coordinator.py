@@ -62,7 +62,7 @@ from .heuristics import (
     build_heuristic_nightly_plan,
 )
 from .journal import HvacButlerJournal
-from .notebook_store import HOUSE_SCOPE, ButlerNotebookStore
+from .notebook_store import HOUSE_SCOPE, PLAYBOOK_SCOPE, ButlerNotebookStore
 from .prompts import (
     IntradayPlanContext,
     NightlyPlanContext,
@@ -464,23 +464,26 @@ class HvacButlerCoordinator:
         self.reschedule_calendar_boundary()
         self._notify_entities()
 
-        # Immediate re-evaluation if any standing note changed, or any committed
-        # calendar event affects today/tonight or (after 21:00) tomorrow's window.
+        # Immediate re-evaluation if standing house/space notes changed, or any
+        # committed calendar event overlaps today (or tomorrow after 21:00).
         triggered_reeval = False
-        notes_changed = any(note_counts.values())
+        standing_notes_changed = any(n.scope != PLAYBOOK_SCOPE for n in affected_notes)
         calendar_changed = any(counts.values())
-        if notes_changed or calendar_changed:
+        if standing_notes_changed or calendar_changed:
             end_of_today = now_local.replace(
                 hour=23, minute=59, second=59, microsecond=0
             )
             tomorrow_end = end_of_today + timedelta(days=1)
-            affects_today = notes_changed or any(
-                bool(ev.expand_occurrences(now_local, end_of_today)) for ev in affected
-            )
-            affects_tomorrow = notes_changed or any(
-                bool(ev.expand_occurrences(end_of_today, tomorrow_end))
+            today_affected = [
+                ev for ev in affected if ev.expand_occurrences(now_local, end_of_today)
+            ]
+            tomorrow_affected = [
+                ev
                 for ev in affected
-            )
+                if ev.expand_occurrences(end_of_today, tomorrow_end)
+            ]
+            affects_today = standing_notes_changed or bool(today_affected)
+            affects_tomorrow = standing_notes_changed or bool(tomorrow_affected)
             if now_local.hour >= NIGHTLY_PLAN_HOUR and (
                 affects_tomorrow or affects_today
             ):
@@ -488,20 +491,21 @@ class HvacButlerCoordinator:
                 self.hass.async_create_task(self.async_run_nightly_plan())
             elif affects_today:
                 triggered_reeval = True
-                if notes_changed and not calendar_changed:
-                    trigger = {
-                        "type": "notebook_updated",
-                        "summary": affected_notes[0].text[:80]
-                        if affected_notes
-                        else "Standing guidance updated",
-                    }
-                else:
+                if today_affected:
                     trigger = {
                         "type": "calendar_event",
                         "phase": "updated",
-                        "summary": affected[0].summary
-                        if affected
-                        else "Calendar updated",
+                        "summary": today_affected[0].summary,
+                    }
+                else:
+                    standing_affected = [
+                        n for n in affected_notes if n.scope != PLAYBOOK_SCOPE
+                    ]
+                    trigger = {
+                        "type": "notebook_updated",
+                        "summary": standing_affected[0].text[:80]
+                        if standing_affected
+                        else "Standing guidance updated",
                     }
                 self.hass.async_create_task(
                     self.async_run_intraday_revision(
