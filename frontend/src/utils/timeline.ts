@@ -144,6 +144,8 @@ export function formatTriggerLabel(trigger?: JournalTrigger): string {
       return 'Arm/Disarm';
     case 'manual_intraday':
       return 'Manual Check';
+    case 'notebook_updated':
+      return 'Notebook';
     default:
       return trigger.type.replace(/_/g, ' ');
   }
@@ -171,6 +173,9 @@ export function formatTriggerDetail(trigger?: JournalTrigger): string {
     const from = trigger.from || '?';
     const to = trigger.to || '?';
     return `Triggered by alarm ${from} → ${to}`;
+  }
+  if (trigger.type === 'notebook_updated') {
+    return 'Triggered by standing Notebook guidance update';
   }
   return `Triggered by ${trigger.type}`;
 }

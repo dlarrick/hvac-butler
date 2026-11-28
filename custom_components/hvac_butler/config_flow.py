@@ -17,7 +17,6 @@ from .const import (
     CONF_ALARM_ENTITY,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
-    CONF_HOUSE_NOTES,
     CONF_MAX_AI_DELTA_F,
     CONF_MAX_COOL_TEMP,
     CONF_MAX_HEAT_TEMP,
@@ -25,7 +24,6 @@ from .const import (
     CONF_MIN_HEAT_TEMP,
     CONF_OCCUPIED_SCHEDULE,
     CONF_PRESENCE_SENSORS,
-    CONF_SPACE_NOTES,
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
@@ -55,7 +53,6 @@ def _discover_hvac_fusion_spaces(hass: HomeAssistant) -> list[dict[str, Any]]:
                     CONF_UNOCCUPIED_SCHEDULE: "",
                     CONF_DEFAULT_MODE: MODE_OCCUPIED,
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "",
                 }
             )
     return discovered
@@ -93,7 +90,6 @@ class HvacButlerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_AI_TASK_ENTITY: ai_task_eid,
                     CONF_WEATHER_ENTITY: user_input.get(CONF_WEATHER_ENTITY) or "",
                     CONF_ALARM_ENTITY: user_input.get(CONF_ALARM_ENTITY) or "",
-                    CONF_HOUSE_NOTES: "",
                     CONF_MIN_HEAT_TEMP: DEFAULT_MIN_HEAT_TEMP,
                     CONF_MAX_HEAT_TEMP: DEFAULT_MAX_HEAT_TEMP,
                     CONF_MIN_COOL_TEMP: DEFAULT_MIN_COOL_TEMP,
@@ -164,7 +160,6 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             opts[CONF_AI_TASK_ENTITY] = user_input[CONF_AI_TASK_ENTITY]
             opts[CONF_WEATHER_ENTITY] = user_input.get(CONF_WEATHER_ENTITY) or ""
             opts[CONF_ALARM_ENTITY] = user_input.get(CONF_ALARM_ENTITY) or ""
-            opts[CONF_HOUSE_NOTES] = user_input.get(CONF_HOUSE_NOTES) or ""
 
             bounds = user_input.get("safety_bounds") or {}
             min_heat = float(bounds.get(CONF_MIN_HEAT_TEMP, DEFAULT_MIN_HEAT_TEMP))
@@ -198,10 +193,6 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="alarm_control_panel")
             ),
-            vol.Optional(
-                CONF_HOUSE_NOTES,
-                default=opts.get(CONF_HOUSE_NOTES, ""),
-            ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
             vol.Required("safety_bounds"): section(
                 vol.Schema(
                     {
@@ -359,7 +350,6 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                         CONF_PRESENCE_SENSORS: list(
                             user_input.get(CONF_PRESENCE_SENSORS) or []
                         ),
-                        CONF_SPACE_NOTES: user_input.get(CONF_SPACE_NOTES) or "",
                     }
                 )
                 return await self.async_step_spaces_menu()
@@ -394,9 +384,6 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                     CONF_PRESENCE_SENSORS, default=[]
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="binary_sensor", multiple=True)
-                ),
-                vol.Optional(CONF_SPACE_NOTES, default=""): selector.TextSelector(
-                    selector.TextSelectorConfig(multiline=True)
                 ),
                 vol.Optional("cancel", default=False): selector.BooleanSelector(),
             }
@@ -449,7 +436,6 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                     CONF_PRESENCE_SENSORS: list(
                         user_input.get(CONF_PRESENCE_SENSORS) or []
                     ),
-                    CONF_SPACE_NOTES: user_input.get(CONF_SPACE_NOTES) or "",
                 }
                 return await self.async_step_spaces_menu()
 
@@ -499,10 +485,6 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="binary_sensor", multiple=True)
                 ),
-                vol.Optional(
-                    CONF_SPACE_NOTES,
-                    default=current.get(CONF_SPACE_NOTES, ""),
-                ): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
                 vol.Optional("delete_space", default=False): selector.BooleanSelector(),
                 vol.Optional("cancel", default=False): selector.BooleanSelector(),
             }

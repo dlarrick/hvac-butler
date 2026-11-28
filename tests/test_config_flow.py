@@ -14,7 +14,6 @@ from custom_components.hvac_butler.const import (
     CONF_ALARM_ENTITY,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
-    CONF_HOUSE_NOTES,
     CONF_MAX_AI_DELTA_F,
     CONF_MAX_COOL_TEMP,
     CONF_MAX_HEAT_TEMP,
@@ -22,7 +21,6 @@ from custom_components.hvac_butler.const import (
     CONF_MIN_HEAT_TEMP,
     CONF_OCCUPIED_SCHEDULE,
     CONF_PRESENCE_SENSORS,
-    CONF_SPACE_NOTES,
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
@@ -103,7 +101,6 @@ async def test_options_flow_two_menu_hub(hass: HomeAssistant) -> None:
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "weather.home",
             CONF_ALARM_ENTITY: "",
-            CONF_HOUSE_NOTES: "",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.living_room_space",
@@ -111,7 +108,6 @@ async def test_options_flow_two_menu_hub(hass: HomeAssistant) -> None:
                     CONF_UNOCCUPIED_SCHEDULE: "",
                     CONF_DEFAULT_MODE: "occupied",
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "",
                 }
             ],
         },
@@ -135,7 +131,6 @@ async def test_options_flow_two_menu_hub(hass: HomeAssistant) -> None:
         {
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "weather.home",
-            CONF_HOUSE_NOTES: "3-story Victorian, dogs stay downstairs",
             "safety_bounds": {
                 CONF_MIN_HEAT_TEMP: 52.0,
                 CONF_MAX_HEAT_TEMP: 75.0,
@@ -162,7 +157,6 @@ async def test_options_flow_two_menu_hub(hass: HomeAssistant) -> None:
             CONF_UNOCCUPIED_SCHEDULE: "schedule.lr_unoccupied",
             CONF_DEFAULT_MODE: "occupied",
             CONF_PRESENCE_SENSORS: ["binary_sensor.lr_motion"],
-            CONF_SPACE_NOTES: "South-facing windows",
             "delete_space": False,
             "cancel": False,
         },
@@ -181,7 +175,6 @@ async def test_options_flow_two_menu_hub(hass: HomeAssistant) -> None:
             CONF_UNOCCUPIED_SCHEDULE: "schedule.guest_unoccupied",
             CONF_DEFAULT_MODE: MODE_UNOCCUPIED,
             CONF_PRESENCE_SENSORS: ["binary_sensor.guest_mmwave"],
-            CONF_SPACE_NOTES: "mmWave sensor is very accurate",
             "cancel": False,
         },
     )
@@ -197,7 +190,6 @@ async def test_options_flow_two_menu_hub(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
 
     assert res["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options[CONF_HOUSE_NOTES] == "3-story Victorian, dogs stay downstairs"
     assert entry.options[CONF_MAX_AI_DELTA_F] == 3.5
     assert len(entry.options[CONF_SPACES]) == 2
     assert (
@@ -228,7 +220,6 @@ async def test_single_schedule_space_and_error_preserves_inputs(
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "weather.home",
             CONF_ALARM_ENTITY: "",
-            CONF_HOUSE_NOTES: "",
             CONF_SPACES: [],
         },
         options={},
@@ -245,14 +236,13 @@ async def test_single_schedule_space_and_error_preserves_inputs(
         res["flow_id"], {"space_action": "add"}
     )
 
-    # 1. Submit with missing occupied_schedule -> error, but space_notes & climate_entity preserved!
+    # 1. Submit with missing occupied_schedule -> error, but climate_entity & presence_sensors preserved!
     res = await hass.config_entries.options.async_configure(
         res["flow_id"],
         {
             CONF_CLIMATE_ENTITY: "climate.primary_bedroom_space",
             CONF_DEFAULT_MODE: "occupied",
             CONF_PRESENCE_SENSORS: ["binary_sensor.bed_motion"],
-            CONF_SPACE_NOTES: "Motion sensor cannot detect sleeping occupants",
             "cancel": False,
         },
     )
@@ -264,9 +254,6 @@ async def test_single_schedule_space_and_error_preserves_inputs(
         if hasattr(k, "description") and isinstance(k.description, dict)
     }
     assert suggested[CONF_CLIMATE_ENTITY] == "climate.primary_bedroom_space"
-    assert (
-        suggested[CONF_SPACE_NOTES] == "Motion sensor cannot detect sleeping occupants"
-    )
     assert suggested[CONF_PRESENCE_SENSORS] == ["binary_sensor.bed_motion"]
 
     # 2. Submit with only occupied_schedule (no unoccupied_schedule) -> succeeds!
@@ -277,7 +264,6 @@ async def test_single_schedule_space_and_error_preserves_inputs(
             CONF_OCCUPIED_SCHEDULE: "schedule.primary_bedroom_sleep",
             CONF_DEFAULT_MODE: "occupied",
             CONF_PRESENCE_SENSORS: ["binary_sensor.bed_motion"],
-            CONF_SPACE_NOTES: "Motion sensor cannot detect sleeping occupants",
             "cancel": False,
         },
     )

@@ -20,6 +20,7 @@ export class ButlerBriefModal extends LitElement {
 
   @state() private _messages: BriefingMessage[] = [];
   @state() private _pendingActions: Record<string, unknown>[] = [];
+  @state() private _pendingNoteActions: Record<string, unknown>[] = [];
   @state() private _draft = '';
   @state() private _sending = false;
   @state() private _committing = false;
@@ -285,7 +286,7 @@ export class ButlerBriefModal extends LitElement {
       this._messages = [
         {
           role: 'assistant',
-          content: `${greeting}! Tell me about any upcoming guests, events, travel, or schedule changes—I'll ask any quick HVAC questions and note them on my calendar.`
+          content: `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.`
         }
       ];
     }
@@ -343,6 +344,9 @@ export class ButlerBriefModal extends LitElement {
       if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
         this._pendingActions = resp.calendar_actions;
       }
+      if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
+        this._pendingNoteActions = resp.note_actions;
+      }
       this._scrollToBottom();
     } catch (err) {
       this._error =
@@ -371,6 +375,7 @@ export class ButlerBriefModal extends LitElement {
     // If the user typed a new message right before hitting Done, clear stale actions
     // so the backend runs a fresh finalize pass incorporating that last message.
     const actionsToSend = pendingText ? [] : this._pendingActions;
+    const noteActionsToSend = pendingText ? [] : this._pendingNoteActions;
 
     this._messages = finalMessages;
     this._draft = '';
@@ -381,7 +386,8 @@ export class ButlerBriefModal extends LitElement {
       const resp = await this.hass.callWS<BriefCommitResponse>({
         type: 'hvac_butler/brief_commit',
         messages: finalMessages,
-        calendar_actions: actionsToSend
+        calendar_actions: actionsToSend,
+        note_actions: noteActionsToSend
       });
       this.dispatchEvent(
         new CustomEvent('brief-committed', {
@@ -418,7 +424,7 @@ export class ButlerBriefModal extends LitElement {
             <div class="header-titles">
               <span class="header-title">Call Butler</span>
               <span class="header-sub">
-                Discuss upcoming events for Butler's calendar
+                Upcoming events &amp; standing house or space guidance
               </span>
             </div>
           </div>
@@ -458,7 +464,7 @@ export class ButlerBriefModal extends LitElement {
         <div class="composer">
           <textarea
             rows="2"
-            placeholder="Tell the butler about upcoming events that affect the home's climate controls."
+            placeholder="Share upcoming plans or guidance for the house and spaces…"
             .value=${this._draft}
             ?disabled=${busy}
             @input=${(e: Event) => {

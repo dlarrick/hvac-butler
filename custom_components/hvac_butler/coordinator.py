@@ -28,7 +28,6 @@ from .const import (
     CONF_BUTLER_SCHEDULE,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
-    CONF_HOUSE_NOTES,
     CONF_MAX_AI_DELTA_F,
     CONF_MAX_COOL_TEMP,
     CONF_MAX_HEAT_TEMP,
@@ -36,7 +35,6 @@ from .const import (
     CONF_MIN_HEAT_TEMP,
     CONF_OCCUPIED_SCHEDULE,
     CONF_PRESENCE_SENSORS,
-    CONF_SPACE_NOTES,
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
@@ -64,6 +62,7 @@ from .heuristics import (
     build_heuristic_nightly_plan,
 )
 from .journal import HvacButlerJournal
+from .notebook_store import HOUSE_SCOPE, ButlerNotebookStore
 from .prompts import (
     IntradayPlanContext,
     NightlyPlanContext,
@@ -198,6 +197,7 @@ class HvacButlerCoordinator:
         self._calendar_boundary_cancel: Callable[[], None] | None = None
         self.journal = HvacButlerJournal(hass)
         self.calendar_store = ButlerCalendarStore(hass)
+        self.notebook_store = ButlerNotebookStore(hass)
 
     @property
     def guardrails(self) -> GuardrailConfig:
@@ -289,6 +289,83 @@ class HvacButlerCoordinator:
             self.hass, _on_boundary, boundary_dt
         )
 
+    def get_space_name_map(self) -> dict[str, str]:
+        """Return ordered {space_id: friendly_name} map for all configured spaces."""
+        names: dict[str, str] = {}
+        for space_conf in self.spaces:
+            climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
+            if not climate_eid:
+                continue
+            space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
+            names[space_id] = space_name
+        return names
+
+    def _build_briefing_inventory(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Build fresh space summaries and uniform live entity inventory for Call Butler."""
+        spaces_info: list[dict[str, Any]] = []
+        entities: list[dict[str, Any]] = []
+
+        def _append_entity(entity_id: str, category: str, scope: str) -> None:
+            st = self.hass.states.get(entity_id)
+            attrs = st.attributes if st is not None else {}
+            entry: dict[str, Any] = {
+                "entity_id": entity_id,
+                "name": str(attrs.get("friendly_name") or entity_id),
+                "category": category,
+                "scope": scope,
+                "current_state": str(st.state) if st is not None else "unavailable",
+            }
+            if attrs.get("device_class"):
+                entry["device_class"] = str(attrs["device_class"])
+            unit = attrs.get("unit_of_measurement") or attrs.get("temperature_unit")
+            if unit:
+                entry["unit"] = str(unit)
+            if category == "weather" and attrs.get("temperature") is not None:
+                entry["temperature"] = attrs["temperature"]
+            elif category == "climate":
+                if attrs.get("current_temperature") is not None:
+                    entry["current_temperature"] = attrs["current_temperature"]
+                if attrs.get("preset_mode") is not None:
+                    entry["preset_mode"] = str(attrs["preset_mode"])
+            entities.append(entry)
+
+        weather_eid = str(self.config.get(CONF_WEATHER_ENTITY) or "").strip()
+        if weather_eid:
+            _append_entity(weather_eid, "weather", HOUSE_SCOPE)
+
+        alarm_eid = str(self.config.get(CONF_ALARM_ENTITY) or "").strip()
+        if alarm_eid:
+            _append_entity(alarm_eid, "alarm", HOUSE_SCOPE)
+
+        for space_conf in self.spaces:
+            climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
+            if not climate_eid:
+                continue
+            space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
+            curr_temp, preset, modes, _is_locked = self._get_climate_info(climate_eid)
+            spaces_info.append(
+                {
+                    "space_id": space_id,
+                    "name": space_name,
+                    "default_mode": space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
+                    "has_unoccupied_schedule": bool(
+                        space_conf.get(CONF_UNOCCUPIED_SCHEDULE)
+                    ),
+                    "supported_hvac_modes": modes,
+                    "current_temp": curr_temp,
+                    "active_preset": preset,
+                }
+            )
+            _append_entity(climate_eid, "climate", space_id)
+            for sensor_eid in space_conf.get(CONF_PRESENCE_SENSORS) or []:
+                s_eid = str(sensor_eid or "").strip()
+                if s_eid:
+                    _append_entity(s_eid, "presence", space_id)
+
+        return spaces_info, entities
+
     async def async_brief_butler(
         self,
         messages: list[dict[str, str]],
@@ -298,30 +375,20 @@ class HvacButlerCoordinator:
         """Run one conversational briefing turn via ai_task.generate_data."""
         now_local = dt_util.now()
         today_day = DAYS_OF_WEEK[now_local.weekday()]
-        spaces_info: list[dict[str, Any]] = []
-        for space_conf in self.spaces:
-            climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
-            if not climate_eid:
-                continue
-            space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
-            spaces_info.append(
-                {
-                    "space_id": space_id,
-                    "name": space_name,
-                    "default_mode": space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
-                    "space_notes": str(space_conf.get(CONF_SPACE_NOTES, "")),
-                }
-            )
+        spaces_info, entities = self._build_briefing_inventory()
 
         upcoming = [
             ev.to_prompt_dict()
             for ev in self.calendar_store.get_upcoming_events(now_local, days=30)
         ]
+        standing_notes = [n.to_prompt_dict() for n in self.notebook_store.notes]
         prompt = build_briefing_prompt(
             now_iso=now_local.isoformat(),
             today_day=today_day,
             spaces=spaces_info,
-            house_notes=str(self.config.get(CONF_HOUSE_NOTES, "")),
+            entities=entities,
+            guardrails=self.guardrails,
+            standing_notes=standing_notes,
             upcoming_events=upcoming,
             messages=messages,
             finalize=finalize,
@@ -332,28 +399,35 @@ class HvacButlerCoordinator:
         actions = parsed.get("calendar_actions")
         if not isinstance(actions, list):
             actions = []
+        note_actions = parsed.get("note_actions")
+        if not isinstance(note_actions, list):
+            note_actions = []
         return {
             "reply": reply,
             "ready_to_commit": ready,
             "calendar_actions": actions,
+            "note_actions": note_actions,
         }
 
     async def async_commit_briefing(
         self,
         messages: list[dict[str, str]],
         proposed_actions: list[dict[str, Any]] | None = None,
+        proposed_note_actions: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Finalize and commit briefing calendar actions, then re-evaluate if active."""
+        """Finalize and commit calendar & standing notebook actions, then re-evaluate."""
         actions = list(proposed_actions or [])
+        note_actions = list(proposed_note_actions or [])
         summary_reply = ""
         has_user_msg = any(
             str(m.get("role", "")).lower() == "user"
             and str(m.get("content", "")).strip()
             for m in messages
         )
-        if not actions and has_user_msg:
+        if not actions and not note_actions and has_user_msg:
             final_res = await self.async_brief_butler(messages, finalize=True)
             actions = list(final_res.get("calendar_actions") or [])
+            note_actions = list(final_res.get("note_actions") or [])
             summary_reply = str(final_res.get("reply") or "")
 
         valid_space_ids = {
@@ -365,21 +439,26 @@ class HvacButlerCoordinator:
         counts, affected = await self.calendar_store.async_apply_actions(
             actions, now=now_local, valid_space_ids=valid_space_ids
         )
+        note_counts, affected_notes = await self.notebook_store.async_apply_actions(
+            note_actions, now=now_local, valid_space_ids=valid_space_ids
+        )
         self.reschedule_calendar_boundary()
         self._notify_entities()
 
-        # Immediate re-evaluation if any committed event affects today/tonight
-        # or (after 21:00) tomorrow's already-planned window.
+        # Immediate re-evaluation if any standing note changed, or any committed
+        # calendar event affects today/tonight or (after 21:00) tomorrow's window.
         triggered_reeval = False
-        if any(counts.values()):
+        notes_changed = any(note_counts.values())
+        calendar_changed = any(counts.values())
+        if notes_changed or calendar_changed:
             end_of_today = now_local.replace(
                 hour=23, minute=59, second=59, microsecond=0
             )
             tomorrow_end = end_of_today + timedelta(days=1)
-            affects_today = any(
+            affects_today = notes_changed or any(
                 bool(ev.expand_occurrences(now_local, end_of_today)) for ev in affected
             )
-            affects_tomorrow = any(
+            affects_tomorrow = notes_changed or any(
                 bool(ev.expand_occurrences(end_of_today, tomorrow_end))
                 for ev in affected
             )
@@ -390,11 +469,21 @@ class HvacButlerCoordinator:
                 self.hass.async_create_task(self.async_run_nightly_plan())
             elif affects_today:
                 triggered_reeval = True
-                trigger = {
-                    "type": "calendar_event",
-                    "phase": "updated",
-                    "summary": affected[0].summary if affected else "Calendar updated",
-                }
+                if notes_changed and not calendar_changed:
+                    trigger = {
+                        "type": "notebook_updated",
+                        "summary": affected_notes[0].text[:80]
+                        if affected_notes
+                        else "Standing guidance updated",
+                    }
+                else:
+                    trigger = {
+                        "type": "calendar_event",
+                        "phase": "updated",
+                        "summary": affected[0].summary
+                        if affected
+                        else "Calendar updated",
+                    }
                 self.hass.async_create_task(
                     self.async_run_intraday_revision(
                         trigger_event=trigger, bypass_cooldown=True
@@ -403,6 +492,7 @@ class HvacButlerCoordinator:
 
         return {
             "committed": counts,
+            "notes_committed": note_counts,
             "summary_reply": summary_reply,
             "triggered_reeval": triggered_reeval,
         }
@@ -433,6 +523,7 @@ class HvacButlerCoordinator:
         """Ensure native butler schedules exist and attach nightly + intraday listeners."""
         await self.journal.async_load()
         await self.calendar_store.async_load()
+        await self.notebook_store.async_load()
         self.reschedule_calendar_boundary()
         # 1. Ensure native schedule.<space>_butler exists for each configured space
         for space_conf in self.spaces:
@@ -953,7 +1044,7 @@ class HvacButlerCoordinator:
                     unoccupied_tonight=unocc_tonight,
                     unoccupied_tomorrow=unocc_tomorrow,
                     supported_hvac_modes=modes,
-                    space_notes=str(space_conf.get(CONF_SPACE_NOTES, "")),
+                    space_notes=self.notebook_store.format_notes_for_scope(space_id),
                 )
             )
             space_meta[space_id] = {
@@ -1014,7 +1105,7 @@ class HvacButlerCoordinator:
             spaces=space_contexts,
             today_start_time=today_start_time,
             location_context=location_context,
-            house_notes=str(self.config.get(CONF_HOUSE_NOTES, "")),
+            house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
             day_notes=nightly_day_notes,
         )
         prompt = build_nightly_prompt(ctx, self.guardrails)
@@ -1315,7 +1406,7 @@ class HvacButlerCoordinator:
                     unoccupied_remaining=unocc_rem,
                     current_butler_remaining=butler_rem,
                     supported_hvac_modes=modes,
-                    space_notes=str(space_conf.get(CONF_SPACE_NOTES, "")),
+                    space_notes=self.notebook_store.format_notes_for_scope(space_id),
                     presence_sensors=self._get_space_sensor_states(space_id),
                 )
             )
@@ -1348,6 +1439,8 @@ class HvacButlerCoordinator:
             if raw_trigger_type == "alarm_change"
             else "Calendar"
             if raw_trigger_type == "calendar_event"
+            else "Notebook"
+            if raw_trigger_type == "notebook_updated"
             else "Manual Check"
             if raw_trigger_type == "manual_intraday"
             else raw_trigger_type.replace("_", " ").title()
@@ -1376,7 +1469,7 @@ class HvacButlerCoordinator:
             spaces=space_contexts,
             current_alarm_state=current_alarm_state,
             recent_events=recent_events,
-            house_notes=str(self.config.get(CONF_HOUSE_NOTES, "")),
+            house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
             day_notes=intraday_day_notes,
         )
         prompt = build_intraday_prompt(ctx, self.guardrails)

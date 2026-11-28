@@ -150,10 +150,16 @@ export interface BriefTurnResponse {
   reply: string;
   ready_to_commit: boolean;
   calendar_actions: Record<string, unknown>[];
+  note_actions?: Record<string, unknown>[];
 }
 
 export interface BriefCommitResponse {
   committed: {
+    added: number;
+    updated: number;
+    deleted: number;
+  };
+  notes_committed?: {
     added: number;
     updated: number;
     deleted: number;

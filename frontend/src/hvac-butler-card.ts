@@ -571,7 +571,7 @@ export class HvacButlerCard extends LitElement {
               @click=${() => {
                 this._showBriefModal = true;
               }}
-              title="Talk to HVAC Butler about upcoming events or schedule changes"
+              title="Talk to HVAC Butler about upcoming events or house and space guidance"
             >
               <img class="call-butler-avatar" src=${BUTLER_HEAD_DATA_URI} alt="" />
               <span>Call Butler</span>

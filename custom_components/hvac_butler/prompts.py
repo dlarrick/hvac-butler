@@ -185,6 +185,54 @@ def summarize_forecast(
     return summary
 
 
+def get_nightly_instruction_prose(
+    guardrails: GuardrailConfig,
+    *,
+    include_day_notes_guideline: bool = True,
+) -> str:
+    """Return the human-language Goal & Domain Context of the Nightly Macro-Planner.
+
+    Shared by both `build_nightly_prompt` and `build_briefing_prompt` so the
+    conversational Butler always knows the exact, up-to-date planner behavior.
+    """
+    day_notes_guideline = (
+        "\n- **Calendar / Day Notes:** `day_notes` take priority over default occupancy assumptions and routine weather restraint, within Strict Guardrails."
+        if include_day_notes_guideline
+        else ""
+    )
+    return f"""Your Goal:
+Produce a clean, thoughtful schedule for each space that balances occupant comfort and energy efficiency given the forecast, local climate, and household notes—while respecting the homeowner's tuned baselines on ordinary days.
+
+Domain Context:
+- **Baselines & Restraint:** `default_mode` selects each space's active baseline (`occupied_schedule` vs. `unoccupied_schedule`, unless notes indicate otherwise). On ordinary, seasonable days for this location and date, the baseline is already well-tuned—prefer leaving it unchanged. When conditions are genuinely unseasonable or notes call for it, use your judgment across thermal pre-conditioning timing (clean shifts rather than noisy micro-steps), operative comfort/solar gain, and mild-weather coasting.
+- **Freeze Protection:** `min_heat_temp` already enforces freeze protection, so there is no need to raise an unoccupied space's setback floor solely for cold weather.
+- **Modes & Deadband:** Only emit `hvac_mode` values listed in `supported_hvac_modes`, preferring the baseline schedule's mode (`"heat_cool"` when supported, unless a baseline block uses `"off"`). In `"heat_cool"`, keep at least `min_deadband` ({guardrails.min_deadband}°F) between `heat_to` and `cool_to`.{day_notes_guideline}"""
+
+
+def get_intraday_instruction_prose(
+    *,
+    include_day_notes_bullet: bool = True,
+) -> str:
+    """Return the human-language Goals & Domain Context of the Intraday Reviser.
+
+    Shared by both `build_intraday_prompt` and `build_briefing_prompt` so the
+    conversational Butler always knows the exact, up-to-date intraday behavior.
+    """
+    day_notes_bullet = (
+        "\n- **Calendar / Day Notes:** `day_notes` are authoritative for their covered window and spaces—including both explicit occupancy overrides and implied household context."
+        if include_day_notes_bullet
+        else ""
+    )
+    return f"""Your Goals (in priority order):
+1. **Respect the Plan's Intent:** `current_butler_schedule_remaining` already reflects the latest `Plan`'s weather and `day_notes` adjustments. Evaluate whether live reality genuinely diverges from what the Plan assumed—if the current schedule already fits the Plan's intent, return `schedule_updates: null`.
+2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `day_notes`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `day_notes` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
+
+Domain Context:
+- **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
+- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. When a space has multiple presence sensors, it is occupied if **any** sensor is `"on"` and vacant only when **all** are `"off"`.{day_notes_bullet}
+- **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
+
+
 def build_nightly_prompt(
     context: NightlyPlanContext,
     guardrails: GuardrailConfig,
@@ -241,28 +289,19 @@ def build_nightly_prompt(
     if context.day_notes:
         payload["day_notes"] = list(context.day_notes)
 
-    day_notes_guideline = (
-        "\n- **Calendar / Day Notes:** `day_notes` take priority over default occupancy assumptions and routine weather restraint, within Strict Guardrails."
-        if context.day_notes
-        else ""
-    )
-
     window_intro = (
         "You are running manually during the day to plan today (00:00:00-24:00:00) and tomorrow (00:00:00-24:00:00) for each space."
         if context.today_start_time == "00:00:00"
         else f"You run at 21:00 (9:00 PM) to plan the upcoming overnight period ({context.today_start_time}-24:00:00 tonight) and the full next day (00:00:00-24:00:00 tomorrow) for each space."
     )
+    prose = get_nightly_instruction_prose(
+        guardrails, include_day_notes_guideline=bool(context.day_notes)
+    )
 
     return f"""You are the HVAC Butler, a contextual climate planner for a smart home.
 {window_intro}
 
-Your Goal:
-Produce a clean, thoughtful schedule for each space that balances occupant comfort and energy efficiency given the forecast, local climate, and household notes—while respecting the homeowner's tuned baselines on ordinary days.
-
-Domain Context:
-- **Baselines & Restraint:** `default_mode` selects each space's active baseline (`occupied_schedule` vs. `unoccupied_schedule`, unless notes indicate otherwise). On ordinary, seasonable days for this location and date, the baseline is already well-tuned—prefer leaving it unchanged. When conditions are genuinely unseasonable or notes call for it, use your judgment across thermal pre-conditioning timing (clean shifts rather than noisy micro-steps), operative comfort/solar gain, and mild-weather coasting.
-- **Freeze Protection:** `min_heat_temp` already enforces freeze protection, so there is no need to raise an unoccupied space's setback floor solely for cold weather.
-- **Modes & Deadband:** Only emit `hvac_mode` values listed in `supported_hvac_modes`, preferring the baseline schedule's mode (`"heat_cool"` when supported, unless a baseline block uses `"off"`). In `"heat_cool"`, keep at least `min_deadband` ({guardrails.min_deadband}°F) between `heat_to` and `cool_to`.{day_notes_guideline}
+{prose}
 
 Strict Guardrails:
 - Every schedule block must be: {{"from": "HH:MM:SS", "to": "HH:MM:SS", "data": {{"hvac_mode": "heat_cool"|"heat"|"cool"|"off", "heat_to": number, "cool_to": number}}}}.
@@ -348,23 +387,14 @@ def build_intraday_prompt(
     if context.day_notes:
         payload["day_notes"] = list(context.day_notes)
 
-    day_notes_bullet = (
-        "\n- **Calendar / Day Notes:** `day_notes` are authoritative for their covered window and spaces—including both explicit occupancy overrides and implied household context."
-        if context.day_notes
-        else ""
+    prose = get_intraday_instruction_prose(
+        include_day_notes_bullet=bool(context.day_notes)
     )
 
     return f"""You are the HVAC Butler Intraday Reviser.
 You wake up on intraday events (see `trigger_event`) to decide whether to revise today's remaining schedule (`{context.now_time}` to `24:00:00`) and/or trigger a temporary `comfort_boost`.
 
-Your Goals (in priority order):
-1. **Respect the Plan's Intent:** `current_butler_schedule_remaining` already reflects the latest `Plan`'s weather and `day_notes` adjustments. Evaluate whether live reality genuinely diverges from what the Plan assumed—if the current schedule already fits the Plan's intent, return `schedule_updates: null`.
-2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `day_notes`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `day_notes` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
-
-Domain Context:
-- **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
-- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. When a space has multiple presence sensors, it is occupied if **any** sensor is `"on"` and vacant only when **all** are `"off"`.{day_notes_bullet}
-- **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts.
+{prose}
 
 Available Actions per Space:
 1. `schedule_updates`: Replacement blocks covering `{context.now_time}` through `24:00:00`, or `null` if no change is needed. Only emit `hvac_mode` values listed in `supported_hvac_modes` (preferring the baseline schedule's mode).
@@ -396,44 +426,80 @@ def build_briefing_prompt(
     now_iso: str,
     today_day: str,
     spaces: list[dict[str, Any]],
-    house_notes: str,
     upcoming_events: list[dict[str, Any]],
     messages: list[dict[str, str]],
+    entities: list[dict[str, Any]] | None = None,
+    guardrails: GuardrailConfig | None = None,
+    standing_notes: list[dict[str, Any]] | None = None,
     finalize: bool = False,
 ) -> str:
-    """Build the interactive 'Call Butler' briefing prompt for calendar note management."""
-    payload = {
+    """Build the unified 'Call Butler' prompt for calendar events & standing guidance."""
+    active_guardrails = guardrails or GuardrailConfig()
+    payload: dict[str, Any] = {
         "current_timestamp": now_iso,
         "today_day_of_week": today_day,
-        "house_notes": house_notes,
+        "guardrails": {
+            "min_heat_temp": active_guardrails.min_heat_temp,
+            "max_heat_temp": active_guardrails.max_heat_temp,
+            "min_cool_temp": active_guardrails.min_cool_temp,
+            "max_cool_temp": active_guardrails.max_cool_temp,
+            "min_deadband": active_guardrails.min_deadband,
+            "max_ai_delta_f": active_guardrails.max_ai_delta_f,
+        },
         "spaces": spaces,
+        "configured_entities": list(entities or []),
+        "standing_notes": list(standing_notes or []),
         "existing_calendar_events": upcoming_events,
         "conversation": messages,
         "finalize_now": finalize,
     }
 
+    nightly_prose = get_nightly_instruction_prose(
+        active_guardrails, include_day_notes_guideline=True
+    )
+    intraday_prose = get_intraday_instruction_prose(include_day_notes_bullet=True)
+
     finalize_rule = (
-        "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions` from the conversation so far, set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
+        "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions` and/or `note_actions` from the conversation so far, set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
         if finalize
         else ""
     )
 
-    return f"""You are the HVAC Butler having a brief, natural conversation with the homeowner ("Call Butler") to understand upcoming household events and maintain your own private HVAC calendar (`calendar.hvac_butler_notes`).
+    return f"""You are the HVAC Butler responding to a homeowner's summons ("Call Butler").
+The homeowner may be telling you about upcoming or recurring plans (guests, travel, dinner parties, schedule changes), standing house or room guidance (comfort vs. economy posture, room habits, how to interpret configured sensors), or both.
 
 Your Goal:
-- Translate natural-language plans (guests, dinner parties, cooking, travel, late bedtimes, schedule changes) into concrete, self-contained **notes to yourself** on your calendar so your future 9 PM Nightly Planner and Intraday Reviser know exactly what to do.
+Interview the homeowner briefly in a warm, concise butler tone so every piece of information you record is grounded, unambiguous, and genuinely actionable by your Nightly Planner and Intraday Reviser—then file each item in the right place:
+- `calendar_actions` → `calendar.hvac_butler_notes` for dated one-off or recurring time-bounded events.
+- `note_actions` → Butler's standing Notebook for persistent house-wide (`scope: "house"`) or space-specific (`scope: "<space_id>"`) guidance.
+
+---
+How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
+
+[Nightly Macro-Planner — runs at 21:00 for tonight + tomorrow]
+{nightly_prose}
+
+[Intraday Reviser — wakes on live sensor/alarm/calendar events for today's remaining hours]
+{intraday_prose}
+
+[Runtime Context Structure Available to Your Agents]
+- Per space: `default_mode`, `occupied_schedule`, optional `unoccupied_schedule`, `current_temp`, `active_preset`, `supported_hvac_modes`, standing `space_notes`, and any sensors scoped to that space.
+- House-wide: `weather` (current + forecast), `location_climate`, `guardrails`, standing `house_notes`, active `day_notes` from your calendar, `recent_events`, and any house-scoped entities (e.g., alarm).
+- `configured_entities` in Context below is the exact live table of entities/sensors currently exposed to you (with fresh `current_state` sampled on every turn). If a sensor is not in `configured_entities`, your agents cannot see it.
+---
+
+Triage Every Piece of User Input:
+Break what the homeowner says into distinct pieces and evaluate each against your runtime instructions, `spaces`, `configured_entities`, and `guardrails`:
+1. **Got it (Actionable & Ready):** Clear, grounded in existing spaces/entities, and within your schedule/boost authority. Draft concise, self-contained `calendar_actions` and/or `note_actions`.
+2. **Understands, needs more details (Ambiguous):** Actionable in principle, but missing specifics (e.g., which spaces, what time window, how strongly to lean frugal vs. cozy, or who/what an unfamiliar name refers to). Ask 1–2 sharp, practical clarifying questions.
+3. **Missing information / sensors (Capability Gap):** Relies on a signal not present in `configured_entities` (e.g., a room with no presence sensors, or an unexposed sensor). Tell the homeowner clearly what you *can* and *cannot* see right now, and ask whether there is a typical schedule/pattern to use instead or a sensor they can link/calibrate (you can also inspect live `current_state` across turns if they want to toggle a configured sensor to find a threshold).
+4. **Not actionable / Out of scope:** Outside HVAC Butler's Tier 3 schedule & `comfort_boost` authority (e.g., controlling lights/appliances, Tier 1/2 hardware fuel-switching, or targets violating `guardrails`). Explain the boundary politely and do **not** record a dead note.
 
 Guidelines:
-- **Ask sharp, minimal clarifying questions (only when genuinely needed):** If important HVAC details are ambiguous (e.g., heavy cooking/body heat in living areas, later bedtime, whether a guest room should stay on occupied schedule overnight regardless of motion sensors, or an unclear date), ask 1–2 concise, practical questions in a warm, butler-like tone.
-- **Trust existing context & live sensors (don't over-question):** Do **not** ask about things already covered by `house_notes`/`space_notes` (such as pets) or routine departure/occupancy detection that the alarm and presence sensors already handle automatically. For example, *"parent-teacher conference next Tuesday, home around 7:30"* primarily means *"if away, pre-warm so the house is comfortable by 7:30 PM"*—let live alarm/presence handle whether anyone actually left earlier.
-- **Don't over-question:** If the user already gave enough detail (or answered your questions), stop asking, confirm concisely what you will record, set `ready_to_commit: true`, and emit `calendar_actions`.
-- **Actionable descriptions:** Each calendar event's `description` is a note *to your future self* (the Nightly Planner & Intraday Reviser). Be concrete and explicit (e.g., *"Hosting 8 people with heavy oven/stove cooking — do not pre-boost First Floor despite cool/rainy weather; expect later bedtime."* or *"Mother-in-law staying overnight — keep Guest Bedroom on occupied schedule overnight and ignore vacancy sensors."*).
-- **Use exact dates/times (never invent unknown times):** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving the local timezone offset).
-  - For all-day events—or when only a partial time is known (e.g. a return time without a departure time)—prefer `"all_day": true`, `"start": "YYYY-MM-DD"`, and `"end": "YYYY-MM-DD"` (exclusive next day, e.g. 1-day Thursday event: start `"2026-11-26"`, end `"2026-11-27"`) rather than inventing a fake start time, and state the known time clearly in `description`.
-  - For timed events (e.g. a dinner party 4 PM–11 PM, or overnight stay 6 PM Thu to 10 AM Fri), set `"all_day": false` with full local ISO timestamps (e.g. `"2026-11-26T16:00:00-05:00"`). Timed events automatically wake the Intraday Reviser at their start and end times!
-- **Recurring routines (`rrule`):** For repeating weekly/monthly patterns (e.g., regular commute days, weekly housekeeper), set `"rrule"` to a standard RFC 5545 recurrence rule (e.g., `"FREQ=WEEKLY;BYDAY=MO,TU,WE,TH"`), anchored to the first matching date in `start`/`end`. Omit `"rrule"` (or set `null`) for one-off events.
-- **Space scoping:** Populate `"spaces"` with matching `space_id` values from `spaces`, or `[]` if the note applies to the whole house. You may emit multiple events if different spaces have different windows (e.g. one event for Thanksgiving hosting on First Floor, and a separate overnight event for Guest Bedroom).
-- **Updating/deleting existing events:** Reference `existing_calendar_events` by `uid` when the user modifies or cancels something already on your calendar.{finalize_rule}
+- **Trust existing context & don't over-question:** Do not ask about details already covered by `standing_notes` or routine occupancy/away detection already handled by configured entities. Once you have enough detail (or the user answered your questions), stop asking, confirm concisely what you will record, set `ready_to_commit: true`, and emit the actions.
+- **Actionable notes to your future self:** Both calendar `description`s and standing note `text`s are read directly by your Nightly Planner and Intraday Reviser. Write crisp, concrete HVAC instructions referencing actual space names/sensor behavior.
+- **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day events—or when only a partial time is known—prefer `"all_day": true`, `"start": "YYYY-MM-DD"`, and `"end": "YYYY-MM-DD"` (exclusive next day) rather than inventing a fake start time. For timed events, set `"all_day": false` with full local ISO timestamps (timed events automatically wake the Intraday Reviser at start and end). Use RFC 5545 `"rrule"` for repeating weekly/monthly patterns; omit or `null` for one-off events. Populate `"spaces"` with matching `space_id` values or `[]` for whole-house.
+- **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` when modifying or removing existing items.{finalize_rule}
 
 Output ONLY valid JSON matching this exact structure:
 {{
@@ -450,6 +516,14 @@ Output ONLY valid JSON matching this exact structure:
       "all_day": false,
       "rrule": "optional RFC 5545 RRULE string (e.g. FREQ=WEEKLY;BYDAY=TU,WE,TH) or null",
       "spaces": ["space_id"]
+    }}
+  ],
+  "note_actions": [
+    {{
+      "action": "add" | "update" | "delete",
+      "uid": "existing_uid_only_for_update_or_delete",
+      "scope": "house" | "<space_id>",
+      "text": "Concise, self-contained standing HVAC guidance note"
     }}
   ]
 }}
