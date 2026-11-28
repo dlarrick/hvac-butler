@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.hvac_butler.calendar_store import ButlerCalendarEvent
 from custom_components.hvac_butler.const import (
     CONF_AI_TASK_ENTITY,
     CONF_ALARM_ENTITY,
@@ -28,6 +29,7 @@ from custom_components.hvac_butler.const import (
 )
 from custom_components.hvac_butler.notebook_store import (
     HOUSE_SCOPE,
+    PLAYBOOK_SCOPE,
     ButlerNotebookStore,
 )
 
@@ -367,3 +369,157 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
     assert len(reeval_prompts) >= 1
     assert "Favor economy over extra comfort" in reeval_prompts[-1]
     assert "motion sensor may miss still viewers" in reeval_prompts[-1]
+
+
+@pytest.mark.asyncio
+async def test_playbooks_calendar_and_weather_gates_zero_waste(
+    hass: HomeAssistant,
+) -> None:
+    """Verify playbooks match active calendar events and coarse weather gates, and stay omitted when inactive."""
+    tz = dt_util.DEFAULT_TIME_ZONE
+    now = datetime(2026, 11, 28, 9, 30, 0, tzinfo=tz)
+
+    store = ButlerNotebookStore(hass)
+    await store.async_load()
+
+    counts, affected = await store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "scope": PLAYBOOK_SCOPE,
+                "name": "Bad Movie Night",
+                "text": "Pre-warm Loft by 15:30; slight setback at 16:45. Ignore transient First Floor motion.",
+            },
+            {
+                "action": "add",
+                "scope": PLAYBOOK_SCOPE,
+                "name": "Snowstorm",
+                "triggers": {
+                    "conditions": ["snowy", "snowy-rainy", "rainy", "pouring", "hail"],
+                    "temp_below_f": 36,
+                },
+                "text": "Pre-heat ahead of storm and bump occupied heat +1°F for draft compensation.",
+            },
+            {
+                "action": "add",
+                "scope": PLAYBOOK_SCOPE,
+                "name": "Heatwave",
+                "triggers": {"temp_above_f": 88},
+                "text": "Pre-cool early in the morning to protect thermal mass reserve.",
+            },
+            {
+                "action": "add",
+                "scope": PLAYBOOK_SCOPE,
+                "text": "Invalid playbook missing name should be skipped.",
+            },
+        ],
+        now=now,
+    )
+    assert counts == {"added": 3, "updated": 0, "deleted": 0}
+    assert len(affected) == 3
+
+    # Markdown renders Playbooks section with weather gate hints
+    md = store.format_markdown()
+    assert "### Playbooks" in md
+    assert "**Bad Movie Night:**" in md
+    assert "**Snowstorm**" in md
+    assert "≤ 36°F" in md
+
+    # Ordinary mild day with no matching calendar events -> 0 playbooks injected
+    mild_weather = {
+        "current": {"temperature": 52.0, "condition": "cloudy", "wind_speed": 8.0},
+        "tomorrow_daily": {
+            "temp_low": 44.0,
+            "temp_high": 58.0,
+            "condition": "partlycloudy",
+        },
+    }
+    assert (
+        store.format_active_playbooks(active_events=[], weather_summary=mild_weather)
+        == []
+    )
+
+    # Sunny cold day (30°F, clear) -> Snowstorm gate requires BOTH temp <= 36 AND precipitation
+    sunny_cold = {
+        "current": {"temperature": 30.0, "condition": "sunny", "wind_speed": 5.0},
+        "tomorrow_daily": {"temp_low": 22.0, "temp_high": 34.0, "condition": "sunny"},
+    }
+    assert (
+        store.format_active_playbooks(active_events=[], weather_summary=sunny_cold)
+        == []
+    )
+
+    # Cold + rainy/snowy forecast -> Snowstorm conservative gate fires!
+    wintry_mix = {
+        "current": {"temperature": 35.0, "condition": "rainy", "wind_speed": 14.0},
+        "tomorrow_daily": {
+            "temp_low": 28.0,
+            "temp_high": 36.0,
+            "condition": "snowy-rainy",
+        },
+    }
+    matched_wintry = store.format_active_playbooks(
+        active_events=[], weather_summary=wintry_mix
+    )
+    assert len(matched_wintry) == 1
+    assert "[Snowstorm]" in matched_wintry[0]
+
+    # Forgiving condition matching: "snow" or "precipitation" also matches "snowy-rainy"
+    await store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "scope": PLAYBOOK_SCOPE,
+                "name": "Loose Precip",
+                "triggers": {"conditions": ["precipitation"], "temp_below_f": 40},
+                "text": "Watch for wet cold drafts.",
+            }
+        ],
+        now=now,
+    )
+    matched_loose = store.format_active_playbooks(
+        active_events=[], weather_summary=wintry_mix
+    )
+    assert any("[Loose Precip]" in p for p in matched_loose)
+    # Clean up extra playbook before persistence count check below
+    loose_uid = next(n.uid for n in store.notes if n.name == "Loose Precip")
+    await store.async_apply_actions([{"action": "delete", "uid": loose_uid}], now=now)
+
+    # Calendar match via explicit `playbook` tag
+    ev_explicit = ButlerCalendarEvent(
+        uid="ev1",
+        summary="Movie Marathon",
+        description="6 guests",
+        start="2026-11-28T15:30:00-05:00",
+        end="2026-11-28T22:00:00-05:00",
+        spaces=["loft"],
+        playbook="Bad Movie Night",
+    )
+    matched_cal = store.format_active_playbooks(
+        active_events=[ev_explicit], weather_summary=mild_weather
+    )
+    assert len(matched_cal) == 1
+    assert "[Bad Movie Night]" in matched_cal[0]
+    assert "Playbook: Bad Movie Night" in ev_explicit.format_day_note()
+
+    # Calendar match via case-insensitive summary substring (external calendar compatible!)
+    ev_title = ButlerCalendarEvent(
+        uid="ev2",
+        summary="Bad Movie Night (Loft)",
+        description="",
+        start="2026-12-05T16:00:00-05:00",
+        end="2026-12-05T22:00:00-05:00",
+    )
+    matched_title = store.format_active_playbooks(
+        active_events=[ev_title], weather_summary=mild_weather
+    )
+    assert len(matched_title) == 1
+    assert "[Bad Movie Night]" in matched_title[0]
+
+    # Persistence across reload preserves name & triggers
+    store2 = ButlerNotebookStore(hass)
+    await store2.async_load()
+    assert len(store2.notes) == 3
+    snow_pb = next(n for n in store2.notes if n.name == "Snowstorm")
+    assert snow_pb.triggers is not None
+    assert snow_pb.triggers["temp_below_f"] == 36.0

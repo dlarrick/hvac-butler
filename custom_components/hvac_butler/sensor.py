@@ -226,5 +226,6 @@ class HvacButlerNotebookSensor(HvacButlerSensorBase):
             "markdown": self.coordinator.notebook_store.format_markdown(space_names),
             "house": structured["house"],
             "spaces": structured["spaces"],
+            "playbooks": structured["playbooks"],
             "notes": structured["notes"],
         }

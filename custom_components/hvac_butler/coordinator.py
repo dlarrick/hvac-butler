@@ -289,6 +289,24 @@ class HvacButlerCoordinator:
             self.hass, _on_boundary, boundary_dt
         )
 
+    def _get_location_context(self) -> dict[str, Any]:
+        """Return compact location metadata from Home Assistant config."""
+        location_context: dict[str, Any] = {}
+        ha_cfg = getattr(self.hass, "config", None)
+        if ha_cfg is not None:
+            lat = getattr(ha_cfg, "latitude", None)
+            lon = getattr(ha_cfg, "longitude", None)
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                location_context["latitude"] = round(float(lat), 1)
+                location_context["longitude"] = round(float(lon), 1)
+            elev = getattr(ha_cfg, "elevation", None)
+            if isinstance(elev, (int, float)):
+                location_context["elevation_m"] = round(float(elev))
+            tz = getattr(ha_cfg, "time_zone", None)
+            if tz:
+                location_context["time_zone"] = str(tz)
+        return location_context
+
     def get_space_name_map(self) -> dict[str, str]:
         """Return ordered {space_id: friendly_name} map for all configured spaces."""
         names: dict[str, str] = {}
@@ -390,6 +408,7 @@ class HvacButlerCoordinator:
             guardrails=self.guardrails,
             standing_notes=standing_notes,
             upcoming_events=upcoming,
+            location_context=self._get_location_context(),
             messages=messages,
             finalize=finalize,
         )
@@ -1068,20 +1087,7 @@ class HvacButlerCoordinator:
             self._notify_entities()
             return
 
-        location_context: dict[str, Any] = {}
-        ha_cfg = getattr(self.hass, "config", None)
-        if ha_cfg is not None:
-            lat = getattr(ha_cfg, "latitude", None)
-            lon = getattr(ha_cfg, "longitude", None)
-            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
-                location_context["latitude"] = round(float(lat), 1)
-                location_context["longitude"] = round(float(lon), 1)
-            elev = getattr(ha_cfg, "elevation", None)
-            if isinstance(elev, (int, float)):
-                location_context["elevation_m"] = round(float(elev))
-            tz = getattr(ha_cfg, "time_zone", None)
-            if tz:
-                location_context["time_zone"] = str(tz)
+        location_context = self._get_location_context()
 
         tonight_start_dt = now_local.replace(
             hour=tonight_start_min // 60,
@@ -1092,8 +1098,12 @@ class HvacButlerCoordinator:
         tomorrow_end_dt = (now_local + timedelta(days=2)).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
-        nightly_day_notes = self.calendar_store.format_day_notes(
+        nightly_events = self.calendar_store.get_events_in_range(
             tonight_start_dt, tomorrow_end_dt
+        )
+        nightly_day_notes = [ev.format_day_note() for ev in nightly_events]
+        nightly_playbooks = self.notebook_store.format_active_playbooks(
+            active_events=nightly_events, weather_summary=weather_summary
         )
 
         ctx = NightlyPlanContext(
@@ -1107,6 +1117,7 @@ class HvacButlerCoordinator:
             location_context=location_context,
             house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
             day_notes=nightly_day_notes,
+            active_playbooks=nightly_playbooks,
         )
         prompt = build_nightly_prompt(ctx, self.guardrails)
 
@@ -1457,8 +1468,12 @@ class HvacButlerCoordinator:
         end_of_today_dt = (now_local + timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
-        intraday_day_notes = self.calendar_store.format_day_notes(
+        intraday_events = self.calendar_store.get_events_in_range(
             now_local, end_of_today_dt
+        )
+        intraday_day_notes = [ev.format_day_note() for ev in intraday_events]
+        intraday_playbooks = self.notebook_store.format_active_playbooks(
+            active_events=intraday_events, weather_summary=weather_summary
         )
         ctx = IntradayPlanContext(
             timestamp_iso=now_local.isoformat(),
@@ -1471,6 +1486,7 @@ class HvacButlerCoordinator:
             recent_events=recent_events,
             house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
             day_notes=intraday_day_notes,
+            active_playbooks=intraday_playbooks,
         )
         prompt = build_intraday_prompt(ctx, self.guardrails)
 

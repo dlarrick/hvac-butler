@@ -37,6 +37,7 @@ class ButlerCalendarEvent:
     created_at: str = ""
     rrule: str | None = None
     exdates: list[str] = field(default_factory=list)
+    playbook: str | None = None
 
     def start_dt(self) -> datetime:
         """Return timezone-aware local start datetime for range comparisons."""
@@ -129,6 +130,7 @@ class ButlerCalendarEvent:
                         created_at=self.created_at,
                         rrule=self.rrule,
                         exdates=list(self.exdates),
+                        playbook=self.playbook,
                     )
                 )
         return occurrences
@@ -163,9 +165,14 @@ class ButlerCalendarEvent:
                 end_val = start_val + timedelta(hours=1)
 
         desc = self.description
+        meta_parts: list[str] = []
+        if self.playbook:
+            meta_parts.append(f"Playbook: {self.playbook}")
         if self.spaces:
-            spaces_tag = f"Spaces: {', '.join(self.spaces)}"
-            desc = f"{desc}\n({spaces_tag})" if desc else spaces_tag
+            meta_parts.append(f"Spaces: {', '.join(self.spaces)}")
+        if meta_parts:
+            meta_tag = " | ".join(meta_parts)
+            desc = f"{desc}\n({meta_tag})" if desc else f"({meta_tag})"
 
         return CalendarEvent(
             start=start_val,
@@ -190,6 +197,8 @@ class ButlerCalendarEvent:
         }
         if self.rrule:
             data["rrule"] = self.rrule
+        if self.playbook:
+            data["playbook"] = self.playbook
         return data
 
     def format_day_note(self) -> str:
@@ -218,8 +227,9 @@ class ButlerCalendarEvent:
         scope = (
             f" | Spaces: {', '.join(self.spaces)}" if self.spaces else " | Whole House"
         )
+        pb_tag = f" | Playbook: {self.playbook}" if self.playbook else ""
         body = f": {self.description}" if self.description else ""
-        return f"[{when}{scope}] {self.summary}{body}"
+        return f"[{when}{scope}{pb_tag}] {self.summary}{body}"
 
 
 def _normalize_event_times(
@@ -347,6 +357,11 @@ class ButlerCalendarStore:
                                 for d in (raw.get("exdates") or [])
                                 if isinstance(d, str) and d
                             ],
+                            playbook=(
+                                str(raw["playbook"]).strip()
+                                if raw.get("playbook")
+                                else None
+                            ),
                         )
                     )
                 except (KeyError, ValueError, TypeError):
@@ -517,6 +532,12 @@ class ButlerCalendarStore:
             ]
 
             rrule = _normalize_rrule(raw.get("rrule"), start_iso, all_day)
+            raw_pb = raw.get("playbook")
+            playbook = (
+                str(raw_pb).strip()
+                if isinstance(raw_pb, str) and raw_pb.strip()
+                else None
+            )
 
             if action == "update":
                 uid = str(raw.get("uid", "")).strip()
@@ -529,6 +550,7 @@ class ButlerCalendarStore:
                     existing.all_day = all_day
                     existing.spaces = spaces
                     existing.rrule = rrule
+                    existing.playbook = playbook
                     counts["updated"] += 1
                     affected.append(existing)
                     continue
@@ -543,6 +565,7 @@ class ButlerCalendarStore:
                 spaces=spaces,
                 created_at=now_dt.isoformat(),
                 rrule=rrule,
+                playbook=playbook,
             )
             self._events.append(new_ev)
             counts["added"] += 1

@@ -55,8 +55,8 @@ class NightlyPlanContext:
     today_start_time: str = "21:00:00"
     location_context: dict[str, Any] = field(default_factory=dict)
     house_notes: str = ""
-    # Reserved for future post-MVP day-specific free-form instructions
     day_notes: list[str] = field(default_factory=list)
+    active_playbooks: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -91,8 +91,8 @@ class IntradayPlanContext:
     current_alarm_state: str | None = None
     recent_events: list[dict[str, Any]] = field(default_factory=list)
     house_notes: str = ""
-    # Reserved for future post-MVP day-specific free-form instructions
     day_notes: list[str] = field(default_factory=list)
+    active_playbooks: list[str] = field(default_factory=list)
 
 
 def summarize_forecast(
@@ -189,6 +189,7 @@ def get_nightly_instruction_prose(
     guardrails: GuardrailConfig,
     *,
     include_day_notes_guideline: bool = True,
+    include_playbooks_guideline: bool = False,
 ) -> str:
     """Return the human-language Goal & Domain Context of the Nightly Macro-Planner.
 
@@ -200,18 +201,24 @@ def get_nightly_instruction_prose(
         if include_day_notes_guideline
         else ""
     )
+    playbooks_guideline = (
+        "\n- **Situational Playbooks (`active_playbooks`):** Playbooks are included whenever a coarse calendar or weather gate *might* match today. Verify that each playbook genuinely applies right now (e.g. actual event window, multi-day heatwave vs. a single warm day, real storm severity) before acting on it."
+        if include_playbooks_guideline
+        else ""
+    )
     return f"""Your Goal:
 Produce a clean, thoughtful schedule for each space that balances occupant comfort and energy efficiency given the forecast, local climate, and household notes—while respecting the homeowner's tuned baselines on ordinary days.
 
 Domain Context:
 - **Baselines & Restraint:** `default_mode` selects each space's active baseline (`occupied_schedule` vs. `unoccupied_schedule`, unless notes indicate otherwise). On ordinary, seasonable days for this location and date, the baseline is already well-tuned—prefer leaving it unchanged. When conditions are genuinely unseasonable or notes call for it, use your judgment across thermal pre-conditioning timing (clean shifts rather than noisy micro-steps), operative comfort/solar gain, and mild-weather coasting.
 - **Freeze Protection:** `min_heat_temp` already enforces freeze protection, so there is no need to raise an unoccupied space's setback floor solely for cold weather.
-- **Modes & Deadband:** Only emit `hvac_mode` values listed in `supported_hvac_modes`, preferring the baseline schedule's mode (`"heat_cool"` when supported, unless a baseline block uses `"off"`). In `"heat_cool"`, keep at least `min_deadband` ({guardrails.min_deadband}°F) between `heat_to` and `cool_to`.{day_notes_guideline}"""
+- **Modes & Deadband:** Only emit `hvac_mode` values listed in `supported_hvac_modes`, preferring the baseline schedule's mode (`"heat_cool"` when supported, unless a baseline block uses `"off"`). In `"heat_cool"`, keep at least `min_deadband` ({guardrails.min_deadband}°F) between `heat_to` and `cool_to`.{day_notes_guideline}{playbooks_guideline}"""
 
 
 def get_intraday_instruction_prose(
     *,
     include_day_notes_bullet: bool = True,
+    include_playbooks_bullet: bool = False,
 ) -> str:
     """Return the human-language Goals & Domain Context of the Intraday Reviser.
 
@@ -223,13 +230,18 @@ def get_intraday_instruction_prose(
         if include_day_notes_bullet
         else ""
     )
+    playbooks_bullet = (
+        "\n- **Situational Playbooks (`active_playbooks`):** Playbooks are included conservatively when a calendar or weather gate *might* match. Verify that a playbook genuinely applies right now before acting on it."
+        if include_playbooks_bullet
+        else ""
+    )
     return f"""Your Goals (in priority order):
 1. **Respect the Plan's Intent:** `current_butler_schedule_remaining` already reflects the latest `Plan`'s weather and `day_notes` adjustments. Evaluate whether live reality genuinely diverges from what the Plan assumed—if the current schedule already fits the Plan's intent, return `schedule_updates: null`.
 2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `day_notes`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `day_notes` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
 
 Domain Context:
 - **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
-- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. When a space has multiple presence sensors, it is occupied if **any** sensor is `"on"` and vacant only when **all** are `"off"`.{day_notes_bullet}
+- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. When a space has multiple presence sensors, it is occupied if **any** sensor is `"on"` and vacant only when **all** are `"off"`.{day_notes_bullet}{playbooks_bullet}
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
 
 
@@ -288,6 +300,8 @@ def build_nightly_prompt(
     }
     if context.day_notes:
         payload["day_notes"] = list(context.day_notes)
+    if context.active_playbooks:
+        payload["active_playbooks"] = list(context.active_playbooks)
 
     window_intro = (
         "You are running manually during the day to plan today (00:00:00-24:00:00) and tomorrow (00:00:00-24:00:00) for each space."
@@ -295,7 +309,9 @@ def build_nightly_prompt(
         else f"You run at 21:00 (9:00 PM) to plan the upcoming overnight period ({context.today_start_time}-24:00:00 tonight) and the full next day (00:00:00-24:00:00 tomorrow) for each space."
     )
     prose = get_nightly_instruction_prose(
-        guardrails, include_day_notes_guideline=bool(context.day_notes)
+        guardrails,
+        include_day_notes_guideline=bool(context.day_notes),
+        include_playbooks_guideline=bool(context.active_playbooks),
     )
 
     return f"""You are the HVAC Butler, a contextual climate planner for a smart home.
@@ -386,9 +402,12 @@ def build_intraday_prompt(
         payload["recent_events"] = list(context.recent_events)
     if context.day_notes:
         payload["day_notes"] = list(context.day_notes)
+    if context.active_playbooks:
+        payload["active_playbooks"] = list(context.active_playbooks)
 
     prose = get_intraday_instruction_prose(
-        include_day_notes_bullet=bool(context.day_notes)
+        include_day_notes_bullet=bool(context.day_notes),
+        include_playbooks_bullet=bool(context.active_playbooks),
     )
 
     return f"""You are the HVAC Butler Intraday Reviser.
@@ -431,13 +450,15 @@ def build_briefing_prompt(
     entities: list[dict[str, Any]] | None = None,
     guardrails: GuardrailConfig | None = None,
     standing_notes: list[dict[str, Any]] | None = None,
+    location_context: dict[str, Any] | None = None,
     finalize: bool = False,
 ) -> str:
-    """Build the unified 'Call Butler' prompt for calendar events & standing guidance."""
+    """Build the unified 'Call Butler' prompt for calendar events, standing guidance & playbooks."""
     active_guardrails = guardrails or GuardrailConfig()
     payload: dict[str, Any] = {
         "current_timestamp": now_iso,
         "today_day_of_week": today_day,
+        **({"location_climate": location_context} if location_context else {}),
         "guardrails": {
             "min_heat_temp": active_guardrails.min_heat_temp,
             "max_heat_temp": active_guardrails.max_heat_temp,
@@ -455,9 +476,14 @@ def build_briefing_prompt(
     }
 
     nightly_prose = get_nightly_instruction_prose(
-        active_guardrails, include_day_notes_guideline=True
+        active_guardrails,
+        include_day_notes_guideline=True,
+        include_playbooks_guideline=True,
     )
-    intraday_prose = get_intraday_instruction_prose(include_day_notes_bullet=True)
+    intraday_prose = get_intraday_instruction_prose(
+        include_day_notes_bullet=True,
+        include_playbooks_bullet=True,
+    )
 
     finalize_rule = (
         "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions` and/or `note_actions` from the conversation so far, set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
@@ -466,12 +492,15 @@ def build_briefing_prompt(
     )
 
     return f"""You are the HVAC Butler responding to a homeowner's summons ("Call Butler").
-The homeowner may be telling you about upcoming or recurring plans (guests, travel, dinner parties, schedule changes), standing house or room guidance (comfort vs. economy posture, room habits, how to interpret configured sensors), or both.
+The homeowner may be telling you about upcoming or recurring plans, standing house or space guidance, reusable event/situation playbooks, or any mix of these.
 
 Your Goal:
 Interview the homeowner briefly in a warm, concise butler tone so every piece of information you record is grounded, unambiguous, and genuinely actionable by your Nightly Planner and Intraday Reviser—then file each item in the right place:
 - `calendar_actions` → `calendar.hvac_butler_notes` for dated one-off or recurring time-bounded events.
-- `note_actions` → Butler's standing Notebook for persistent house-wide (`scope: "house"`) or space-specific (`scope: "<space_id>"`) guidance.
+- `note_actions` → Butler's Notebook, with three scopes:
+  - `scope: "house"` — standing whole-house guidance that applies every day.
+  - `scope: "<space_id>"` — standing space-specific traits or sensor rules that apply every day.
+  - `scope: "playbook"` — reusable multi-space instructions for a named event or situation (e.g., `"Bad Movie Night"`, `"Overnight Guests"`, `"Snowstorm"`, `"Heatwave"`). Playbooks are injected into runtime prompts **only when relevant** (matching an active calendar event or a coarse weather gate), so they never clutter everyday house/space notes or get copy-pasted across calendar entries.
 
 ---
 How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
@@ -484,7 +513,7 @@ How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
 
 [Runtime Context Structure Available to Your Agents]
 - Per space: `default_mode`, `occupied_schedule`, optional `unoccupied_schedule`, `current_temp`, `active_preset`, `supported_hvac_modes`, standing `space_notes`, and any sensors scoped to that space.
-- House-wide: `weather` (current + forecast), `location_climate`, `guardrails`, standing `house_notes`, active `day_notes` from your calendar, `recent_events`, and any house-scoped entities (e.g., alarm).
+- House-wide: `weather` (current + forecast), `location_climate`, `guardrails`, standing `house_notes`, active `day_notes` from your calendar, `active_playbooks` (only those whose gate matched), `recent_events`, and any house-scoped entities (e.g., alarm).
 - `configured_entities` in Context below is the exact live table of entities/sensors currently exposed to you (with fresh `current_state` sampled on every turn). If a sensor is not in `configured_entities`, your agents cannot see it.
 ---
 
@@ -492,12 +521,15 @@ Triage Every Piece of User Input:
 Break what the homeowner says into distinct pieces and evaluate each against your runtime instructions, `spaces`, `configured_entities`, and `guardrails`:
 1. **Got it (Actionable & Ready):** Clear, grounded in existing spaces/entities, and within your schedule/boost authority. Draft concise, self-contained `calendar_actions` and/or `note_actions`.
 2. **Understands, needs more details (Ambiguous):** Actionable in principle, but missing specifics (e.g., which spaces, what time window, how strongly to lean frugal vs. cozy, or who/what an unfamiliar name refers to). Ask 1–2 sharp, practical clarifying questions.
-3. **Missing information / sensors (Capability Gap):** Relies on a signal not present in `configured_entities` (e.g., a room with no presence sensors, or an unexposed sensor). Tell the homeowner clearly what you *can* and *cannot* see right now, and ask whether there is a typical schedule/pattern to use instead or a sensor they can link/calibrate (you can also inspect live `current_state` across turns if they want to toggle a configured sensor to find a threshold).
+3. **Missing information / sensors (Capability Gap):** Relies on a signal not present in `configured_entities` (e.g., a space with no presence sensors, or an unexposed sensor). Tell the homeowner clearly what you *can* and *cannot* see right now, and ask whether there is a typical schedule/pattern to use instead or a sensor they can link/calibrate (you can also inspect live `current_state` across turns if they want to toggle a configured sensor to find a threshold).
 4. **Not actionable / Out of scope:** Outside HVAC Butler's Tier 3 schedule & `comfort_boost` authority (e.g., controlling lights/appliances, Tier 1/2 hardware fuel-switching, or targets violating `guardrails`). Explain the boundary politely and do **not** record a dead note.
 
 Guidelines:
 - **Trust existing context & don't over-question:** Do not ask about details already covered by `standing_notes` or routine occupancy/away detection already handled by configured entities. Once you have enough detail (or the user answered your questions), stop asking, confirm concisely what you will record, set `ready_to_commit: true`, and emit the actions.
-- **Actionable notes to your future self:** Both calendar `description`s and standing note `text`s are read directly by your Nightly Planner and Intraday Reviser. Write crisp, concrete HVAC instructions referencing actual space names/sensor behavior.
+- **Playbooks vs. permanent notes & calendar entries:**
+  - Whenever guidance only applies during a specific named event or situation—especially if it occurs on multiple dates or has cross-space side effects—store the full instructions once as a `scope: "playbook"` note with a clear `name`, and have each dated calendar entry reference it via `"playbook": "<name>"` with only date-specific details (if any) in `description`. Never pollute everyday `house` or `<space_id>` notes with event-only exceptions.
+  - For weather-driven playbooks (e.g., `"Snowstorm"`, `"Heatwave"`), set `"triggers"` as a **conservative, location-aware coarse inclusion gate** (using `location_climate`—e.g. `temp_above_f`, `temp_below_f`, `conditions`, `wind_above_mph`; all specified keys must match, while `conditions` matches any listed Home Assistant weather condition slug: `clear-night`, `cloudy`, `exceptional`, `fog`, `hail`, `lightning`, `lightning-rainy`, `partlycloudy`, `pouring`, `rainy`, `snowy`, `snowy-rainy`, `sunny`, `windy`, `windy-variant`). Keep the gate conservative so the playbook is included whenever it *might* apply; the runtime planner will apply its own contextual judgment (e.g., multi-day heat buildup vs. a single warm day) before acting. Leave `"triggers": null` for calendar-only playbooks.
+- **Actionable notes to your future self:** Calendar `description`s, standing notes, and playbooks are read directly by your Nightly Planner and Intraday Reviser. Write crisp, concrete HVAC instructions referencing actual space names/sensor behavior.
 - **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day events—or when only a partial time is known—prefer `"all_day": true`, `"start": "YYYY-MM-DD"`, and `"end": "YYYY-MM-DD"` (exclusive next day) rather than inventing a fake start time. For timed events, set `"all_day": false` with full local ISO timestamps (timed events automatically wake the Intraday Reviser at start and end). Use RFC 5545 `"rrule"` for repeating weekly/monthly patterns; omit or `null` for one-off events. Populate `"spaces"` with matching `space_id` values or `[]` for whole-house.
 - **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` when modifying or removing existing items.{finalize_rule}
 
@@ -510,7 +542,8 @@ Output ONLY valid JSON matching this exact structure:
       "action": "add" | "update" | "delete",
       "uid": "existing_uid_only_for_update_or_delete",
       "summary": "Short human-readable event title",
-      "description": "Concrete HVAC instructions for Butler's nightly and intraday planners",
+      "description": "Concrete date-specific HVAC details (keep terse when referencing a playbook)",
+      "playbook": "optional playbook name matching a scope='playbook' note, or null",
       "start": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS±HH:MM",
       "end": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS±HH:MM",
       "all_day": false,
@@ -522,8 +555,10 @@ Output ONLY valid JSON matching this exact structure:
     {{
       "action": "add" | "update" | "delete",
       "uid": "existing_uid_only_for_update_or_delete",
-      "scope": "house" | "<space_id>",
-      "text": "Concise, self-contained standing HVAC guidance note"
+      "scope": "house" | "<space_id>" | "playbook",
+      "name": "required short playbook name when scope='playbook' (omit otherwise)",
+      "triggers": {{"conditions": ["snowy"], "temp_below_f": 36, "temp_above_f": null, "wind_above_mph": null}},
+      "text": "Concise, self-contained standing HVAC guidance or playbook instructions"
     }}
   ]
 }}
