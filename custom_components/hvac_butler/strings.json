@@ -31,14 +31,11 @@
       },
       "global_settings": {
         "title": "Global Settings & Safety Bounds",
+        "description": "Configure global entities and hard temperature safety bounds. Standing house & space guidance is managed conversationally via Call Butler.",
         "data": {
           "ai_task_entity": "AI Task Entity",
           "weather_entity": "Weather Entity",
-          "alarm_entity": "Alarm Control Panel (optional)",
-          "house_notes": "Global House Notes"
-        },
-        "data_description": {
-          "house_notes": "Persistent context about your home and household routines (e.g. house orientation, pets, typical work-from-home patterns)."
+          "alarm_entity": "Alarm Control Panel (optional)"
         },
         "sections": {
           "safety_bounds": {
@@ -56,7 +53,7 @@
       },
       "spaces_menu": {
         "title": "Manage Spaces",
-        "description": "Select a space to edit its baseline schedules and notes, or add a new space.",
+        "description": "Select a space to edit its baseline schedules and sensors, or add a new space.",
         "data": {
           "space_action": "Space"
         }
@@ -69,12 +66,10 @@
           "unoccupied_schedule": "Unoccupied Baseline Schedule (optional)",
           "default_mode": "Default Mode",
           "presence_sensors": "Presence / Occupancy Sensors (optional)",
-          "space_notes": "Space Notes (optional)",
           "cancel": "Cancel Add"
         },
         "data_description": {
-          "default_mode": "Baseline used on a typical day (use Unoccupied for guest rooms or rarely used spaces).",
-          "space_notes": "Room-specific traits and presence sensor type/quirks (e.g. south-facing windows, woodstove, PIR motion sensor misses stationary person, mmWave radar, bed sensor, pets)."
+          "default_mode": "Baseline used on a typical day (use Unoccupied for guest rooms or rarely used spaces)."
         }
       },
       "space_edit": {
@@ -85,13 +80,11 @@
           "unoccupied_schedule": "Unoccupied Baseline Schedule (optional)",
           "default_mode": "Default Mode",
           "presence_sensors": "Presence / Occupancy Sensors (optional)",
-          "space_notes": "Space Notes (optional)",
           "delete_space": "Delete this space",
           "cancel": "Cancel Edit"
         },
         "data_description": {
-          "default_mode": "Baseline used on a typical day (use Unoccupied for guest rooms or rarely used spaces).",
-          "space_notes": "Room-specific traits and presence sensor type/quirks (e.g. south-facing windows, woodstove, PIR motion sensor misses stationary person, mmWave radar, bed sensor, pets)."
+          "default_mode": "Baseline used on a typical day (use Unoccupied for guest rooms or rarely used spaces)."
         }
       }
     },

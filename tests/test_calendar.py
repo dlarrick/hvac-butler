@@ -118,7 +118,7 @@ async def test_calendar_store_crud_boundaries_and_persistence(
 
 
 def test_build_briefing_prompt_includes_finalize_and_context() -> None:
-    """Verify Call Butler briefing prompt renders spaces, existing events, and finalize mode."""
+    """Verify Call Butler briefing prompt renders spaces, entities, standing notes, and finalize mode."""
     prompt = build_briefing_prompt(
         now_iso="2026-11-25T19:30:00-05:00",
         today_day="wednesday",
@@ -127,10 +127,24 @@ def test_build_briefing_prompt_includes_finalize_and_context() -> None:
                 "space_id": "guest_bedroom",
                 "name": "Guest Bedroom",
                 "default_mode": "unoccupied",
-                "space_notes": "PIR sensor",
             }
         ],
-        house_notes="Victorian home",
+        entities=[
+            {
+                "entity_id": "binary_sensor.guest_pir",
+                "name": "Guest PIR",
+                "category": "presence",
+                "scope": "guest_bedroom",
+                "current_state": "off",
+            }
+        ],
+        standing_notes=[
+            {
+                "uid": "abc123",
+                "scope": "house",
+                "text": "Victorian home; prioritize economy in unused rooms.",
+            }
+        ],
         upcoming_events=[],
         messages=[
             {
@@ -143,6 +157,10 @@ def test_build_briefing_prompt_includes_finalize_and_context() -> None:
     assert "FINALIZE MODE" in prompt
     assert "guest_bedroom" in prompt
     assert "calendar_actions" in prompt
+    assert "note_actions" in prompt
+    assert "binary_sensor.guest_pir" in prompt
+    assert "Nightly Macro-Planner" in prompt
+    assert "Intraday Reviser" in prompt
 
 
 @pytest.mark.asyncio

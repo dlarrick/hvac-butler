@@ -12,11 +12,11 @@ Static thermostat schedules don't know that a howling windstorm makes 68°F feel
 
 ## How It Works
 
-1. **Nightly Planning (9:00 PM):** Reviews tomorrow's weather forecast, your occupied/unoccupied baseline routines, Butler's private calendar notes, and persistent notes about your house and rooms (*"south-facing windows"*, *"woodstove in living room"*, *"dogs stay downstairs"*) to craft a tailored schedule for tonight and tomorrow.
-2. **Attentive Intraday Adjustments:** Stays quiet during normal operation and wakes up only when reality changes — alarm armed away/disarmed, sustained presence/vacancy in a room, or a timed Butler calendar event starting/ending — updating the remaining day's schedule and (when appropriate) issuing a temporary decaying comfort boost.
-3. **Call Butler & Private Calendar (`calendar.hvac_butler_notes`):** Click **Call Butler** on the dashboard card to have a quick conversation about upcoming guests, hosting, travel, or schedule changes. The Butler asks any brief HVAC clarifying questions it needs and writes auto-expiring notes to its own standard Home Assistant calendar (`calendar.hvac_butler_notes`, visible in HA's native Calendar view with delete-only recovery).
+1. **Nightly Planning (9:00 PM):** Reviews tomorrow's weather forecast, your occupied/unoccupied baseline routines, Butler's private calendar notes, and standing house/room guidance in Butler's Notebook (*"prioritize saving energy in unused rooms"*, *"south-facing windows"*, *"TV Room motion sensor misses still viewers"*) to craft a tailored schedule for tonight and tomorrow.
+2. **Attentive Intraday Adjustments:** Stays quiet during normal operation and wakes up only when reality changes — alarm armed away/disarmed, sustained presence/vacancy in a room, a timed Butler calendar event starting/ending, or a standing Notebook update — updating the remaining day's schedule and (when appropriate) issuing a temporary decaying comfort boost.
+3. **Call Butler, Private Calendar & Standing Notebook:** Click **Call Butler** on the dashboard card to discuss either **upcoming/recurring plans** (guests, hosting, travel, schedule changes) or **standing house & room guidance** (comfort vs. economy posture, room habits, sensor interpretation). The Butler sees your live configured spaces and sensors, asks sharp clarifying questions if anything is ambiguous or missing a sensor, and files each item automatically into `calendar.hvac_butler_notes` (visible in HA's native Calendar view with delete-only recovery) or Butler's standing Notebook (`sensor.hvac_butler_notebook`).
 4. **Native Home Assistant Schedules & Shadow Mode:** Writes directly to native Home Assistant `schedule.*` helpers (`schedule.<space>_butler`) so you can inspect the Butler's proposed plan alongside your existing schedules before ever handing over control.
-5. **Trust, but Verify:** Every AI proposal passes through deterministic Python guardrails that enforce hard temperature bounds, deadband separation, maximum deviation limits from your baselines, and automatic fallback to your baseline schedule if anything looks off.
+5. **Trust, but Verify & Deterministic Fallback:** Every AI proposal passes through deterministic Python guardrails that enforce hard temperature bounds, deadband separation, maximum deviation limits from your baselines, and automatic fallback when anything looks off. If your AI provider is unreachable or rate-limited, HVAC Butler automatically degrades to its built-in **Deterministic Heuristic Fallback** (marked `Basic` on the card).
 
 ## Dashboard Card
 
@@ -31,9 +31,17 @@ days: 2  # optional (1–7 days, default: 2)
 
 - **Activity Timeline (All Spaces or Per-Space):** Switch between **All spaces** and any individual space to browse Butler's decisions in a scrollable timeline (default 2 days), or click **Check Now** / **Run Plan** to trigger an on-demand intraday check or daily plan.
   - **Pinned Plan Bar & Noise Reduction:** A 1-line **Plan** call-out stays pinned at the top while each daily `Plan` also keeps its chronological spot in the timeline; consecutive unchanged checks collapse into an expandable row.
-  - **Deterministic Badges:** Primary badges (`Plan`, `Presence`, `Arm/Disarm`, `Calendar`, `Manual Check`) show *what triggered* the run; secondary badges (`Adjusted`, `Comfort Boost`, `Fallback`) show actions actually taken.
+  - **Deterministic Badges:** Primary badges (`Plan`, `Presence`, `Arm/Disarm`, `Calendar`, `Notebook`, `Manual Check`) show *what triggered* the run; secondary badges (`Adjusted`, `Comfort Boost`, `Basic`, `Fallback`) show actions actually taken.
   - **Detail Modal:** Click any row for the AI's verbatim commentary, before/after schedule diffs, and collapsible technical details.
-- **Call Butler & Private Calendar:** Tap **Call Butler** in the header to discuss upcoming events (e.g., guests, hosting, travel, or late bedtimes). Click **Done** to save Butler's notes to `calendar.hvac_butler_notes` (and re-evaluate immediately if active today/tonight), or **Cancel** to discard.
+- **Call Butler, Private Calendar & Standing Notebook:** Tap **Call Butler** in the header to discuss upcoming events, schedule changes, or house and space preferences. Click **Done** to save Butler's notes to `calendar.hvac_butler_notes` and/or `sensor.hvac_butler_notebook` (triggering an immediate re-evaluation when active), or **Cancel** to discard.
+
+To display Butler's standing house & space guidance on any dashboard, add a standard Home Assistant **Markdown** card:
+
+```yaml
+type: markdown
+title: Butler's Notebook
+content: "{{ state_attr('sensor.hvac_butler_notebook', 'markdown') }}"
+```
 
 <img src="docs/images/hvac_butler_call_modal.png" alt="Call Butler Briefing Dialog" width="495">
 
@@ -60,10 +68,19 @@ Copy the `custom_components/hvac_butler` directory into your Home Assistant `<co
 HVAC Butler is configured entirely through the Home Assistant UI (**Settings → Devices & Services → Add Integration → HVAC Butler**):
 
 1. **Initial Setup:** Select your Home Assistant `ai_task` entity, `weather` entity, and optional `alarm_control_panel` entity. If [HVAC Fusion](https://github.com/dlarrick/hvac-fusion) is installed, existing spaces are pre-populated automatically.
-2. **Global Settings & Safety Bounds (Configure):** Add global house notes and set deterministic temperature limits (`min_heat_temp`, `max_heat_temp`, `min_cool_temp`, `max_cool_temp`, and `max_ai_delta_f`).
-3. **Manage Spaces (Configure):** For each space, link its `climate.*` entity, occupied baseline `schedule.*`, optional unoccupied `schedule.*`, default mode, optional presence sensors, and room-specific notes (noting presence sensor types such as PIR motion, mmWave radar, or bed sensors helps the AI interpret occupancy behavior).
+2. **Global Settings & Safety Bounds (Configure):** Configure your AI task, weather, optional alarm panel, and deterministic temperature limits (`min_heat_temp`, `max_heat_temp`, `min_cool_temp`, `max_cool_temp`, and `max_ai_delta_f`).
+3. **Manage Spaces (Configure):** For each space, link its `climate.*` entity, occupied baseline `schedule.*`, optional unoccupied `schedule.*`, default mode, and optional presence sensors.
+4. **Standing Guidance (Call Butler):** Open **Call Butler** on the dashboard card to share house-wide or room-specific preferences, comfort-vs-economy posture, and sensor quirks—the Butler interviews you to make sure every note is grounded and actionable before saving it to its Notebook.
 
 HVAC Butler automatically creates and maintains a native `schedule.<space>_butler` helper for each space (and registers a `"Butler"` preset on HVAC Fusion spaces). You can run in **shadow mode** for as long as you like by leaving your thermostats on your existing preset while reviewing Butler's proposed schedules and activity card.
+
+## Deterministic Heuristic Fallback (`Basic` Mode)
+
+If your configured `ai_task` provider fails or is rate-limited after retries, HVAC Butler automatically falls back to pure-Python heuristics (flagged with a `Basic` badge on the card) while still enforcing all temperature guardrails:
+
+- **Nightly Planning:** Starts from each space's default baseline (`occupied` vs. `unoccupied`). During severe cold or wintry/windy storms, shifts the morning warm-up boundary earlier and applies a modest operative heating offset; during extreme heatwaves, shifts daytime pre-cooling earlier. On ordinary days, leaves baselines unchanged.
+- **Intraday Revisions:** Switches spaces to their unoccupied baseline when the alarm arms away, reverts to each space's default mode when disarmed/armed home, and promotes/demotes spaces on sustained debounced presence (`on`/`off`) transitions.
+- **Scope:** Heuristic mode is intentionally neutral and deterministic—it does **not** interpret natural-language standing Notebook guidance or calendar `day_notes`, which resume automatically as soon as the AI provider recovers.
 
 ## Compatibility
 

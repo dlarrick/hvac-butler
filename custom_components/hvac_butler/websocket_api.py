@@ -178,6 +178,7 @@ async def ws_brief_butler(
             )
         ],
         vol.Optional("calendar_actions", default=[]): list,
+        vol.Optional("note_actions", default=[]): list,
     }
 )
 @websocket_api.async_response
@@ -186,7 +187,7 @@ async def ws_brief_commit(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Finalize and commit calendar notes from a 'Call Butler' conversation."""
+    """Finalize and commit calendar & notebook notes from a 'Call Butler' conversation."""
     coordinator = _get_coordinator(hass)
     if coordinator is None:
         connection.send_error(
@@ -196,7 +197,9 @@ async def ws_brief_commit(
 
     try:
         result = await coordinator.async_commit_briefing(
-            msg["messages"], proposed_actions=msg.get("calendar_actions") or []
+            msg["messages"],
+            proposed_actions=msg.get("calendar_actions") or [],
+            proposed_note_actions=msg.get("note_actions") or [],
         )
     except Exception as err:
         connection.send_error(

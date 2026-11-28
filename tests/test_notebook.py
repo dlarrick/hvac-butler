@@ -1,0 +1,369 @@
+"""Tests for Butler's standing Notebook store, sensor, live entity inventory, and Call Butler note_actions."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from homeassistant.const import CONF_NAME
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry
+
+from custom_components.hvac_butler.const import (
+    CONF_AI_TASK_ENTITY,
+    CONF_ALARM_ENTITY,
+    CONF_CLIMATE_ENTITY,
+    CONF_DEFAULT_MODE,
+    CONF_OCCUPIED_SCHEDULE,
+    CONF_PRESENCE_SENSORS,
+    CONF_SPACES,
+    CONF_UNOCCUPIED_SCHEDULE,
+    CONF_WEATHER_ENTITY,
+    DAYS_OF_WEEK,
+    DOMAIN,
+)
+from custom_components.hvac_butler.notebook_store import (
+    HOUSE_SCOPE,
+    ButlerNotebookStore,
+)
+
+
+@pytest.mark.asyncio
+async def test_notebook_store_crud_scope_validation_and_markdown(
+    hass: HomeAssistant,
+) -> None:
+    """Verify ButlerNotebookStore add/update/delete, scope validation, persistence, and Markdown rendering."""
+    tz = dt_util.DEFAULT_TIME_ZONE
+    now = datetime(2026, 11, 27, 21, 15, 0, tzinfo=tz)
+
+    store = ButlerNotebookStore(hass)
+    await store.async_load()
+    assert "No standing guidance notes yet" in store.format_markdown()
+
+    counts, affected = await store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "scope": "house",
+                "text": "Prefer saving energy over extra coziness unless outdoor temp is below 20°F.",
+            },
+            {
+                "action": "add",
+                "scope": "tv_room",
+                "text": "TV Room is typically used 7–10 PM on weeknights; no presence sensor installed.",
+            },
+            {
+                "action": "add",
+                "scope": "nonexistent_room",
+                "text": "Should be ignored because scope is invalid.",
+            },
+        ],
+        now=now,
+        valid_space_ids={"tv_room", "first_floor"},
+    )
+    assert counts == {"added": 2, "updated": 0, "deleted": 0}
+    assert len(affected) == 2
+    assert len(store.notes) == 2
+
+    house_text = store.format_notes_for_scope(HOUSE_SCOPE)
+    assert "Prefer saving energy" in house_text
+    tv_text = store.format_notes_for_scope("tv_room")
+    assert "7–10 PM on weeknights" in tv_text
+    assert store.format_notes_for_scope("first_floor") == ""
+
+    md = store.format_markdown({"tv_room": "TV Room", "first_floor": "First Floor"})
+    assert "### House" in md
+    assert "### TV Room" in md
+    assert "### First Floor" not in md
+
+    # Update the TV Room note by uid
+    tv_uid = next(n.uid for n in store.notes if n.scope == "tv_room")
+    counts2, _ = await store.async_apply_actions(
+        [
+            {
+                "action": "update",
+                "uid": tv_uid,
+                "scope": "tv_room",
+                "text": "TV Room used 7–11 PM daily.",
+            }
+        ],
+        now=now,
+        valid_space_ids={"tv_room", "first_floor"},
+    )
+    assert counts2 == {"added": 0, "updated": 1, "deleted": 0}
+    assert "7–11 PM daily" in store.format_notes_for_scope("tv_room")
+
+    # Reload into a fresh store instance to verify HA Store persistence
+    store2 = ButlerNotebookStore(hass)
+    await store2.async_load()
+    assert len(store2.notes) == 2
+    assert "7–11 PM daily" in store2.format_notes_for_scope("tv_room")
+
+    # Delete by uid
+    counts3, _ = await store2.async_apply_actions(
+        [{"action": "delete", "uid": tv_uid}],
+        now=now,
+    )
+    assert counts3 == {"added": 0, "updated": 0, "deleted": 1}
+    assert len(store2.notes) == 1
+    assert store2.format_notes_for_scope("tv_room") == ""
+
+
+@pytest.mark.asyncio
+async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
+    hass: HomeAssistant,
+) -> None:
+    """End-to-end: Call Butler sees live entity states, commits note_actions, updates sensor & re-evaluates."""
+    ws_owner = MagicMock()
+    storage_data: dict[str, Any] = {}
+
+    class _FakeCollection:
+        data = storage_data
+
+        async def async_create_item(self, data: dict[str, Any]) -> dict[str, Any]:
+            slug = data["name"].lower().replace(" ", "_")
+            item = {"id": slug, **data}
+            storage_data[slug] = item
+            return item
+
+        async def async_update_item(
+            self, item_id: str, data: dict[str, Any]
+        ) -> dict[str, Any]:
+            item = {"id": item_id, **data}
+            storage_data[item_id] = item
+            return item
+
+    ws_owner.storage_collection = _FakeCollection()
+    bound = MagicMock()
+    bound.__self__ = ws_owner
+    hass.data.setdefault("websocket_api", {})["schedule/update"] = (bound, None)
+
+    hass.states.async_set(
+        "weather.home",
+        "cloudy",
+        {
+            "friendly_name": "Home Weather",
+            "temperature": 38.0,
+            "temperature_unit": "°F",
+        },
+    )
+    hass.states.async_set(
+        "alarm_control_panel.home",
+        "disarmed",
+        {"friendly_name": "House Alarm"},
+    )
+    hass.states.async_set(
+        "climate.tv_room_space",
+        "heat_cool",
+        {
+            "friendly_name": "TV Room Space",
+            "space_id": "tv_room",
+            "current_temperature": 65.0,
+            "preset_mode": "Butler",
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            "schedule_editing": False,
+        },
+    )
+    hass.states.async_set(
+        "binary_sensor.tv_room_motion",
+        "off",
+        {"friendly_name": "TV Room Motion", "device_class": "motion"},
+    )
+
+    occ_week = {
+        day: [
+            {
+                "from": "00:00:00",
+                "to": "24:00:00",
+                "data": {"hvac_mode": "heat_cool", "heat_to": 68.0, "cool_to": 74.0},
+            }
+        ]
+        for day in DAYS_OF_WEEK
+    }
+    unocc_week = {
+        day: [
+            {
+                "from": "00:00:00",
+                "to": "24:00:00",
+                "data": {"hvac_mode": "heat_cool", "heat_to": 60.0, "cool_to": 80.0},
+            }
+        ]
+        for day in DAYS_OF_WEEK
+    }
+
+    async def _handle_get_schedule(call: ServiceCall) -> dict[str, Any]:
+        eid = call.data["entity_id"]
+        if eid == "schedule.tv_occ":
+            return {eid: occ_week}
+        if eid == "schedule.tv_unocc":
+            return {eid: unocc_week}
+        return {eid: {day: [] for day in DAYS_OF_WEEK}}
+
+    captured_prompts: list[tuple[str, str]] = []
+
+    async def _handle_generate_data(call: ServiceCall) -> dict[str, Any]:
+        task_name = call.data["task_name"]
+        instructions = call.data["instructions"]
+        captured_prompts.append((task_name, instructions))
+        if task_name == "hvac_butler_briefing":
+            return {
+                "data": json.dumps(
+                    {
+                        "reply": "Got it—I've saved your TV Room guidance and economy preference.",
+                        "ready_to_commit": True,
+                        "calendar_actions": [],
+                        "note_actions": [
+                            {
+                                "action": "add",
+                                "scope": "house",
+                                "text": "Favor economy over extra comfort on mild days.",
+                            },
+                            {
+                                "action": "add",
+                                "scope": "tv_room",
+                                "text": "TV Room is mainly used evenings; motion sensor may miss still viewers.",
+                            },
+                        ],
+                    }
+                )
+            }
+        if task_name == "hvac_butler_nightly_plan":
+            return {
+                "data": json.dumps(
+                    {
+                        "spaces": {
+                            "tv_room": {
+                                "tonight_remaining": [
+                                    {
+                                        "from": "21:00:00",
+                                        "to": "24:00:00",
+                                        "data": {
+                                            "hvac_mode": "heat_cool",
+                                            "heat_to": 68.0,
+                                            "cool_to": 74.0,
+                                        },
+                                    }
+                                ],
+                                "tomorrow": occ_week["monday"],
+                                "daily_plan_summary": "Applied standing TV Room guidance.",
+                            }
+                        }
+                    }
+                )
+            }
+        return {
+            "data": json.dumps(
+                {
+                    "spaces": {
+                        "tv_room": {
+                            "schedule_updates": None,
+                            "comfort_boost": None,
+                            "intraday_explanation": "Standing guidance noted.",
+                        }
+                    }
+                }
+            )
+        }
+
+    hass.services.async_register(
+        "schedule",
+        "get_schedule",
+        _handle_get_schedule,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _handle_generate_data,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.gemini",
+            CONF_WEATHER_ENTITY: "weather.home",
+            CONF_ALARM_ENTITY: "alarm_control_panel.home",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.tv_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.tv_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.tv_unocc",
+                    CONF_DEFAULT_MODE: "unoccupied",
+                    CONF_PRESENCE_SENSORS: ["binary_sensor.tv_room_motion"],
+                }
+            ],
+        },
+        options={},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+
+    # Notebook sensor starts at 0
+    nb_state = hass.states.get("sensor.hvac_butler_notebook")
+    assert nb_state is not None
+    assert nb_state.state == "0"
+    assert "No standing guidance notes yet" in nb_state.attributes["markdown"]
+
+    # Turn 1: Call Butler sees live entity state ("off")
+    turn1 = await coordinator.async_brief_butler(
+        [
+            {
+                "role": "user",
+                "content": "We mostly watch TV in the evening and prefer economy.",
+            }
+        ]
+    )
+    assert len(turn1["note_actions"]) == 2
+    brief_prompt_1 = captured_prompts[-1][1]
+    assert "binary_sensor.tv_room_motion" in brief_prompt_1
+    assert '"current_state": "off"' in brief_prompt_1
+    assert "alarm_control_panel.home" in brief_prompt_1
+
+    # Flip live sensor state -> next turn sees fresh "on" state!
+    hass.states.async_set(
+        "binary_sensor.tv_room_motion",
+        "on",
+        {"friendly_name": "TV Room Motion", "device_class": "motion"},
+    )
+    await coordinator.async_brief_butler(
+        [{"role": "user", "content": "I walked into the TV Room—do you see it now?"}]
+    )
+    brief_prompt_2 = captured_prompts[-1][1]
+    assert '"current_state": "on"' in brief_prompt_2
+
+    # Commit note_actions -> updates notebook sensor & triggers immediate re-evaluation
+    commit_res = await coordinator.async_commit_briefing(
+        [{"role": "user", "content": "Save those notes."}],
+        proposed_note_actions=turn1["note_actions"],
+    )
+    await hass.async_block_till_done()
+
+    assert commit_res["notes_committed"] == {"added": 2, "updated": 0, "deleted": 0}
+    assert commit_res["triggered_reeval"] is True
+
+    nb_state_after = hass.states.get("sensor.hvac_butler_notebook")
+    assert nb_state_after is not None
+    assert nb_state_after.state == "2"
+    assert "### House" in nb_state_after.attributes["markdown"]
+    assert "### TV Room" in nb_state_after.attributes["markdown"]
+    assert "Favor economy over extra comfort" in nb_state_after.attributes["markdown"]
+
+    # Verify the triggered re-evaluation prompt actually received the new standing notes!
+    reeval_prompts = [
+        p
+        for name, p in captured_prompts
+        if name in ("hvac_butler_nightly_plan", "hvac_butler_intraday_revision")
+    ]
+    assert len(reeval_prompts) >= 1
+    assert "Favor economy over extra comfort" in reeval_prompts[-1]
+    assert "motion sensor may miss still viewers" in reeval_prompts[-1]

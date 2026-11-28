@@ -37,6 +37,7 @@ async def async_setup_entry(
             HvacButlerStatusSensor(coordinator),
             HvacButlerDailyPlanSummarySensor(coordinator),
             HvacButlerIntradayExplanationSensor(coordinator),
+            HvacButlerNotebookSensor(coordinator),
         ]
     )
 
@@ -199,4 +200,31 @@ class HvacButlerIntradayExplanationSensor(HvacButlerSensorBase):
             "space_explanations": dict(self.coordinator.space_intraday_explanations),
             "last_trigger": self.coordinator.last_trigger,
             "updated_at": self.coordinator.last_intraday_run,
+        }
+
+
+class HvacButlerNotebookSensor(HvacButlerSensorBase):
+    """Exposes Butler's standing house & space guidance notes (Markdown-card ready)."""
+
+    _attr_translation_key = "notebook"
+    _attr_icon = "mdi:notebook-outline"
+
+    def __init__(self, coordinator: HvacButlerCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry_id}_notebook"
+        self._attr_name = "Notebook"
+
+    @property
+    def native_value(self) -> int:
+        return len(self.coordinator.notebook_store.notes)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        space_names = self.coordinator.get_space_name_map()
+        structured = self.coordinator.notebook_store.to_structured_dict(space_names)
+        return {
+            "markdown": self.coordinator.notebook_store.format_markdown(space_names),
+            "house": structured["house"],
+            "spaces": structured["spaces"],
+            "notes": structured["notes"],
         }

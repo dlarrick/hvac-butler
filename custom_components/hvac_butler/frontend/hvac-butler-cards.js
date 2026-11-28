@@ -701,6 +701,8 @@ function formatTriggerLabel(trigger) {
       return "Arm/Disarm";
     case "manual_intraday":
       return "Manual Check";
+    case "notebook_updated":
+      return "Notebook";
     default:
       return trigger.type.replace(/_/g, " ");
   }
@@ -727,6 +729,9 @@ function formatTriggerDetail(trigger) {
     const from = trigger.from || "?";
     const to = trigger.to || "?";
     return `Triggered by alarm ${from} → ${to}`;
+  }
+  if (trigger.type === "notebook_updated") {
+    return "Triggered by standing Notebook guidance update";
   }
   return `Triggered by ${trigger.type}`;
 }
@@ -834,7 +839,7 @@ let ButlerTimelineView = class extends i {
     const t2 = (_a2 = entry.trigger) == null ? void 0 : _a2.type;
     if (t2 === "presence_change") return "badge-trigger-presence";
     if (t2 === "alarm_change") return "badge-trigger-alarm";
-    if (t2 === "calendar_event") return "badge-trigger-calendar";
+    if (t2 === "calendar_event" || t2 === "notebook_updated") return "badge-trigger-calendar";
     return "badge-trigger-plan";
   }
   _renderEntryRow(entry) {
@@ -1796,6 +1801,7 @@ let ButlerBriefModal = class extends i {
     super(...arguments);
     this._messages = [];
     this._pendingActions = [];
+    this._pendingNoteActions = [];
     this._draft = "";
     this._sending = false;
     this._committing = false;
@@ -1814,7 +1820,7 @@ let ButlerBriefModal = class extends i {
       this._messages = [
         {
           role: "assistant",
-          content: `${greeting}! Tell me about any upcoming guests, events, travel, or schedule changes—I'll ask any quick HVAC questions and note them on my calendar.`
+          content: `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.`
         }
       ];
     }
@@ -1860,6 +1866,9 @@ let ButlerBriefModal = class extends i {
       if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
         this._pendingActions = resp.calendar_actions;
       }
+      if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
+        this._pendingNoteActions = resp.note_actions;
+      }
       this._scrollToBottom();
     } catch (err) {
       this._error = err instanceof Error ? err.message : (err == null ? void 0 : err.message) || "Failed to reach HVAC Butler.";
@@ -1877,6 +1886,7 @@ let ButlerBriefModal = class extends i {
       return;
     }
     const actionsToSend = pendingText ? [] : this._pendingActions;
+    const noteActionsToSend = pendingText ? [] : this._pendingNoteActions;
     this._messages = finalMessages;
     this._draft = "";
     this._error = null;
@@ -1885,7 +1895,8 @@ let ButlerBriefModal = class extends i {
       const resp = await this.hass.callWS({
         type: "hvac_butler/brief_commit",
         messages: finalMessages,
-        calendar_actions: actionsToSend
+        calendar_actions: actionsToSend,
+        note_actions: noteActionsToSend
       });
       this.dispatchEvent(
         new CustomEvent("brief-committed", {
@@ -1916,7 +1927,7 @@ let ButlerBriefModal = class extends i {
             <div class="header-titles">
               <span class="header-title">Call Butler</span>
               <span class="header-sub">
-                Discuss upcoming events for Butler's calendar
+                Upcoming events &amp; standing house or space guidance
               </span>
             </div>
           </div>
@@ -1952,7 +1963,7 @@ let ButlerBriefModal = class extends i {
         <div class="composer">
           <textarea
             rows="2"
-            placeholder="Tell the butler about upcoming events that affect the home's climate controls."
+            placeholder="Share upcoming plans or guidance for the house and spaces…"
             .value=${this._draft}
             ?disabled=${busy}
             @input=${(e2) => {
@@ -2254,6 +2265,9 @@ __decorateClass$1([
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingActions", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_pendingNoteActions", 2);
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_draft", 2);
@@ -2575,7 +2589,7 @@ let HvacButlerCard = class extends i {
               @click=${() => {
       this._showBriefModal = true;
     }}
-              title="Talk to HVAC Butler about upcoming events or schedule changes"
+              title="Talk to HVAC Butler about upcoming events or house and space guidance"
             >
               <img class="call-butler-avatar" src=${BUTLER_HEAD_DATA_URI} alt="" />
               <span>Call Butler</span>

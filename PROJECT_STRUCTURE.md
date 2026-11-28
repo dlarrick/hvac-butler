@@ -35,6 +35,7 @@ hvac-butler/
 │       ├── heuristics.py               # Pure-Python deterministic non-AI fallback planners
 │       ├── journal.py                  # HA Store-backed 7-day versioned rolling activity journal
 │       ├── manifest.json               # Home Assistant integration manifest
+│       ├── notebook_store.py           # HA Store-backed standing house & space guidance (Butler's Notebook)
 │       ├── prompts.py                  # Pure-Python prompt & compact context builders
 │       ├── schedule_store.py           # Native HA schedule.get_schedule reader & ScheduleStorageCollection writer
 │       ├── schedule_utils.py           # Schedule block parsing, slicing, merging, HA payloads
@@ -67,6 +68,7 @@ hvac-butler/
     ├── test_guardrails.py              # Directed deadband, hard bounds, mode coercion, delta clamp, fallback tests
     ├── test_heuristics.py              # Deterministic non-AI heuristic fallback & LLM outage degradation tests
     ├── test_journal.py                 # Journal persistence, pruning, schema versioning, and WebSocket API tests
+    ├── test_notebook.py                # Standing Notebook store, sensor, live inventory & Call Butler note_actions tests
     ├── test_prompts.py                 # Forecast condensation, nightly/intraday prompt tests
     └── test_schedule_utils.py          # Time parsing, slicing, merging, 7-day payload tests
 ```
