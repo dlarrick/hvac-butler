@@ -29,13 +29,15 @@ hvac-butler/
 │       ├── calendar_store.py           # HA Store-backed Butler calendar events, day_notes & boundary triggers
 │       ├── config_flow.py              # Initial onboarding & 2-menu Options Flow (with hvac_fusion auto-discovery)
 │       ├── const.py                    # Domain constants, config keys, and baked-in defaults
-│       ├── coordinator.py              # Nightly 21:00 macro-planner & event-driven intraday coordinator
+│       ├── coordinator.py              # Nightly 21:00 macro-planner, intraday loop & external calendar scanner
+│       ├── external_calendars.py       # Read-only HA calendar.* reader, diffing & clarification tracking store
 │       ├── frontend_loader.py          # Content-hashed auto-registration for hvac-butler-cards.js
 │       ├── guardrails.py               # Deterministic 'Trust, but Verify' validator & clamping
 │       ├── heuristics.py               # Pure-Python deterministic non-AI fallback planners
 │       ├── journal.py                  # HA Store-backed 7-day versioned rolling activity journal
 │       ├── manifest.json               # Home Assistant integration manifest
 │       ├── notebook_store.py           # HA Store-backed standing house & space guidance (Butler's Notebook)
+│       ├── presence.py                 # Deterministic 4-state multi-sensor occupancy tracker & sensor profiles
 │       ├── prompts.py                  # Pure-Python prompt & compact context builders
 │       ├── schedule_store.py           # Native HA schedule.get_schedule reader & ScheduleStorageCollection writer
 │       ├── schedule_utils.py           # Schedule block parsing, slicing, merging, HA payloads
@@ -65,10 +67,12 @@ hvac-butler/
     ├── test_calendar.py                # Calendar store, CalendarEntity, Call Butler briefing & day_notes tests
     ├── test_config_flow.py             # Onboarding, hvac_fusion pre-population, 2-menu Options Flow tests
     ├── test_coordinator.py             # End-to-end nightly plan, native schedule write, intraday & shadow-mode tests
+    ├── test_external_calendars.py      # External calendar scan, AI triage, time/content sync, deletes & Q&A tests
     ├── test_guardrails.py              # Directed deadband, hard bounds, mode coercion, delta clamp, fallback tests
     ├── test_heuristics.py              # Deterministic non-AI heuristic fallback & LLM outage degradation tests
     ├── test_journal.py                 # Journal persistence, pruning, schema versioning, and WebSocket API tests
     ├── test_notebook.py                # Standing Notebook store, sensor, live inventory & Call Butler note_actions tests
+    ├── test_presence.py                # 4-state occupancy state machine, sensor profiles & wakeup gating tests
     ├── test_prompts.py                 # Forecast condensation, nightly/intraday prompt tests
     └── test_schedule_utils.py          # Time parsing, slicing, merging, 7-day payload tests
 ```
