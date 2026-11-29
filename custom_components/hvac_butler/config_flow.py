@@ -13,7 +13,6 @@ from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import selector
 
 from .const import (
-    BUTLER_CALENDAR_ENTITY_ID,
     CONF_AI_TASK_ENTITY,
     CONF_ALARM_ENTITY,
     CONF_CALENDARS,
@@ -40,6 +39,7 @@ from .const import (
     MODE_UNOCCUPIED,
 )
 from .coordinator import derive_space_id_and_name
+from .external_calendars import get_own_calendar_entity_ids
 
 
 def _discover_hvac_fusion_spaces(hass: HomeAssistant) -> list[dict[str, Any]]:
@@ -158,13 +158,14 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         opts = self._ensure_working_options()
         errors: dict[str, str] = {}
 
+        own_calendars = get_own_calendar_entity_ids(self.hass)
         if user_input is not None:
             opts[CONF_AI_TASK_ENTITY] = user_input[CONF_AI_TASK_ENTITY]
             opts[CONF_WEATHER_ENTITY] = user_input.get(CONF_WEATHER_ENTITY) or ""
             opts[CONF_ALARM_ENTITY] = user_input.get(CONF_ALARM_ENTITY) or ""
             raw_cals = user_input.get(CONF_CALENDARS) or []
             opts[CONF_CALENDARS] = [
-                str(c) for c in raw_cals if c and str(c) != BUTLER_CALENDAR_ENTITY_ID
+                str(c) for c in raw_cals if c and str(c) not in own_calendars
             ]
 
             bounds = user_input.get("safety_bounds") or {}
@@ -201,12 +202,16 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             ),
             vol.Optional(
                 CONF_CALENDARS,
-                default=list(opts.get(CONF_CALENDARS) or []),
+                default=[
+                    c
+                    for c in (opts.get(CONF_CALENDARS) or [])
+                    if c and str(c) not in own_calendars
+                ],
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(
                     domain="calendar",
                     multiple=True,
-                    exclude_entities=[BUTLER_CALENDAR_ENTITY_ID],
+                    exclude_entities=sorted(own_calendars),
                 )
             ),
             vol.Required("safety_bounds"): section(

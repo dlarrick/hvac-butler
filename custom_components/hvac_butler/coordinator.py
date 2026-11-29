@@ -23,7 +23,6 @@ from homeassistant.util import slugify
 
 from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
-    BUTLER_CALENDAR_ENTITY_ID,
     BUTLER_PRESET_NAME,
     CONF_AI_TASK_ENTITY,
     CONF_ALARM_ENTITY,
@@ -60,6 +59,7 @@ from .external_calendars import (
     ExternalCalendarStore,
     ExternalEventState,
     async_fetch_external_events,
+    get_own_calendar_entity_ids,
 )
 from .guardrails import (
     GuardrailConfig,
@@ -246,11 +246,12 @@ class HvacButlerCoordinator:
 
     @property
     def configured_calendars(self) -> list[str]:
-        """Return configured read-only external calendar entity IDs."""
+        """Return configured read-only external calendar entity IDs (excluding Butler's own)."""
+        own_calendars = get_own_calendar_entity_ids(self.hass)
         return [
             str(c).strip()
             for c in (self.config.get(CONF_CALENDARS) or [])
-            if c and str(c).strip() != BUTLER_CALENDAR_ENTITY_ID
+            if c and str(c).strip() not in own_calendars
         ]
 
     def get_pending_questions_payload(self) -> list[dict[str, Any]]:

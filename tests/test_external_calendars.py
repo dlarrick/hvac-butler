@@ -305,3 +305,66 @@ def test_translations_and_strings_remain_identical() -> None:
     en = (base / "translations" / "en.json").read_text(encoding="utf-8")
     assert strings == en
     assert '"calendars"' in strings
+
+
+@pytest.mark.asyncio
+async def test_own_calendar_excluded_dynamically_from_registry(
+    hass: HomeAssistant,
+) -> None:
+    """Belt-and-suspenders: area-prefixed or renamed Butler calendar is excluded everywhere."""
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.hvac_butler.const import DOMAIN
+    from custom_components.hvac_butler.external_calendars import (
+        async_fetch_external_events,
+        get_own_calendar_entity_ids,
+    )
+
+    ent_reg = er.async_get(hass)
+    ent_reg.async_get_or_create(
+        "calendar",
+        DOMAIN,
+        "entry1_notes",
+        suggested_object_id="basement_hvac_butler_notes",
+    )
+
+    own = get_own_calendar_entity_ids(hass)
+    assert "calendar.basement_hvac_butler_notes" in own
+    assert BUTLER_CALENDAR_ENTITY_ID in own
+
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "own_cal_exclude",
+        {
+            CONF_NAME: "Basement HVAC Butler",
+            CONF_CALENDARS: [
+                "calendar.family",
+                "calendar.basement_hvac_butler_notes",
+                BUTLER_CALENDAR_ENTITY_ID,
+            ],
+            CONF_SPACES: [],
+        },
+    )
+    assert coordinator.configured_calendars == ["calendar.family"]
+
+    called_eids: list[str] = []
+
+    async def _fake_get_events(call: ServiceCall) -> dict[str, Any]:
+        eid = call.data["entity_id"]
+        called_eids.append(eid)
+        return {eid: {"events": []}}
+
+    hass.services.async_register(
+        "calendar",
+        "get_events",
+        _fake_get_events,
+        supports_response=SupportsResponse.ONLY,
+    )
+    now = dt_util.now()
+    await async_fetch_external_events(
+        hass,
+        ["calendar.family", "calendar.basement_hvac_butler_notes"],
+        now,
+        now + timedelta(days=2),
+    )
+    assert called_eids == ["calendar.family"]
