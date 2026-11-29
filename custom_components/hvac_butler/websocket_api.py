@@ -32,6 +32,7 @@ def _get_coordinator(hass: HomeAssistant) -> HvacButlerCoordinator | None:
         vol.Optional("space_id"): str,
         vol.Optional("days"): vol.All(vol.Coerce(int), vol.Range(min=1, max=7)),
         vol.Optional("limit"): vol.All(vol.Coerce(int), vol.Range(min=1, max=500)),
+        vol.Optional("dashboard_path"): str,
     }
 )
 @callback
@@ -40,13 +41,19 @@ def ws_get_journal(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return Butler runtime status, configured spaces, and journal entries."""
+    """Return Butler runtime status, configured spaces, pending questions, and journal entries."""
     coordinator = _get_coordinator(hass)
     if coordinator is None:
         connection.send_error(
             msg["id"], "not_loaded", "HVAC Butler is not currently loaded."
         )
         return
+
+    dash_path = msg.get("dashboard_path")
+    if isinstance(dash_path, str) and dash_path.startswith("/"):
+        hass.async_create_task(
+            coordinator.external_calendars.async_set_dashboard_path(dash_path)
+        )
 
     space_id = msg.get("space_id") or None
     days = int(msg["days"]) if msg.get("days") is not None else None
@@ -66,6 +73,7 @@ def ws_get_journal(
             "spaces": coordinator.get_spaces_summary(),
             "entries": entries,
             "latest_plan": latest_plan,
+            "pending_questions": coordinator.get_pending_questions_payload(),
         },
     )
 
@@ -179,6 +187,7 @@ async def ws_brief_butler(
         ],
         vol.Optional("calendar_actions", default=[]): list,
         vol.Optional("note_actions", default=[]): list,
+        vol.Optional("question_resolutions", default=[]): list,
     }
 )
 @websocket_api.async_response
@@ -200,6 +209,7 @@ async def ws_brief_commit(
             msg["messages"],
             proposed_actions=msg.get("calendar_actions") or [],
             proposed_note_actions=msg.get("note_actions") or [],
+            proposed_question_resolutions=msg.get("question_resolutions") or [],
         )
     except Exception as err:
         connection.send_error(

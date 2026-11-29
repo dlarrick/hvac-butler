@@ -16,16 +16,19 @@ from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_state_change_event,
     async_track_time_change,
+    async_track_time_interval,
 )
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
 from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
+    BUTLER_CALENDAR_ENTITY_ID,
     BUTLER_PRESET_NAME,
     CONF_AI_TASK_ENTITY,
     CONF_ALARM_ENTITY,
     CONF_BUTLER_SCHEDULE,
+    CONF_CALENDARS,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
     CONF_MAX_AI_DELTA_F,
@@ -44,11 +47,19 @@ from .const import (
     DEFAULT_MAX_HEAT_TEMP,
     DEFAULT_MIN_COOL_TEMP,
     DEFAULT_MIN_HEAT_TEMP,
+    EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS,
+    EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES,
+    EXTERNAL_CALENDAR_URGENT_HOURS,
     INTRADAY_COOLDOWN_MINUTES,
     MIN_DEADBAND_F,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
     NIGHTLY_PLAN_MINUTE,
+)
+from .external_calendars import (
+    ExternalCalendarStore,
+    ExternalEventState,
+    async_fetch_external_events,
 )
 from .guardrails import (
     GuardrailConfig,
@@ -73,6 +84,7 @@ from .prompts import (
     SpaceIntradayContext,
     SpaceNightlyContext,
     build_briefing_prompt,
+    build_calendar_triage_prompt,
     build_intraday_prompt,
     build_nightly_prompt,
     summarize_forecast,
@@ -201,6 +213,9 @@ class HvacButlerCoordinator:
         self.journal = HvacButlerJournal(hass)
         self.calendar_store = ButlerCalendarStore(hass)
         self.notebook_store = ButlerNotebookStore(hass)
+        self.external_calendars = ExternalCalendarStore(hass)
+        self._calendar_scan_lock = asyncio.Lock()
+        self._startup_scan_cancel: Callable[[], None] | None = None
 
     @property
     def guardrails(self) -> GuardrailConfig:
@@ -228,6 +243,22 @@ class HvacButlerCoordinator:
     def spaces(self) -> list[dict[str, Any]]:
         """Return configured spaces."""
         return list(self.config.get(CONF_SPACES, []))
+
+    @property
+    def configured_calendars(self) -> list[str]:
+        """Return configured read-only external calendar entity IDs."""
+        return [
+            str(c).strip()
+            for c in (self.config.get(CONF_CALENDARS) or [])
+            if c and str(c).strip() != BUTLER_CALENDAR_ENTITY_ID
+        ]
+
+    def get_pending_questions_payload(self) -> list[dict[str, Any]]:
+        """Return serialized pending external calendar questions sorted soonest-first."""
+        return [
+            rec.to_question_dict()
+            for rec in self.external_calendars.get_pending_questions(dt_util.now())
+        ]
 
     def register_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
         """Register an entity state update callback."""
@@ -403,6 +434,10 @@ class HvacButlerCoordinator:
             for ev in self.calendar_store.get_upcoming_events(now_local, days=30)
         ]
         standing_notes = [n.to_prompt_dict() for n in self.notebook_store.notes]
+        pending_questions = [
+            rec.to_question_dict()
+            for rec in self.external_calendars.get_pending_questions(now_local)
+        ]
         prompt = build_briefing_prompt(
             now_iso=now_local.isoformat(),
             today_day=today_day,
@@ -411,6 +446,7 @@ class HvacButlerCoordinator:
             guardrails=self.guardrails,
             standing_notes=standing_notes,
             upcoming_events=upcoming,
+            pending_calendar_questions=pending_questions,
             location_context=self._get_location_context(),
             messages=messages,
             finalize=finalize,
@@ -424,11 +460,15 @@ class HvacButlerCoordinator:
         note_actions = parsed.get("note_actions")
         if not isinstance(note_actions, list):
             note_actions = []
+        question_resolutions = parsed.get("question_resolutions")
+        if not isinstance(question_resolutions, list):
+            question_resolutions = []
         return {
             "reply": reply,
             "ready_to_commit": ready,
             "calendar_actions": actions,
             "note_actions": note_actions,
+            "question_resolutions": question_resolutions,
         }
 
     async def async_commit_briefing(
@@ -436,20 +476,23 @@ class HvacButlerCoordinator:
         messages: list[dict[str, str]],
         proposed_actions: list[dict[str, Any]] | None = None,
         proposed_note_actions: list[dict[str, Any]] | None = None,
+        proposed_question_resolutions: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Finalize and commit calendar & standing notebook actions, then re-evaluate."""
+        """Finalize and commit calendar, standing notebook & question resolution actions."""
         actions = list(proposed_actions or [])
         note_actions = list(proposed_note_actions or [])
+        q_resolutions = list(proposed_question_resolutions or [])
         summary_reply = ""
         has_user_msg = any(
             str(m.get("role", "")).lower() == "user"
             and str(m.get("content", "")).strip()
             for m in messages
         )
-        if not actions and not note_actions and has_user_msg:
+        if not actions and not note_actions and not q_resolutions and has_user_msg:
             final_res = await self.async_brief_butler(messages, finalize=True)
             actions = list(final_res.get("calendar_actions") or [])
             note_actions = list(final_res.get("note_actions") or [])
+            q_resolutions = list(final_res.get("question_resolutions") or [])
             summary_reply = str(final_res.get("reply") or "")
 
         valid_space_ids = {
@@ -464,6 +507,65 @@ class HvacButlerCoordinator:
         note_counts, affected_notes = await self.notebook_store.async_apply_actions(
             note_actions, now=now_local, valid_space_ids=valid_space_ids
         )
+
+        # Resolve any external calendar questions addressed in the briefing
+        resolved_questions = 0
+        if q_resolutions:
+            # Map optional question_id hints from calendar_actions to newly affected events
+            qid_to_butler_uid: dict[str, str] = {}
+            for idx, act in enumerate(actions):
+                if (
+                    isinstance(act, dict)
+                    and act.get("question_id")
+                    and idx < len(affected)
+                ):
+                    qid_to_butler_uid[str(act["question_id"])] = affected[idx].uid
+
+            for raw_res in q_resolutions:
+                if not isinstance(raw_res, dict):
+                    continue
+                qid = str(raw_res.get("question_id") or "").strip()
+                res_str = str(raw_res.get("resolution") or "").strip().lower()
+                if not qid or res_str not in ("imported", "ignored"):
+                    continue
+                rec = self.external_calendars.get_by_question_id(qid)
+                if rec is None:
+                    continue
+                linked_uid: str | None = None
+                if res_str == "imported":
+                    linked_uid = qid_to_butler_uid.get(qid)
+                    if linked_uid is None and affected:
+                        # Fallback match by summary similarity
+                        rec_sum = rec.summary.lower()
+                        for ev in affected:
+                            if (
+                                rec_sum in ev.summary.lower()
+                                or ev.summary.lower() in rec_sum
+                            ):
+                                linked_uid = ev.uid
+                                break
+                    if linked_uid:
+                        ev_obj = self.calendar_store.get_event(linked_uid)
+                        if ev_obj is not None:
+                            ev_obj.source_calendar = rec.calendar_entity_id
+                            ev_obj.source_event_key = rec.event_key
+                            await self.calendar_store._async_save()
+                self.external_calendars.resolve_question(
+                    qid,
+                    resolution=(
+                        ExternalEventState.IMPORTED
+                        if res_str == "imported"
+                        else ExternalEventState.IGNORED
+                    ),
+                    butler_event_uid=linked_uid,
+                    now=now_local,
+                )
+                resolved_questions += 1
+
+            if resolved_questions:
+                await self.external_calendars.async_save()
+                await self.async_sync_urgent_notification()
+
         self.reschedule_calendar_boundary()
         self._notify_entities()
 
@@ -519,9 +621,297 @@ class HvacButlerCoordinator:
         return {
             "committed": counts,
             "notes_committed": note_counts,
+            "questions_resolved": resolved_questions,
             "summary_reply": summary_reply,
             "triggered_reeval": triggered_reeval,
         }
+
+    async def async_sync_urgent_notification(self) -> None:
+        """Create/update persistent_notification for urgent (<48h) calendar questions, or dismiss when clear."""
+        notif_id = "hvac_butler_questions"
+        urgent = self.external_calendars.get_urgent_questions(
+            dt_util.now(), hours=EXTERNAL_CALENDAR_URGENT_HOURS
+        )
+        if not urgent:
+            if self.hass.services.has_service("persistent_notification", "dismiss"):
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "dismiss",
+                    {"notification_id": notif_id},
+                    blocking=False,
+                )
+            return
+
+        if not self.hass.services.has_service("persistent_notification", "create"):
+            return
+
+        lines = [
+            f"- **{rec.summary}** ({rec.start[:16].replace('T', ' ')}): {rec.question}"
+            for rec in urgent[:5]
+        ]
+        if len(urgent) > 5:
+            lines.append(f"- *…and {len(urgent) - 5} more upcoming event(s).*")
+        body = "\n".join(lines)
+        dash_path = self.external_calendars.dashboard_path
+        if dash_path:
+            sep = "&" if "?" in dash_path else "?"
+            body += (
+                f"\n\n[Open Calendar Questions]({dash_path}{sep}hvac_butler=questions)"
+            )
+        else:
+            body += "\n\nOpen your HVAC Butler card and select **Calendar Questions**."
+
+        await self.hass.services.async_call(
+            "persistent_notification",
+            "create",
+            {
+                "notification_id": notif_id,
+                "title": f"HVAC Butler: {len(urgent)} Calendar Question{'s' if len(urgent) != 1 else ''}",
+                "message": body,
+            },
+            blocking=False,
+        )
+
+    async def async_scan_external_calendars(self, *, days: int = 2) -> dict[str, int]:
+        """Scan configured external calendars, sync time/delete changes, and AI-triage new/edited events."""
+        calendars = self.configured_calendars
+        stats = {
+            "fetched": 0,
+            "triaged": 0,
+            "imported": 0,
+            "ignored": 0,
+            "asked": 0,
+            "time_updated": 0,
+            "deleted": 0,
+        }
+        if not calendars:
+            return stats
+
+        async with self._calendar_scan_lock:
+            now_local = dt_util.now()
+            window_start = now_local
+            if days <= 2:
+                window_end = (now_local + timedelta(days=2)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+            else:
+                window_end = now_local + timedelta(days=days)
+
+            fetched, succeeded = await async_fetch_external_events(
+                self.hass, calendars, window_start, window_end
+            )
+            stats["fetched"] = len(fetched)
+            if not succeeded:
+                return stats
+
+            existing_butler_uids = {ev.uid for ev in self.calendar_store.events}
+            diff = self.external_calendars.reconcile(
+                fetched=fetched,
+                succeeded_calendars=succeeded,
+                window_start=window_start,
+                window_end=window_end,
+                existing_butler_uids=existing_butler_uids,
+            )
+
+            end_of_today = now_local.replace(
+                hour=23, minute=59, second=59, microsecond=0
+            )
+            today_affected_summaries: list[str] = []
+            butler_calendar_mutated = False
+
+            # 1. Deterministic time-only sync on tracked imported events (0 AI calls)
+            for rec, ev in diff.time_updates:
+                if rec.butler_event_uid:
+                    updated_ev = await self.calendar_store.async_update_event_times(
+                        rec.butler_event_uid,
+                        start=ev.start,
+                        end=ev.end,
+                        all_day=ev.all_day,
+                        now=now_local,
+                    )
+                    if updated_ev is not None:
+                        stats["time_updated"] += 1
+                        butler_calendar_mutated = True
+                        if updated_ev.expand_occurrences(now_local, end_of_today):
+                            today_affected_summaries.append(updated_ev.summary)
+
+            # 2. Deterministic cleanup for source-deleted events (0 AI calls)
+            for rec in diff.deleted_records:
+                if rec.butler_event_uid:
+                    existing_ev = self.calendar_store.get_event(rec.butler_event_uid)
+                    overlapped_today = bool(
+                        existing_ev
+                        and existing_ev.expand_occurrences(now_local, end_of_today)
+                    )
+                    if await self.calendar_store.async_delete_event(
+                        rec.butler_event_uid
+                    ):
+                        stats["deleted"] += 1
+                        butler_calendar_mutated = True
+                        if overlapped_today and existing_ev is not None:
+                            today_affected_summaries.append(existing_ev.summary)
+
+            # 3. AI triage ONLY for genuinely new or content-modified events
+            if diff.needs_triage:
+                triage_payload: list[dict[str, Any]] = []
+                by_key = {}
+                for ev, existing_rec in diff.needs_triage:
+                    by_key[ev.event_key] = (ev, existing_rec)
+                    item = ev.to_triage_dict()
+                    if existing_rec is not None:
+                        item["previous_state"] = existing_rec.state
+                        if existing_rec.butler_event_uid:
+                            b_ev = self.calendar_store.get_event(
+                                existing_rec.butler_event_uid
+                            )
+                            if b_ev is not None:
+                                item["existing_butler_note"] = b_ev.to_prompt_dict()
+                    triage_payload.append(item)
+
+                spaces_info, _entities = self._build_briefing_inventory()
+                standing_notes = [n.to_prompt_dict() for n in self.notebook_store.notes]
+                existing_butler = [
+                    ev.to_prompt_dict()
+                    for ev in self.calendar_store.get_upcoming_events(
+                        now_local, days=max(days, 14)
+                    )
+                ]
+                prompt = build_calendar_triage_prompt(
+                    now_iso=now_local.isoformat(),
+                    today_day=DAYS_OF_WEEK[now_local.weekday()],
+                    events_to_triage=triage_payload,
+                    spaces=spaces_info,
+                    standing_notes=standing_notes,
+                    existing_butler_events=existing_butler,
+                )
+                try:
+                    parsed = await self._async_call_ai_task(
+                        "hvac_butler_calendar_triage", prompt
+                    )
+                except Exception as err:  # noqa: BLE001 - calendar triage must never crash loop
+                    _LOGGER.warning("External calendar AI triage failed: %s", err)
+                    parsed = {}
+
+                decisions = (
+                    parsed.get("decisions")
+                    if isinstance(parsed, dict)
+                    and isinstance(parsed.get("decisions"), list)
+                    else []
+                )
+                valid_space_ids = {
+                    derive_space_id_and_name(self.hass, str(sc[CONF_CLIMATE_ENTITY]))[0]
+                    for sc in self.spaces
+                    if sc.get(CONF_CLIMATE_ENTITY)
+                }
+
+                for dec in decisions:
+                    if not isinstance(dec, dict):
+                        continue
+                    key = str(dec.get("event_key") or "").strip()
+                    if key not in by_key:
+                        continue
+                    ev, existing_rec = by_key[key]
+                    action = str(dec.get("decision") or "").strip().lower()
+                    stats["triaged"] += 1
+
+                    if action == "import":
+                        curated_summary = str(dec.get("summary") or ev.summary).strip()
+                        curated_desc = str(dec.get("description") or "").strip()
+                        spaces = (
+                            dec.get("spaces")
+                            if isinstance(dec.get("spaces"), list)
+                            else []
+                        )
+                        playbook = dec.get("playbook")
+                        upserted = (
+                            await self.calendar_store.async_upsert_external_event(
+                                existing_uid=(
+                                    existing_rec.butler_event_uid
+                                    if existing_rec
+                                    else None
+                                ),
+                                summary=curated_summary,
+                                description=curated_desc,
+                                start=ev.start,
+                                end=ev.end,
+                                all_day=ev.all_day,
+                                spaces=spaces,
+                                playbook=str(playbook).strip() if playbook else None,
+                                source_calendar=ev.calendar_entity_id,
+                                source_event_key=ev.event_key,
+                                valid_space_ids=valid_space_ids,
+                                now=now_local,
+                            )
+                        )
+                        if upserted is not None:
+                            self.external_calendars.upsert_record(
+                                ev,
+                                state=ExternalEventState.IMPORTED,
+                                butler_event_uid=upserted.uid,
+                                now=now_local,
+                            )
+                            stats["imported"] += 1
+                            butler_calendar_mutated = True
+                            if upserted.expand_occurrences(now_local, end_of_today):
+                                today_affected_summaries.append(upserted.summary)
+                    elif action == "ask":
+                        question = str(dec.get("question") or "").strip()
+                        if not question:
+                            question = f"Does '{ev.summary}' affect home occupancy or HVAC needs?"
+                        self.external_calendars.upsert_record(
+                            ev,
+                            state=ExternalEventState.NEEDS_CLARIFICATION,
+                            question=question,
+                            now=now_local,
+                        )
+                        stats["asked"] += 1
+                    elif action == "ignore":
+                        if existing_rec and existing_rec.butler_event_uid:
+                            old_ev = self.calendar_store.get_event(
+                                existing_rec.butler_event_uid
+                            )
+                            if await self.calendar_store.async_delete_event(
+                                existing_rec.butler_event_uid
+                            ):
+                                butler_calendar_mutated = True
+                                if old_ev and old_ev.expand_occurrences(
+                                    now_local, end_of_today
+                                ):
+                                    today_affected_summaries.append(old_ev.summary)
+                        self.external_calendars.upsert_record(
+                            ev,
+                            state=ExternalEventState.IGNORED,
+                            now=now_local,
+                        )
+                        stats["ignored"] += 1
+
+            dirty = bool(
+                diff.user_deleted_keys
+                or diff.time_updates
+                or diff.deleted_records
+                or stats["triaged"]
+            )
+            if dirty:
+                await self.external_calendars.async_save()
+                await self.async_sync_urgent_notification()
+            if butler_calendar_mutated:
+                self.reschedule_calendar_boundary()
+            if dirty or butler_calendar_mutated:
+                self._notify_entities()
+
+            if today_affected_summaries:
+                self.hass.async_create_task(
+                    self.async_run_intraday_revision(
+                        trigger_event={
+                            "type": "calendar_event",
+                            "phase": "updated",
+                            "summary": today_affected_summaries[0],
+                        },
+                        bypass_cooldown=True,
+                    )
+                )
+
+            return stats
 
     def get_spaces_summary(self) -> list[dict[str, Any]]:
         """Return configured spaces with live preset metadata for dashboard cards."""
@@ -550,6 +940,7 @@ class HvacButlerCoordinator:
         await self.journal.async_load()
         await self.calendar_store.async_load()
         await self.notebook_store.async_load()
+        await self.external_calendars.async_load()
         self.reschedule_calendar_boundary()
         # 1. Ensure native schedule.<space>_butler exists for each configured space
         for space_conf in self.spaces:
@@ -631,6 +1022,29 @@ class HvacButlerCoordinator:
                 )
             )
 
+        # 5. External calendar awareness: 5-min near-term scan + startup far-term scan
+        if self.configured_calendars:
+            self._unsub_listeners.append(
+                async_track_time_interval(
+                    self.hass,
+                    self._handle_near_calendar_scan,
+                    timedelta(minutes=EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES),
+                )
+            )
+
+            @callback
+            def _run_startup_scan(_now: datetime) -> None:
+                self._startup_scan_cancel = None
+                self.hass.async_create_task(
+                    self.async_scan_external_calendars(
+                        days=EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS
+                    )
+                )
+
+            self._startup_scan_cancel = async_call_later(
+                self.hass, 15.0, _run_startup_scan
+            )
+
     async def async_unload(self, *, unregister_presets: bool = False) -> None:
         """Cancel all timers and state listeners; optionally unregister dynamic presets."""
         for unsub in self._unsub_listeners:
@@ -644,6 +1058,10 @@ class HvacButlerCoordinator:
             cancel()
         self._deferred_cancels.clear()
 
+        if self._startup_scan_cancel is not None:
+            self._startup_scan_cancel()
+            self._startup_scan_cancel = None
+
         if self._calendar_boundary_cancel is not None:
             self._calendar_boundary_cancel()
             self._calendar_boundary_cancel = None
@@ -654,8 +1072,15 @@ class HvacButlerCoordinator:
             )
         self._registered_fusion_climates.clear()
 
+    async def _handle_near_calendar_scan(self, _now: datetime) -> None:
+        await self.async_scan_external_calendars(days=2)
+
     async def _handle_nightly_timer(self, now: datetime) -> None:
         await self.async_run_nightly_plan()
+        if self.configured_calendars:
+            await self.async_scan_external_calendars(
+                days=EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS
+            )
 
     @callback
     def _handle_alarm_change(self, event: Event) -> None:

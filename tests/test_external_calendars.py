@@ -1,0 +1,307 @@
+"""Tests for external calendar scanning, AI triage, sync/delete tracking, Q&A & urgent notifications."""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from homeassistant.const import CONF_NAME
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.util import dt as dt_util
+
+from custom_components.hvac_butler.const import (
+    BUTLER_CALENDAR_ENTITY_ID,
+    CONF_AI_TASK_ENTITY,
+    CONF_CALENDARS,
+    CONF_CLIMATE_ENTITY,
+    CONF_DEFAULT_MODE,
+    CONF_OCCUPIED_SCHEDULE,
+    CONF_PRESENCE_SENSORS,
+    CONF_SPACES,
+    CONF_UNOCCUPIED_SCHEDULE,
+    MODE_UNOCCUPIED,
+)
+from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+from custom_components.hvac_butler.external_calendars import ExternalEventState
+
+
+@pytest.mark.asyncio
+async def test_external_calendar_scan_triage_sync_edit_and_delete(
+    hass: HomeAssistant,
+) -> None:
+    """End-to-end test: triage import/ignore/ask, 0-AI time sync, AI re-eval on description edit, source & user deletes."""
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    tomorrow_start = (now + timedelta(days=1)).replace(hour=14, minute=0)
+    tomorrow_end = tomorrow_start + timedelta(hours=1)
+    dinner_start = (now + timedelta(days=1)).replace(hour=19, minute=0)
+    dinner_end = dinner_start + timedelta(hours=2)
+    far_start = (now + timedelta(days=5)).replace(hour=10, minute=0)
+    far_end = far_start + timedelta(hours=1)
+
+    hass.states.async_set(
+        "calendar.family", "off", {"friendly_name": "Family Calendar"}
+    )
+    hass.states.async_set(
+        "climate.home_office_space",
+        "heat_cool",
+        {
+            "space_id": "home_office",
+            "friendly_name": "Home Office Space",
+            "current_temperature": 68.0,
+            "preset_mode": "Butler",
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+        },
+    )
+
+    # Mutable backing list returned by fake calendar.get_events
+    source_events: list[dict[str, Any]] = [
+        {
+            "uid": "doc-1",
+            "summary": "Dr. Smith Appointment",
+            "description": "In-person clinic visit",
+            "start": tomorrow_start.isoformat(),
+            "end": tomorrow_end.isoformat(),
+        },
+        {
+            "uid": "bill-1",
+            "summary": "Pay Electric Bill",
+            "description": "",
+            "start": tomorrow_start.isoformat(),
+            "end": tomorrow_end.isoformat(),
+        },
+        {
+            "uid": "din-1",
+            "summary": "Dinner at Mario's",
+            "description": "Reservation for 4",
+            "start": dinner_start.isoformat(),
+            "end": dinner_end.isoformat(),
+        },
+        {
+            "uid": "far-1",
+            "summary": "Maui Trip",
+            "description": "Flight out",
+            "start": far_start.isoformat(),
+            "end": far_end.isoformat(),
+        },
+    ]
+
+    async def _fake_get_events(call: ServiceCall) -> dict[str, Any]:
+        eid = call.data["entity_id"]
+        return {eid: {"events": list(source_events)}}
+
+    hass.services.async_register(
+        "calendar",
+        "get_events",
+        _fake_get_events,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    ai_calls: list[dict[str, Any]] = []
+    ai_responses: list[dict[str, Any]] = []
+
+    async def _fake_ai_task(call: ServiceCall) -> dict[str, Any]:
+        ai_calls.append(dict(call.data))
+        return {"data": json.dumps(ai_responses.pop(0))}
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_ai_task,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    notifications: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_notif_create(call: ServiceCall) -> None:
+        notifications.append(("create", dict(call.data)))
+
+    async def _fake_notif_dismiss(call: ServiceCall) -> None:
+        notifications.append(("dismiss", dict(call.data)))
+
+    hass.services.async_register(
+        "persistent_notification", "create", _fake_notif_create
+    )
+    hass.services.async_register(
+        "persistent_notification", "dismiss", _fake_notif_dismiss
+    )
+
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "ext_cal_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_CALENDARS: ["calendar.family", BUTLER_CALENDAR_ENTITY_ID],
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.home_office_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.office_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.office_unocc",
+                    CONF_DEFAULT_MODE: MODE_UNOCCUPIED,
+                    CONF_PRESENCE_SENSORS: [],
+                }
+            ],
+        },
+    )
+    await coordinator.calendar_store.async_load()
+    await coordinator.notebook_store.async_load()
+    await coordinator.external_calendars.async_load()
+    await coordinator.external_calendars.async_set_dashboard_path("/lovelace/climate")
+
+    # Butler's own calendar must be excluded from configured_calendars
+    assert coordinator.configured_calendars == ["calendar.family"]
+
+    doc_key = f"calendar.family::uid::doc-1::{tomorrow_start.isoformat()[:10]}"
+    bill_key = f"calendar.family::uid::bill-1::{tomorrow_start.isoformat()[:10]}"
+    din_key = f"calendar.family::uid::din-1::{dinner_start.isoformat()[:10]}"
+    far_key = f"calendar.family::uid::far-1::{far_start.isoformat()[:10]}"
+
+    # 1. Initial 7-day scan: 1 import, 1 ignore, 2 ask (1 urgent <48h, 1 far >48h)
+    ai_responses.append(
+        {
+            "decisions": [
+                {
+                    "event_key": doc_key,
+                    "decision": "import",
+                    "summary": "Doctor Appointment (Away)",
+                    "description": "In-person visit; Home Office unoccupied.",
+                    "spaces": ["home_office"],
+                    "playbook": None,
+                },
+                {"event_key": bill_key, "decision": "ignore"},
+                {
+                    "event_key": din_key,
+                    "decision": "ask",
+                    "question": "Will everyone be out for Dinner at Mario's, or will anyone stay home?",
+                },
+                {
+                    "event_key": far_key,
+                    "decision": "ask",
+                    "question": "For Maui Trip, will you have a housesitter or pets at home?",
+                },
+            ]
+        }
+    )
+
+    stats1 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats1["imported"] == 1
+    assert stats1["ignored"] == 1
+    assert stats1["asked"] == 2
+    assert len(ai_calls) == 1
+    assert len(coordinator.calendar_store.events) == 1
+    imported_ev = coordinator.calendar_store.events[0]
+    assert imported_ev.summary == "Doctor Appointment (Away)"
+    assert imported_ev.source_calendar == "calendar.family"
+    assert imported_ev.source_event_key == doc_key
+
+    # Urgent notification MUST include ONLY the <48h Dinner question + dashboard deep link
+    assert len(notifications) == 1
+    assert notifications[0][0] == "create"
+    msg = notifications[0][1]["message"]
+    assert "Dinner at Mario's" in msg
+    assert "Maui Trip" not in msg
+    assert "/lovelace/climate?hvac_butler=questions" in msg
+
+    # 2. Second scan with NO changes -> 0 AI calls!
+    stats2 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats2["triaged"] == 0
+    assert len(ai_calls) == 1
+
+    # 3. Time-only update on Dr. Smith Appointment -> deterministic sync, 0 AI calls!
+    new_doc_start = tomorrow_start + timedelta(hours=1)
+    new_doc_end = tomorrow_end + timedelta(hours=1)
+    source_events[0]["start"] = new_doc_start.isoformat()
+    source_events[0]["end"] = new_doc_end.isoformat()
+    stats3 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats3["time_updated"] == 1
+    assert len(ai_calls) == 1
+    assert coordinator.calendar_store.events[0].start_dt() == new_doc_start
+
+    # 4. Description edit ("In-person" -> "Virtual telehealth") -> MUST re-invoke AI triage!
+    source_events[0]["description"] = (
+        "Changed to virtual telehealth visit from Home Office"
+    )
+    ai_responses.append(
+        {
+            "decisions": [
+                {
+                    "event_key": doc_key,
+                    "decision": "import",
+                    "summary": "Doctor Appointment (Virtual)",
+                    "description": "Virtual visit; warm Home Office.",
+                    "spaces": ["home_office"],
+                    "playbook": None,
+                }
+            ]
+        }
+    )
+    stats4 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats4["imported"] == 1
+    assert len(ai_calls) == 2
+    assert (
+        coordinator.calendar_store.events[0].summary == "Doctor Appointment (Virtual)"
+    )
+
+    # 5. Resolve urgent Dinner question via Call Butler commit -> dismisses urgent notification!
+    din_rec = coordinator.external_calendars.get_record(din_key)
+    assert din_rec is not None and din_rec.question_id is not None
+    notifications.clear()
+
+    commit_res = await coordinator.async_commit_briefing(
+        messages=[
+            {"role": "user", "content": "Everyone is out for Dinner at Mario's."}
+        ],
+        proposed_actions=[
+            {
+                "action": "add",
+                "summary": "Dinner at Mario's (Away)",
+                "description": "Whole household away.",
+                "start": dinner_start.isoformat(),
+                "end": dinner_end.isoformat(),
+                "all_day": False,
+                "spaces": [],
+                "question_id": din_rec.question_id,
+            }
+        ],
+        proposed_question_resolutions=[
+            {"question_id": din_rec.question_id, "resolution": "imported"}
+        ],
+    )
+    assert commit_res["questions_resolved"] == 1
+    assert din_rec.state == ExternalEventState.IMPORTED.value
+    assert din_rec.butler_event_uid is not None
+    # No urgent (<48h) questions left (only Maui Trip 5 days out) -> notification dismissed!
+    assert notifications[-1][0] == "dismiss"
+
+    # 6. Source calendar deletes Dr. Smith Appointment -> linked Butler event auto-deleted (0 AI calls)!
+    source_events.pop(0)
+    stats6 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats6["deleted"] == 1
+    assert len(ai_calls) == 2
+    assert all(
+        ev.source_event_key != doc_key for ev in coordinator.calendar_store.events
+    )
+
+    # 7. User manually deletes Dinner from Butler's calendar -> tracker flips to IGNORED, never re-imported!
+    assert await coordinator.calendar_store.async_delete_event(din_rec.butler_event_uid)
+    stats7 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats7["triaged"] == 0
+    assert len(ai_calls) == 2
+    assert (
+        coordinator.external_calendars.get_record(din_key).state  # type: ignore[union-attr]
+        == ExternalEventState.IGNORED.value
+    )
+
+    await coordinator.async_unload()
+
+
+def test_translations_and_strings_remain_identical() -> None:
+    """Invariant check: strings.json and translations/en.json must stay 100% identical."""
+    base = Path("custom_components/hvac_butler")
+    strings = (base / "strings.json").read_text(encoding="utf-8")
+    en = (base / "translations" / "en.json").read_text(encoding="utf-8")
+    assert strings == en
+    assert '"calendars"' in strings

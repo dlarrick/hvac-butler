@@ -35,7 +35,11 @@
         "data": {
           "ai_task_entity": "AI Task Entity",
           "weather_entity": "Weather Entity",
-          "alarm_entity": "Alarm Control Panel (optional)"
+          "alarm_entity": "Alarm Control Panel (optional)",
+          "calendars": "Household Calendars (optional)"
+        },
+        "data_description": {
+          "calendars": "Read-only calendars HVAC Butler monitors for upcoming plans and clarifies when ambiguous."
         },
         "sections": {
           "safety_bounds": {

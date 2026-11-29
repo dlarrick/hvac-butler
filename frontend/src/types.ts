@@ -122,6 +122,20 @@ export interface ButlerSpaceSummary {
   locked?: boolean;
 }
 
+export interface PendingCalendarQuestion {
+  question_id: string;
+  event_key: string;
+  calendar: string;
+  calendar_entity_id: string;
+  summary: string;
+  start: string;
+  end: string;
+  all_day: boolean;
+  question: string;
+  description?: string;
+  location?: string;
+}
+
 export interface JournalResponse {
   status: string;
   last_nightly_run: string | null;
@@ -130,6 +144,7 @@ export interface JournalResponse {
   spaces: ButlerSpaceSummary[];
   entries: JournalEntry[];
   latest_plan?: JournalEntry | null;
+  pending_questions?: PendingCalendarQuestion[];
 }
 
 export interface HvacButlerCardConfig {
@@ -151,6 +166,7 @@ export interface BriefTurnResponse {
   ready_to_commit: boolean;
   calendar_actions: Record<string, unknown>[];
   note_actions?: Record<string, unknown>[];
+  question_resolutions?: Record<string, unknown>[];
 }
 
 export interface BriefCommitResponse {
@@ -164,6 +180,7 @@ export interface BriefCommitResponse {
     updated: number;
     deleted: number;
   };
+  questions_resolved?: number;
   summary_reply?: string;
   triggered_reeval?: boolean;
 }

@@ -38,6 +38,8 @@ class ButlerCalendarEvent:
     rrule: str | None = None
     exdates: list[str] = field(default_factory=list)
     playbook: str | None = None
+    source_calendar: str | None = None
+    source_event_key: str | None = None
 
     def start_dt(self) -> datetime:
         """Return timezone-aware local start datetime for range comparisons."""
@@ -362,6 +364,16 @@ class ButlerCalendarStore:
                                 if raw.get("playbook")
                                 else None
                             ),
+                            source_calendar=(
+                                str(raw["source_calendar"]).strip()
+                                if raw.get("source_calendar")
+                                else None
+                            ),
+                            source_event_key=(
+                                str(raw["source_event_key"]).strip()
+                                if raw.get("source_event_key")
+                                else None
+                            ),
                         )
                     )
                 except (KeyError, ValueError, TypeError):
@@ -454,6 +466,108 @@ class ButlerCalendarStore:
                 if ts > now_local and (best is None or ts < best[0]):
                     best = (ts, phase, ev)
         return best
+
+    def get_event(self, uid: str) -> ButlerCalendarEvent | None:
+        """Return a master ButlerCalendarEvent by uid, or None if not found."""
+        return next((ev for ev in self._events if ev.uid == uid), None)
+
+    async def async_update_event_times(
+        self,
+        uid: str,
+        *,
+        start: str,
+        end: str,
+        all_day: bool,
+        now: datetime | None = None,
+    ) -> ButlerCalendarEvent | None:
+        """Deterministically update an existing event's start/end/all_day without touching its curated description."""
+        target = self.get_event(uid)
+        if target is None:
+            return None
+        try:
+            norm_start, norm_end, norm_all_day = _normalize_event_times(
+                start, end, all_day
+            )
+        except ValueError:
+            return None
+        target.start = norm_start
+        target.end = norm_end
+        target.all_day = norm_all_day
+        self._prune_and_sort(now or dt_util.now())
+        await self._async_save()
+        return target
+
+    async def async_upsert_external_event(
+        self,
+        *,
+        existing_uid: str | None,
+        summary: str,
+        description: str,
+        start: str,
+        end: str,
+        all_day: bool,
+        spaces: list[str] | None = None,
+        playbook: str | None = None,
+        source_calendar: str,
+        source_event_key: str,
+        valid_space_ids: set[str] | None = None,
+        now: datetime | None = None,
+    ) -> ButlerCalendarEvent | None:
+        """Create or update a curated ButlerCalendarEvent linked to an external calendar event."""
+        now_local = now or dt_util.now()
+        try:
+            norm_start, norm_end, norm_all_day = _normalize_event_times(
+                start, end, all_day
+            )
+        except ValueError:
+            return None
+
+        clean_spaces = [
+            str(s)
+            for s in (spaces or [])
+            if isinstance(s, str)
+            and s
+            and (valid_space_ids is None or s in valid_space_ids)
+        ]
+        clean_pb = str(playbook).strip() if playbook else None
+
+        target = self.get_event(existing_uid) if existing_uid else None
+        if target is None:
+            target = next(
+                (ev for ev in self._events if ev.source_event_key == source_event_key),
+                None,
+            )
+
+        if target is not None:
+            target.summary = summary.strip() or target.summary
+            target.description = description.strip()
+            target.start = norm_start
+            target.end = norm_end
+            target.all_day = norm_all_day
+            target.spaces = clean_spaces
+            target.playbook = clean_pb
+            target.source_calendar = source_calendar
+            target.source_event_key = source_event_key
+            ev = target
+        else:
+            ev = ButlerCalendarEvent(
+                uid=f"ext_{uuid.uuid4().hex[:12]}",
+                summary=summary.strip() or "Calendar Event",
+                description=description.strip(),
+                start=norm_start,
+                end=norm_end,
+                all_day=norm_all_day,
+                spaces=clean_spaces,
+                created_at=now_local.isoformat(),
+                playbook=clean_pb,
+                source_calendar=source_calendar,
+                source_event_key=source_event_key,
+            )
+            self._events.append(ev)
+
+        self._prune_and_sort(now_local)
+        await self._async_save()
+        return ev
 
     async def async_delete_event(
         self,
