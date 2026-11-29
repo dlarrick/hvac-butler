@@ -379,37 +379,71 @@ def build_heuristic_intraday_revision(
                     "(heuristic fallback)."
                 )
 
-        # 3. Presence on (debounced transition or manual check with live occupancy)
-        elif (trig_type == "presence_change" and trig_to == "on") or (
-            trig_type == "manual_intraday" and any_on
-        ):
-            if (has_unocc and curr == unocc) or not curr:
-                updates = [b.to_ha_dict() for b in occ]
-                explanation = (
-                    "Sustained presence detected; switched to occupied schedule "
-                    "(heuristic fallback)."
-                )
-            else:
-                explanation = (
-                    "Presence active; preserved current occupied/planned schedule "
-                    "(heuristic fallback)."
-                )
+        # 3. Presence transitions & manual checks (4-state occupancy aware)
+        elif trig_type == "presence_change" or trig_type == "manual_intraday":
+            occ_state = (
+                str(
+                    trig.get("occupancy_state")
+                    or trig.get("to")
+                    or trig.get("state")
+                    or ""
+                ).lower()
+                if trig_type == "presence_change"
+                else str(space.occupancy_state or "").lower()
+            )
+            if not occ_state and trig_type == "manual_intraday":
+                if any_on:
+                    occ_state = "occupied"
+                elif all_off:
+                    occ_state = "unoccupied"
 
-        # 4. Presence off (debounced transition or manual check with all sensors off)
-        elif (trig_type == "presence_change" and trig_to == "off") or (
-            trig_type == "manual_intraday" and all_off
-        ):
-            if has_unocc and _needs_unoccupied_shift(curr, unocc):
-                updates = [b.to_ha_dict() for b in unocc]
+            if occ_state == "suspected_occupied":
+                if space.default_mode == MODE_OCCUPIED:
+                    if (has_unocc and curr == unocc) or not curr:
+                        updates = [b.to_ha_dict() for b in occ]
+                        explanation = (
+                            "Presence detected; resumed occupied schedule "
+                            "(heuristic fallback)."
+                        )
+                    else:
+                        explanation = (
+                            "Presence active; preserved current occupied/planned schedule "
+                            "(heuristic fallback)."
+                        )
+                else:
+                    explanation = (
+                        "Suspected brief presence in normally-unoccupied space; "
+                        "holding unoccupied schedule until sustained (heuristic fallback)."
+                    )
+            elif occ_state in ("occupied", "on"):
+                if (has_unocc and curr == unocc) or not curr:
+                    updates = [b.to_ha_dict() for b in occ]
+                    explanation = (
+                        "Sustained presence detected; switched to occupied schedule "
+                        "(heuristic fallback)."
+                    )
+                else:
+                    explanation = (
+                        "Presence active; preserved current occupied/planned schedule "
+                        "(heuristic fallback)."
+                    )
+            elif occ_state == "suspected_unoccupied":
                 explanation = (
-                    "Sustained vacancy detected; shifted to unoccupied schedule "
-                    "(heuristic fallback)."
+                    "Initial vacancy detected; holding current schedule until "
+                    "confirmed unoccupied (heuristic fallback)."
                 )
-            else:
-                explanation = (
-                    "Space vacant; already at setback/unoccupied level "
-                    "(heuristic fallback)."
-                )
+            elif occ_state in ("unoccupied", "off"):
+                if has_unocc and _needs_unoccupied_shift(curr, unocc):
+                    updates = [b.to_ha_dict() for b in unocc]
+                    explanation = (
+                        "Sustained vacancy detected; shifted to unoccupied schedule "
+                        "(heuristic fallback)."
+                    )
+                else:
+                    explanation = (
+                        "Space vacant; already at setback/unoccupied level "
+                        "(heuristic fallback)."
+                    )
 
         spaces_out[space.space_id] = {
             "schedule_updates": updates,

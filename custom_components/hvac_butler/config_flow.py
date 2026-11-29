@@ -13,8 +13,10 @@ from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import selector
 
 from .const import (
+    BUTLER_CALENDAR_ENTITY_ID,
     CONF_AI_TASK_ENTITY,
     CONF_ALARM_ENTITY,
+    CONF_CALENDARS,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
     CONF_MAX_AI_DELTA_F,
@@ -160,6 +162,10 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             opts[CONF_AI_TASK_ENTITY] = user_input[CONF_AI_TASK_ENTITY]
             opts[CONF_WEATHER_ENTITY] = user_input.get(CONF_WEATHER_ENTITY) or ""
             opts[CONF_ALARM_ENTITY] = user_input.get(CONF_ALARM_ENTITY) or ""
+            raw_cals = user_input.get(CONF_CALENDARS) or []
+            opts[CONF_CALENDARS] = [
+                str(c) for c in raw_cals if c and str(c) != BUTLER_CALENDAR_ENTITY_ID
+            ]
 
             bounds = user_input.get("safety_bounds") or {}
             min_heat = float(bounds.get(CONF_MIN_HEAT_TEMP, DEFAULT_MIN_HEAT_TEMP))
@@ -192,6 +198,16 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 description={"suggested_value": opts.get(CONF_ALARM_ENTITY) or None},
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="alarm_control_panel")
+            ),
+            vol.Optional(
+                CONF_CALENDARS,
+                default=list(opts.get(CONF_CALENDARS) or []),
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain="calendar",
+                    multiple=True,
+                    exclude_entities=[BUTLER_CALENDAR_ENTITY_ID],
+                )
             ),
             vol.Required("safety_bounds"): section(
                 vol.Schema(

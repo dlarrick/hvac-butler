@@ -76,6 +76,7 @@ class SpaceIntradayContext:
     )
     space_notes: str = ""
     presence_sensors: dict[str, Any] = field(default_factory=dict)
+    occupancy_state: str | None = None
 
 
 @dataclass(slots=True)
@@ -240,9 +241,9 @@ def get_intraday_instruction_prose(
 2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `day_notes`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `day_notes` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
 
 Domain Context:
-- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—evaluate for yourself whether the reason for this wakeup is actually actionable right now (e.g. a calendar note or playbook applies to today's remaining window, or a sensor/alarm state genuinely warrants changing the schedule). If not, leave the schedule unchanged.
+- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `suspected_occupied` or `suspected_unoccupied` wakeups. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `day_notes`, and `active_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
 - **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
-- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. When a space has multiple presence sensors, it is occupied if **any** sensor is `"on"` and vacant only when **all** are `"off"`.{day_notes_bullet}{playbooks_bullet}
+- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. Sensor inputs are normalized into four deterministic `occupancy_state` levels: `suspected_occupied` (initial/unconfirmed—may be a brief walk-through, pet trigger, or slow-clearing sensor; in a normally-unoccupied space, prefer leaving the schedule unchanged or a gentle self-expiring `comfort_boost` unless rules/context indicate a stay), `occupied` (continued/confirmed presence), `suspected_unoccupied` (initial vacancy—may be a quiet lull on a bare-metal PIR), and `unoccupied` (continued/confirmed vacancy).{day_notes_bullet}{playbooks_bullet}
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
 
 
@@ -376,6 +377,11 @@ def build_intraday_prompt(
                 "active_preset": s.active_preset,
                 "space_notes": s.space_notes,
                 **(
+                    {"occupancy_state": s.occupancy_state}
+                    if s.occupancy_state is not None
+                    else {}
+                ),
+                **(
                     {"presence_sensors": dict(s.presence_sensors)}
                     if s.presence_sensors
                     else {}
@@ -451,6 +457,7 @@ def build_briefing_prompt(
     entities: list[dict[str, Any]] | None = None,
     guardrails: GuardrailConfig | None = None,
     standing_notes: list[dict[str, Any]] | None = None,
+    pending_calendar_questions: list[dict[str, Any]] | None = None,
     location_context: dict[str, Any] | None = None,
     finalize: bool = False,
 ) -> str:
@@ -472,6 +479,11 @@ def build_briefing_prompt(
         "configured_entities": list(entities or []),
         "standing_notes": list(standing_notes or []),
         "existing_calendar_events": upcoming_events,
+        **(
+            {"pending_calendar_questions": list(pending_calendar_questions)}
+            if pending_calendar_questions
+            else {}
+        ),
         "conversation": messages,
         "finalize_now": finalize,
     }
@@ -486,8 +498,14 @@ def build_briefing_prompt(
         include_playbooks_bullet=True,
     )
 
+    questions_rule = (
+        '\n- **Pending Calendar Questions (`pending_calendar_questions`):** You have upcoming household calendar events awaiting clarification (listed soonest-first). If the homeowner came in for something else, address their request first and then gently nudge them to clarify the pending calendar events. When walking through multiple questions, prioritize soonest-first and group similar events together rather than interrogating one by one. For each question the homeowner explicitly addresses, emit an entry in `question_resolutions` (`"imported"` alongside a matching `calendar_actions` add/update, or `"ignored"` if no HVAC impact) and capture any reusable household pattern as a standing note or playbook so similar future events triage automatically. Never emit a resolution for questions the homeowner did not address—leave them out so they remain pending.'
+        if pending_calendar_questions
+        else ""
+    )
+
     finalize_rule = (
-        "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions` and/or `note_actions` from the conversation so far, set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
+        "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions`, `note_actions`, and `question_resolutions` (only for questions actually addressed in the conversation—leave unaddressed questions pending), set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
         if finalize
         else ""
     )
@@ -532,7 +550,7 @@ Guidelines:
   - For weather-driven playbooks (e.g., `"Snowstorm"`, `"Heatwave"`), set `"triggers"` as a **conservative, location-aware coarse inclusion gate** (using `location_climate`—e.g. `temp_above_f`, `temp_below_f`, `conditions`, `wind_above_mph`; all specified keys must match, while `conditions` matches any listed Home Assistant weather condition slug: `clear-night`, `cloudy`, `exceptional`, `fog`, `hail`, `lightning`, `lightning-rainy`, `partlycloudy`, `pouring`, `rainy`, `snowy`, `snowy-rainy`, `sunny`, `windy`, `windy-variant`). Keep the gate conservative so the playbook is included whenever it *might* apply; the runtime planner will apply its own contextual judgment (e.g., multi-day heat buildup vs. a single warm day) before acting. Leave `"triggers": null` for calendar-only playbooks.
 - **Actionable notes to your future self:** Calendar `description`s, standing notes, and playbooks are read directly by your Nightly Planner and Intraday Reviser. Write crisp, concrete HVAC instructions referencing actual space names/sensor behavior.
 - **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day events—or when only a partial time is known—prefer `"all_day": true`, `"start": "YYYY-MM-DD"`, and `"end": "YYYY-MM-DD"` (exclusive next day) rather than inventing a fake start time. For timed events, set `"all_day": false` with full local ISO timestamps (timed events automatically wake the Intraday Reviser at start and end). Use RFC 5545 `"rrule"` for repeating weekly/monthly patterns; omit or `null` for one-off events. Populate `"spaces"` with matching `space_id` values or `[]` for whole-house.
-- **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` when modifying or removing existing items.{finalize_rule}
+- **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` when modifying or removing existing items.{questions_rule}{finalize_rule}
 
 Output ONLY valid JSON matching this exact structure:
 {{
@@ -549,7 +567,8 @@ Output ONLY valid JSON matching this exact structure:
       "end": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS±HH:MM",
       "all_day": false,
       "rrule": "optional RFC 5545 RRULE string (e.g. FREQ=WEEKLY;BYDAY=TU,WE,TH) or null",
-      "spaces": ["space_id"]
+      "spaces": ["space_id"],
+      "question_id": "optional pending question_id when importing an external calendar event"
     }}
   ],
   "note_actions": [
@@ -560,6 +579,62 @@ Output ONLY valid JSON matching this exact structure:
       "name": "required short playbook name when scope='playbook' (omit otherwise)",
       "triggers": {{"conditions": ["snowy"], "temp_below_f": 36, "temp_above_f": null, "wind_above_mph": null}},
       "text": "Concise, self-contained standing HVAC guidance or playbook instructions"
+    }}
+  ],
+  "question_resolutions": [
+    {{
+      "question_id": "id from pending_calendar_questions",
+      "resolution": "imported" | "ignored"
+    }}
+  ]
+}}
+
+Context:
+{json.dumps(payload, indent=2)}
+"""
+
+
+def build_calendar_triage_prompt(
+    *,
+    now_iso: str,
+    today_day: str,
+    events_to_triage: list[dict[str, Any]],
+    spaces: list[dict[str, Any]],
+    standing_notes: list[dict[str, Any]],
+    existing_butler_events: list[dict[str, Any]],
+) -> str:
+    """Build the AI triage prompt for new or content-modified external calendar events."""
+    payload: dict[str, Any] = {
+        "current_timestamp": now_iso,
+        "today_day_of_week": today_day,
+        "spaces": spaces,
+        "standing_notes": standing_notes,
+        "existing_butler_events": existing_butler_events,
+        "events_to_triage": events_to_triage,
+    }
+    return f"""You are the HVAC Butler triaging upcoming events from the homeowner's external calendars.
+
+Your Goal:
+For each event in `events_to_triage`, decide whether it has meaningful HVAC/occupancy impact using `spaces`, `standing_notes` (including `scope: "playbook"` playbooks), and `existing_butler_events`:
+- **`"import"`**: The HVAC relevance is clear (including events matching a `playbook`, recurring/familiar patterns covered by `standing_notes`, clear virtual-at-home vs. in-person-away cues, or an updated description on a previously tracked event). Emit a concise curated `summary`, actionable `description` for your Nightly/Intraday planners, relevant `spaces` (`[]` for whole-house), and optional `playbook` name if a saved playbook applies.
+- **`"ignore"`**: Clearly has no HVAC or occupancy impact (e.g., bill reminders, birthdays, trash day, holidays with no travel/guests) or is already fully covered by `existing_butler_events`.
+- **`"ask"`**: Potentially affects home/space occupancy or comfort, AND key household context is unknown (e.g., trip without knowing if a housesitter/pets stay home; restaurant reservation without knowing whether everyone leaves; appointment without virtual vs. in-person cue). Emit a single concise, polite 1–2 sentence `question` to ask the homeowner.
+
+Domain Context:
+- An event in `events_to_triage` may include `previous_state` / `existing_butler_note` if its summary, description, or location was edited after earlier triage (e.g., an appointment changing from in-person to virtual). Re-evaluate freshly from the updated text.
+- Match playbooks by meaning as well as title, and verify the event's `description`/`location` doesn't contradict the playbook before tagging it.
+
+Output ONLY valid JSON matching this exact structure:
+{{
+  "decisions": [
+    {{
+      "event_key": "exact event_key from events_to_triage",
+      "decision": "import" | "ignore" | "ask",
+      "summary": "curated title (for import)",
+      "description": "concise HVAC-relevant note for planners (for import)",
+      "spaces": ["space_id"],
+      "playbook": "optional matching playbook name or null (for import)",
+      "question": "1-2 sentence clarifying question (for ask)"
     }}
   ]
 }}

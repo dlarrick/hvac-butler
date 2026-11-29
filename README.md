@@ -13,8 +13,8 @@ Static thermostat schedules don't know that a howling windstorm makes 68°F feel
 ## How It Works
 
 1. **Nightly Planning (9:00 PM):** Reviews tomorrow's weather forecast, your occupied/unoccupied baseline routines, Butler's private calendar notes, and standing house/room guidance in Butler's Notebook (*"prioritize saving energy in unused rooms"*, *"south-facing windows"*, *"TV Room motion sensor misses still viewers"*) to craft a tailored schedule for tonight and tomorrow.
-2. **Attentive Intraday Adjustments:** Stays quiet during normal operation and wakes up only when reality changes — alarm armed away/disarmed, sustained presence/vacancy in a room, a timed Butler calendar event starting/ending, or a standing Notebook update — updating the remaining day's schedule and (when appropriate) issuing a temporary decaying comfort boost.
-3. **Call Butler, Private Calendar & Standing Notebook:** Click **Call Butler** on the dashboard card to discuss either **upcoming/recurring plans** (guests, hosting, travel, schedule changes) or **standing house & room guidance** (comfort vs. economy posture, room habits, sensor interpretation). The Butler sees your live configured spaces and sensors, asks sharp clarifying questions if anything is ambiguous or missing a sensor, and files each item automatically into `calendar.hvac_butler_notes` (visible in HA's native Calendar view with delete-only recovery) or Butler's standing Notebook (`sensor.hvac_butler_notebook`).
+2. **Attentive Intraday Adjustments & Formalized 4-State Occupancy:** Stays quiet during normal operation and wakes up only when reality changes — alarm armed away/disarmed, 4-state presence/vacancy transitions (`suspected_occupied`, `occupied`, `suspected_unoccupied`, `unoccupied` tailored to slow-clearing occupancy sensors vs. bare-metal PIRs, with two-stage arrival escalation for normally-unoccupied spaces), a timed Butler calendar event starting/ending, or a standing Notebook update — updating the remaining day's schedule and (when appropriate) issuing a temporary decaying comfort boost.
+3. **Call Butler, Household Calendars, Private Calendar & Standing Notebook:** Link any read-only Home Assistant `calendar.*` entities (Local, Google, CalDAV, or Remote Calendar) in Global Settings and HVAC Butler will monitor them (every 5 minutes for today/tomorrow, daily for the week ahead), auto-import clear HVAC-relevant events into `calendar.hvac_butler_notes`, sync time edits/deletions automatically, and surface concise **Calendar Questions** (with urgent-only HA notifications for events within 48 hours) when an event is ambiguous. Click **Call Butler** or **Calendar Questions** on the dashboard card to discuss upcoming/recurring plans, standing house & room guidance, or reusable situational playbooks.
 4. **Native Home Assistant Schedules & Shadow Mode:** Writes directly to native Home Assistant `schedule.*` helpers (`schedule.<space>_butler`) so you can inspect the Butler's proposed plan alongside your existing schedules before ever handing over control.
 5. **Trust, but Verify & Deterministic Fallback:** Every AI proposal passes through deterministic Python guardrails that enforce hard temperature bounds, deadband separation, maximum deviation limits from your baselines, and automatic fallback when anything looks off. If your AI provider is unreachable or rate-limited, HVAC Butler automatically degrades to its built-in **Deterministic Heuristic Fallback** (marked `Basic` on the card).
 
@@ -33,14 +33,17 @@ days: 2  # optional (1–7 days, default: 2)
   - **Pinned Plan Bar & Noise Reduction:** A 1-line **Plan** call-out stays pinned at the top while each daily `Plan` also keeps its chronological spot in the timeline; consecutive unchanged checks collapse into an expandable row.
   - **Deterministic Badges:** Primary badges (`Plan`, `Presence`, `Arm/Disarm`, `Calendar`, `Notebook`, `Manual Check`) show *what triggered* the run; secondary badges (`Adjusted`, `Comfort Boost`, `Basic`, `Fallback`) show actions actually taken.
   - **Detail Modal:** Click any row for the AI's verbatim commentary, before/after schedule diffs, and collapsible technical details.
-- **Call Butler, Private Calendar & Standing Notebook:** Tap **Call Butler** in the header to discuss upcoming events, schedule changes, or house and space preferences. Click **Done** to save Butler's notes to `calendar.hvac_butler_notes` and/or `sensor.hvac_butler_notebook` (triggering an immediate re-evaluation when active), or **Cancel** to discard.
+- **Call Butler & Calendar Questions:** Tap **Call Butler** in the header (or the **Calendar Questions** pill when upcoming external calendar events need clarification) to discuss upcoming events, schedule changes, or house and space preferences. Click **Done** to save Butler's notes to `calendar.hvac_butler_notes` and/or Butler's Notebook (leaving any unaddressed questions pending), or **Cancel** to discard.
 
-To display Butler's standing house & space guidance on any dashboard, add a standard Home Assistant **Markdown** card:
+To display Butler's standing house & space guidance on any dashboard, add a standard Home Assistant **Markdown** card (the sensor entity ID follows your Butler's configured name, e.g., `sensor.hvac_butler_notebook` or `sensor.basement_hvac_butler_notebook`):
 
 ```yaml
 type: markdown
 title: Butler's Notebook
 content: "{{ state_attr('sensor.hvac_butler_notebook', 'markdown') }}"
+grid_options:
+  columns: full
+  rows: 6
 ```
 
 <img src="docs/images/hvac_butler_call_modal.png" alt="Call Butler Briefing Dialog" width="495">

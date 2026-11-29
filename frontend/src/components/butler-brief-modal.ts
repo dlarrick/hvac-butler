@@ -4,7 +4,8 @@ import type {
   BriefCommitResponse,
   BriefingMessage,
   BriefTurnResponse,
-  HomeAssistant
+  HomeAssistant,
+  PendingCalendarQuestion
 } from '../types';
 import { BUTLER_HEAD_DATA_URI } from '../assets/butler-head';
 
@@ -14,17 +15,40 @@ function greetingForHour(hour: number): string {
   return 'Good evening';
 }
 
+function formatQuestionWhen(q: PendingCalendarQuestion): string {
+  if (q.all_day) {
+    return q.start.slice(0, 10);
+  }
+  const d = new Date(q.start);
+  if (Number.isNaN(d.getTime())) {
+    return q.start.slice(0, 16).replace('T', ' ');
+  }
+  return d.toLocaleString([], {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  });
+}
+
 @customElement('butler-brief-modal')
 export class ButlerBriefModal extends LitElement {
   @property({ attribute: false }) hass?: HomeAssistant;
+  @property({ attribute: false }) pendingQuestions: PendingCalendarQuestion[] = [];
+  @property({ type: String }) initialFocus: 'general' | 'questions' = 'general';
 
   @state() private _messages: BriefingMessage[] = [];
   @state() private _pendingActions: Record<string, unknown>[] = [];
   @state() private _pendingNoteActions: Record<string, unknown>[] = [];
+  @state() private _pendingQuestionResolutions: Record<string, unknown>[] = [];
   @state() private _draft = '';
   @state() private _sending = false;
   @state() private _committing = false;
   @state() private _error: string | null = null;
+
+  private _sendSeq = 0;
+  private _lastSentDraft = '';
 
   static styles = css`
     :host {
@@ -283,12 +307,32 @@ export class ButlerBriefModal extends LitElement {
     window.addEventListener('keydown', this._handleKeydown);
     if (this._messages.length === 0) {
       const greeting = greetingForHour(new Date().getHours());
-      this._messages = [
-        {
-          role: 'assistant',
-          content: `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.`
+      const qCount = this.pendingQuestions.length;
+      let opening: string;
+      if (this.initialFocus === 'questions' && qCount > 0) {
+        const shown = this.pendingQuestions.slice(0, 5);
+        const lines = shown.map(
+          (q, idx) =>
+            `${idx + 1}. ${q.summary} (${formatQuestionWhen(q)}): ${q.question}`
+        );
+        if (qCount > shown.length) {
+          lines.push(`…and ${qCount - shown.length} more upcoming event(s).`);
         }
-      ];
+        opening =
+          `${greeting}! I have ${qCount} upcoming calendar event${qCount === 1 ? '' : 's'} ` +
+          `that need${qCount === 1 ? 's' : ''} a quick clarification:\n\n` +
+          `${lines.join('\n')}\n\n` +
+          `Tell me how you'd like me to handle them (or which ones to ignore).`;
+      } else {
+        const nudge =
+          qCount > 0
+            ? ` (Also, ${qCount} upcoming calendar event${qCount === 1 ? '' : 's'} need${qCount === 1 ? 's' : ''} clarification whenever you're ready.)`
+            : '';
+        opening =
+          `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, ` +
+          `or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.${nudge}`;
+      }
+      this._messages = [{ role: 'assistant', content: opening }];
     }
   }
 
@@ -297,8 +341,39 @@ export class ButlerBriefModal extends LitElement {
     window.removeEventListener('keydown', this._handleKeydown);
   }
 
+  private _focusComposer(): void {
+    void this.updateComplete.then(() => {
+      const ta = this.renderRoot.querySelector('textarea');
+      if (ta) {
+        ta.focus();
+      }
+    });
+  }
+
   private _handleKeydown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && !this._committing) {
+    if (e.key !== 'Escape' || this._committing) {
+      return;
+    }
+    // If an AI turn is currently in-flight, Escape aborts it and restores the user's
+    // last message back into the draft box so they can fix a typo or finish typing.
+    if (this._sending) {
+      e.preventDefault();
+      e.stopPropagation();
+      this._sendSeq += 1;
+      this._sending = false;
+      if (
+        this._messages.length > 0 &&
+        this._messages[this._messages.length - 1].role === 'user'
+      ) {
+        this._messages = this._messages.slice(0, -1);
+      }
+      this._draft = this._lastSentDraft;
+      this._focusComposer();
+      return;
+    }
+    // Only close on Escape if the session is completely untouched (no user turns & empty draft).
+    const hasUserMessage = this._messages.some((m) => m.role === 'user');
+    if (!hasUserMessage && !this._draft.trim()) {
       this._cancel();
     }
   };
@@ -322,6 +397,8 @@ export class ButlerBriefModal extends LitElement {
     const text = this._draft.trim();
     if (!text || !this.hass || this._sending || this._committing) return;
 
+    const seq = ++this._sendSeq;
+    this._lastSentDraft = text;
     const nextMessages: BriefingMessage[] = [
       ...this._messages,
       { role: 'user', content: text }
@@ -337,6 +414,10 @@ export class ButlerBriefModal extends LitElement {
         type: 'hvac_butler/brief',
         messages: nextMessages
       });
+      if (seq !== this._sendSeq) {
+        // User pressed Escape to cancel this in-flight turn
+        return;
+      }
       this._messages = [
         ...nextMessages,
         { role: 'assistant', content: resp.reply || 'Noted.' }
@@ -347,14 +428,25 @@ export class ButlerBriefModal extends LitElement {
       if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
         this._pendingNoteActions = resp.note_actions;
       }
+      if (
+        Array.isArray(resp.question_resolutions) &&
+        resp.question_resolutions.length > 0
+      ) {
+        this._pendingQuestionResolutions = resp.question_resolutions;
+      }
       this._scrollToBottom();
     } catch (err) {
+      if (seq !== this._sendSeq) {
+        return;
+      }
       this._error =
         err instanceof Error
           ? err.message
           : (err as { message?: string })?.message || 'Failed to reach HVAC Butler.';
     } finally {
-      this._sending = false;
+      if (seq === this._sendSeq) {
+        this._sending = false;
+      }
     }
   }
 
@@ -376,6 +468,7 @@ export class ButlerBriefModal extends LitElement {
     // so the backend runs a fresh finalize pass incorporating that last message.
     const actionsToSend = pendingText ? [] : this._pendingActions;
     const noteActionsToSend = pendingText ? [] : this._pendingNoteActions;
+    const resolutionsToSend = pendingText ? [] : this._pendingQuestionResolutions;
 
     this._messages = finalMessages;
     this._draft = '';
@@ -387,7 +480,8 @@ export class ButlerBriefModal extends LitElement {
         type: 'hvac_butler/brief_commit',
         messages: finalMessages,
         calendar_actions: actionsToSend,
-        note_actions: noteActionsToSend
+        note_actions: noteActionsToSend,
+        question_resolutions: resolutionsToSend
       });
       this.dispatchEvent(
         new CustomEvent('brief-committed', {

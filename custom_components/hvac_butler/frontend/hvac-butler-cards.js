@@ -1796,18 +1796,55 @@ function greetingForHour(hour) {
   if (hour < 17) return "Good afternoon";
   return "Good evening";
 }
+function formatQuestionWhen(q) {
+  if (q.all_day) {
+    return q.start.slice(0, 10);
+  }
+  const d2 = new Date(q.start);
+  if (Number.isNaN(d2.getTime())) {
+    return q.start.slice(0, 16).replace("T", " ");
+  }
+  return d2.toLocaleString([], {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit"
+  });
+}
 let ButlerBriefModal = class extends i {
   constructor() {
     super(...arguments);
+    this.pendingQuestions = [];
+    this.initialFocus = "general";
     this._messages = [];
     this._pendingActions = [];
     this._pendingNoteActions = [];
+    this._pendingQuestionResolutions = [];
     this._draft = "";
     this._sending = false;
     this._committing = false;
     this._error = null;
+    this._sendSeq = 0;
+    this._lastSentDraft = "";
     this._handleKeydown = (e2) => {
-      if (e2.key === "Escape" && !this._committing) {
+      if (e2.key !== "Escape" || this._committing) {
+        return;
+      }
+      if (this._sending) {
+        e2.preventDefault();
+        e2.stopPropagation();
+        this._sendSeq += 1;
+        this._sending = false;
+        if (this._messages.length > 0 && this._messages[this._messages.length - 1].role === "user") {
+          this._messages = this._messages.slice(0, -1);
+        }
+        this._draft = this._lastSentDraft;
+        this._focusComposer();
+        return;
+      }
+      const hasUserMessage = this._messages.some((m2) => m2.role === "user");
+      if (!hasUserMessage && !this._draft.trim()) {
         this._cancel();
       }
     };
@@ -1817,17 +1854,39 @@ let ButlerBriefModal = class extends i {
     window.addEventListener("keydown", this._handleKeydown);
     if (this._messages.length === 0) {
       const greeting = greetingForHour((/* @__PURE__ */ new Date()).getHours());
-      this._messages = [
-        {
-          role: "assistant",
-          content: `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.`
+      const qCount = this.pendingQuestions.length;
+      let opening;
+      if (this.initialFocus === "questions" && qCount > 0) {
+        const shown = this.pendingQuestions.slice(0, 5);
+        const lines = shown.map(
+          (q, idx) => `${idx + 1}. ${q.summary} (${formatQuestionWhen(q)}): ${q.question}`
+        );
+        if (qCount > shown.length) {
+          lines.push(`…and ${qCount - shown.length} more upcoming event(s).`);
         }
-      ];
+        opening = `${greeting}! I have ${qCount} upcoming calendar event${qCount === 1 ? "" : "s"} that need${qCount === 1 ? "s" : ""} a quick clarification:
+
+${lines.join("\n")}
+
+Tell me how you'd like me to handle them (or which ones to ignore).`;
+      } else {
+        const nudge = qCount > 0 ? ` (Also, ${qCount} upcoming calendar event${qCount === 1 ? "" : "s"} need${qCount === 1 ? "s" : ""} clarification whenever you're ready.)` : "";
+        opening = `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.${nudge}`;
+      }
+      this._messages = [{ role: "assistant", content: opening }];
     }
   }
   disconnectedCallback() {
     super.disconnectedCallback();
     window.removeEventListener("keydown", this._handleKeydown);
+  }
+  _focusComposer() {
+    void this.updateComplete.then(() => {
+      const ta = this.renderRoot.querySelector("textarea");
+      if (ta) {
+        ta.focus();
+      }
+    });
   }
   _cancel() {
     this.dispatchEvent(
@@ -1845,6 +1904,8 @@ let ButlerBriefModal = class extends i {
   async _send() {
     const text = this._draft.trim();
     if (!text || !this.hass || this._sending || this._committing) return;
+    const seq = ++this._sendSeq;
+    this._lastSentDraft = text;
     const nextMessages = [
       ...this._messages,
       { role: "user", content: text }
@@ -1859,6 +1920,9 @@ let ButlerBriefModal = class extends i {
         type: "hvac_butler/brief",
         messages: nextMessages
       });
+      if (seq !== this._sendSeq) {
+        return;
+      }
       this._messages = [
         ...nextMessages,
         { role: "assistant", content: resp.reply || "Noted." }
@@ -1869,11 +1933,19 @@ let ButlerBriefModal = class extends i {
       if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
         this._pendingNoteActions = resp.note_actions;
       }
+      if (Array.isArray(resp.question_resolutions) && resp.question_resolutions.length > 0) {
+        this._pendingQuestionResolutions = resp.question_resolutions;
+      }
       this._scrollToBottom();
     } catch (err) {
+      if (seq !== this._sendSeq) {
+        return;
+      }
       this._error = err instanceof Error ? err.message : (err == null ? void 0 : err.message) || "Failed to reach HVAC Butler.";
     } finally {
-      this._sending = false;
+      if (seq === this._sendSeq) {
+        this._sending = false;
+      }
     }
   }
   async _done() {
@@ -1887,6 +1959,7 @@ let ButlerBriefModal = class extends i {
     }
     const actionsToSend = pendingText ? [] : this._pendingActions;
     const noteActionsToSend = pendingText ? [] : this._pendingNoteActions;
+    const resolutionsToSend = pendingText ? [] : this._pendingQuestionResolutions;
     this._messages = finalMessages;
     this._draft = "";
     this._error = null;
@@ -1896,7 +1969,8 @@ let ButlerBriefModal = class extends i {
         type: "hvac_butler/brief_commit",
         messages: finalMessages,
         calendar_actions: actionsToSend,
-        note_actions: noteActionsToSend
+        note_actions: noteActionsToSend,
+        question_resolutions: resolutionsToSend
       });
       this.dispatchEvent(
         new CustomEvent("brief-committed", {
@@ -2260,6 +2334,12 @@ __decorateClass$1([
   n2({ attribute: false })
 ], ButlerBriefModal.prototype, "hass", 2);
 __decorateClass$1([
+  n2({ attribute: false })
+], ButlerBriefModal.prototype, "pendingQuestions", 2);
+__decorateClass$1([
+  n2({ type: String })
+], ButlerBriefModal.prototype, "initialFocus", 2);
+__decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_messages", 2);
 __decorateClass$1([
@@ -2268,6 +2348,9 @@ __decorateClass$1([
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingNoteActions", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_pendingQuestionResolutions", 2);
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_draft", 2);
@@ -2307,6 +2390,8 @@ let HvacButlerCard = class extends i {
     this._selectedSpaceId = "";
     this._selectedEntry = null;
     this._showBriefModal = false;
+    this._briefInitialFocus = "general";
+    this._pendingQuestions = [];
     this._loading = true;
     this._reconnecting = false;
     this._runningPlan = false;
@@ -2442,6 +2527,7 @@ let HvacButlerCard = class extends i {
     return parts.sort().join("|");
   }
   async _fetchJournal() {
+    var _a2, _b;
     if (!this.hass) return;
     if (this._fetching) {
       this._pendingRefetch = true;
@@ -2456,6 +2542,9 @@ let HvacButlerCard = class extends i {
       if (this._config.limit !== void 0) {
         wsMsg.limit = this._config.limit;
       }
+      if (typeof window !== "undefined" && ((_b = (_a2 = window.location) == null ? void 0 : _a2.pathname) == null ? void 0 : _b.startsWith("/"))) {
+        wsMsg.dashboard_path = window.location.pathname;
+      }
       const resp = await this.hass.callWS(wsMsg);
       this._clearRetryTimer();
       this._retryAttempt = 0;
@@ -2464,8 +2553,10 @@ let HvacButlerCard = class extends i {
       this._spaces = resp.spaces || [];
       this._entries = resp.entries || [];
       this._latestPlan = resp.latest_plan ?? null;
+      this._pendingQuestions = resp.pending_questions || [];
       this._error = null;
       this._runningPlan = this._status === "planning" || this._status === "revising";
+      this._maybeAutoOpenQuestionsFromUrl();
       const validIds = /* @__PURE__ */ new Set([
         ALL_SPACES_ID,
         ...this._spaces.map((s2) => s2.space_id)
@@ -2549,6 +2640,22 @@ let HvacButlerCard = class extends i {
       this._runningPlan = false;
     }
   }
+  _maybeAutoOpenQuestionsFromUrl() {
+    if (typeof window === "undefined" || this._showBriefModal) return;
+    try {
+      const url = new URL(window.location.href);
+      const wantsQuestions = url.searchParams.get("hvac_butler") === "questions" || url.hash === "#hvac-butler-questions";
+      if (!wantsQuestions) return;
+      url.searchParams.delete("hvac_butler");
+      if (url.hash === "#hvac-butler-questions") {
+        url.hash = "";
+      }
+      window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+      this._briefInitialFocus = "questions";
+      this._showBriefModal = true;
+    } catch {
+    }
+  }
   _statusPillInfo() {
     var _a2;
     switch (this._status) {
@@ -2584,16 +2691,34 @@ let HvacButlerCard = class extends i {
               <span class="title">${title}</span>
               <span class="status-pill ${pill.cls}">${pill.label}</span>
             </div>
-            <button
-              class="call-butler-btn"
-              @click=${() => {
+            <div class="header-actions">
+              ${this._pendingQuestions.length > 0 ? b`
+                    <button
+                      class="questions-pill-btn"
+                      @click=${() => {
+      this._briefInitialFocus = "questions";
       this._showBriefModal = true;
     }}
-              title="Talk to HVAC Butler about upcoming events or house and space guidance"
-            >
-              <img class="call-butler-avatar" src=${BUTLER_HEAD_DATA_URI} alt="" />
-              <span>Call Butler</span>
-            </button>
+                      title="Clarify upcoming household calendar events with HVAC Butler"
+                    >
+                      <span>Calendar Questions</span>
+                      <span class="questions-count">
+                        ${this._pendingQuestions.length}
+                      </span>
+                    </button>
+                  ` : A}
+              <button
+                class="call-butler-btn"
+                @click=${() => {
+      this._briefInitialFocus = "general";
+      this._showBriefModal = true;
+    }}
+                title="Talk to HVAC Butler about upcoming events or house and space guidance"
+              >
+                <img class="call-butler-avatar" src=${BUTLER_HEAD_DATA_URI} alt="" />
+                <span>Call Butler</span>
+              </button>
+            </div>
           </div>
           <div class="controls">
             ${this._spaces.length > 0 ? b`
@@ -2680,6 +2805,8 @@ let HvacButlerCard = class extends i {
       ${this._showBriefModal ? b`
             <butler-brief-modal
               .hass=${this.hass}
+              .pendingQuestions=${this._pendingQuestions}
+              .initialFocus=${this._briefInitialFocus}
               @close-brief=${() => {
       this._showBriefModal = false;
     }}
@@ -2775,6 +2902,50 @@ HvacButlerCard.styles = i$3`
       justify-content: space-between;
       gap: 8px;
       width: 100%;
+    }
+
+    .header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .questions-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(251, 191, 36, 0.14);
+      color: #fbbf24;
+      border: 1px solid rgba(251, 191, 36, 0.42);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .questions-pill-btn:hover {
+      background: rgba(251, 191, 36, 0.24);
+      border-color: rgba(251, 191, 36, 0.65);
+    }
+
+    .questions-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: rgba(251, 191, 36, 0.28);
+      font-size: 0.7rem;
+      font-weight: 700;
+      line-height: 1;
     }
 
     .call-butler-btn {
@@ -2929,6 +3100,12 @@ __decorateClass([
 __decorateClass([
   r()
 ], HvacButlerCard.prototype, "_showBriefModal", 2);
+__decorateClass([
+  r()
+], HvacButlerCard.prototype, "_briefInitialFocus", 2);
+__decorateClass([
+  r()
+], HvacButlerCard.prototype, "_pendingQuestions", 2);
 __decorateClass([
   r()
 ], HvacButlerCard.prototype, "_loading", 2);

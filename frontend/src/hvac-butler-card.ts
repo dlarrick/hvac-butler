@@ -6,7 +6,8 @@ import type {
   HomeAssistantConnection,
   HvacButlerCardConfig,
   JournalEntry,
-  JournalResponse
+  JournalResponse,
+  PendingCalendarQuestion
 } from './types';
 import './components/butler-timeline-view';
 import './components/butler-detail-modal';
@@ -30,6 +31,8 @@ export class HvacButlerCard extends LitElement {
   @state() private _selectedSpaceId = '';
   @state() private _selectedEntry: JournalEntry | null = null;
   @state() private _showBriefModal = false;
+  @state() private _briefInitialFocus: 'general' | 'questions' = 'general';
+  @state() private _pendingQuestions: PendingCalendarQuestion[] = [];
   @state() private _loading = true;
   @state() private _reconnecting = false;
   @state() private _runningPlan = false;
@@ -128,6 +131,50 @@ export class HvacButlerCard extends LitElement {
       justify-content: space-between;
       gap: 8px;
       width: 100%;
+    }
+
+    .header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .questions-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(251, 191, 36, 0.14);
+      color: #fbbf24;
+      border: 1px solid rgba(251, 191, 36, 0.42);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .questions-pill-btn:hover {
+      background: rgba(251, 191, 36, 0.24);
+      border-color: rgba(251, 191, 36, 0.65);
+    }
+
+    .questions-count {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: rgba(251, 191, 36, 0.28);
+      font-size: 0.7rem;
+      font-weight: 700;
+      line-height: 1;
     }
 
     .call-butler-btn {
@@ -416,6 +463,9 @@ export class HvacButlerCard extends LitElement {
       if (this._config.limit !== undefined) {
         wsMsg.limit = this._config.limit;
       }
+      if (typeof window !== 'undefined' && window.location?.pathname?.startsWith('/')) {
+        wsMsg.dashboard_path = window.location.pathname;
+      }
       const resp = await this.hass.callWS<JournalResponse>(wsMsg);
       this._clearRetryTimer();
       this._retryAttempt = 0;
@@ -424,8 +474,10 @@ export class HvacButlerCard extends LitElement {
       this._spaces = resp.spaces || [];
       this._entries = resp.entries || [];
       this._latestPlan = resp.latest_plan ?? null;
+      this._pendingQuestions = resp.pending_questions || [];
       this._error = null;
       this._runningPlan = this._status === 'planning' || this._status === 'revising';
+      this._maybeAutoOpenQuestionsFromUrl();
 
       // Resolve selected space: explicit config > saved preference > All spaces
       const validIds = new Set([
@@ -527,6 +579,26 @@ export class HvacButlerCard extends LitElement {
     }
   }
 
+  private _maybeAutoOpenQuestionsFromUrl(): void {
+    if (typeof window === 'undefined' || this._showBriefModal) return;
+    try {
+      const url = new URL(window.location.href);
+      const wantsQuestions =
+        url.searchParams.get('hvac_butler') === 'questions' ||
+        url.hash === '#hvac-butler-questions';
+      if (!wantsQuestions) return;
+      url.searchParams.delete('hvac_butler');
+      if (url.hash === '#hvac-butler-questions') {
+        url.hash = '';
+      }
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      this._briefInitialFocus = 'questions';
+      this._showBriefModal = true;
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+
   private _statusPillInfo(): { label: string; cls: string } {
     switch (this._status) {
       case 'planning':
@@ -566,16 +638,36 @@ export class HvacButlerCard extends LitElement {
               <span class="title">${title}</span>
               <span class="status-pill ${pill.cls}">${pill.label}</span>
             </div>
-            <button
-              class="call-butler-btn"
-              @click=${() => {
-                this._showBriefModal = true;
-              }}
-              title="Talk to HVAC Butler about upcoming events or house and space guidance"
-            >
-              <img class="call-butler-avatar" src=${BUTLER_HEAD_DATA_URI} alt="" />
-              <span>Call Butler</span>
-            </button>
+            <div class="header-actions">
+              ${this._pendingQuestions.length > 0
+                ? html`
+                    <button
+                      class="questions-pill-btn"
+                      @click=${() => {
+                        this._briefInitialFocus = 'questions';
+                        this._showBriefModal = true;
+                      }}
+                      title="Clarify upcoming household calendar events with HVAC Butler"
+                    >
+                      <span>Calendar Questions</span>
+                      <span class="questions-count">
+                        ${this._pendingQuestions.length}
+                      </span>
+                    </button>
+                  `
+                : nothing}
+              <button
+                class="call-butler-btn"
+                @click=${() => {
+                  this._briefInitialFocus = 'general';
+                  this._showBriefModal = true;
+                }}
+                title="Talk to HVAC Butler about upcoming events or house and space guidance"
+              >
+                <img class="call-butler-avatar" src=${BUTLER_HEAD_DATA_URI} alt="" />
+                <span>Call Butler</span>
+              </button>
+            </div>
           </div>
           <div class="controls">
             ${this._spaces.length > 0
@@ -673,6 +765,8 @@ export class HvacButlerCard extends LitElement {
         ? html`
             <butler-brief-modal
               .hass=${this.hass}
+              .pendingQuestions=${this._pendingQuestions}
+              .initialFocus=${this._briefInitialFocus}
               @close-brief=${() => {
                 this._showBriefModal = false;
               }}

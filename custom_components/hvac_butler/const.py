@@ -9,6 +9,7 @@ DEFAULT_NAME = "HVAC Butler"
 CONF_AI_TASK_ENTITY = "ai_task_entity"
 CONF_WEATHER_ENTITY = "weather_entity"
 CONF_ALARM_ENTITY = "alarm_entity"
+CONF_CALENDARS = "calendars"
 CONF_HOUSE_NOTES = "house_notes"
 CONF_SPACES = "spaces"
 
@@ -47,6 +48,12 @@ DEFAULT_MAX_AI_DELTA_F = 4.0
 PRESENCE_ON_DEBOUNCE_MINUTES = 3
 PRESENCE_OFF_DEBOUNCE_MINUTES = 15
 INTRADAY_COOLDOWN_MINUTES = 5
+
+# External calendar scanning & proactive Q&A defaults
+BUTLER_CALENDAR_ENTITY_ID = "calendar.hvac_butler_notes"
+EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES = 5
+EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS = 7
+EXTERNAL_CALENDAR_URGENT_HOURS = 48
 
 # Days of week in HA schedule order (Monday = 0 .. Sunday = 6)
 DAYS_OF_WEEK: tuple[str, ...] = (
