@@ -11,12 +11,29 @@ from enum import StrEnum
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import BUTLER_CALENDAR_ENTITY_ID, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def get_own_calendar_entity_ids(hass: HomeAssistant) -> set[str]:
+    """Return all calendar entity IDs owned by HVAC Butler (including renamed/area-prefixed ones)."""
+    owned: set[str] = {BUTLER_CALENDAR_ENTITY_ID}
+    try:
+        ent_reg = er.async_get(hass)
+        for entry in ent_reg.entities.values():
+            if entry.platform == DOMAIN and entry.domain == "calendar":
+                owned.add(entry.entity_id)
+    except Exception as err:  # noqa: BLE001 - defensive guard if registry unavailable
+        _LOGGER.debug(
+            "Entity registry unavailable when resolving own calendars: %s", err
+        )
+    return owned
+
 
 EXTERNAL_STORAGE_VERSION = 1
 EXTERNAL_STORAGE_KEY = f"{DOMAIN}.external_calendars"
@@ -196,10 +213,11 @@ async def async_fetch_external_events(
     unavailable are omitted from succeeded_calendar_eids so their tracked events
     are never falsely treated as deleted.
     """
+    own_calendars = get_own_calendar_entity_ids(hass)
     clean_eids = [
         str(eid).strip()
         for eid in calendar_eids
-        if eid and str(eid).strip() != BUTLER_CALENDAR_ENTITY_ID
+        if eid and str(eid).strip() not in own_calendars
     ]
     if not clean_eids:
         return [], set()

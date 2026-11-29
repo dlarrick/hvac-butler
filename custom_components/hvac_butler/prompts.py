@@ -621,6 +621,7 @@ For each event in `events_to_triage`, decide whether it has meaningful HVAC/occu
 - **`"ask"`**: Potentially affects home/space occupancy or comfort, AND key household context is unknown (e.g., trip without knowing if a housesitter/pets stay home; restaurant reservation without knowing whether everyone leaves; appointment without virtual vs. in-person cue). Emit a single concise, polite 1–2 sentence `question` to ask the homeowner.
 
 Domain Context:
+- **Personal vs. Household Calendars:** Each event's `calendar` name may belong to a single person rather than the whole household—check `standing_notes` for who each calendar belongs to and which spaces they use, and do not assume one person's outing makes the entire home unoccupied. If a calendar's ownership or household impact is not yet known, ask once so it can be saved as a standing house note.
 - An event in `events_to_triage` may include `previous_state` / `existing_butler_note` if its summary, description, or location was edited after earlier triage (e.g., an appointment changing from in-person to virtual). Re-evaluate freshly from the updated text.
 - Match playbooks by meaning as well as title, and verify the event's `description`/`location` doesn't contradict the playbook before tagging it.
 
