@@ -78,9 +78,9 @@ async def test_notebook_store_crud_scope_validation_and_markdown(
     assert store.format_notes_for_scope("first_floor") == ""
 
     md = store.format_markdown({"tv_room": "TV Room", "first_floor": "First Floor"})
-    assert "### House" in md
-    assert "### TV Room" in md
-    assert "### First Floor" not in md
+    assert "**House**" in md
+    assert "**TV Room**" in md
+    assert "**First Floor**" not in md
 
     # Update the TV Room note by uid
     tv_uid = next(n.uid for n in store.notes if n.scope == "tv_room")
@@ -356,9 +356,10 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
     nb_state_after = hass.states.get("sensor.hvac_butler_notebook")
     assert nb_state_after is not None
     assert nb_state_after.state == "2"
-    assert "### House" in nb_state_after.attributes["markdown"]
-    assert "### TV Room" in nb_state_after.attributes["markdown"]
+    assert "**House**" in nb_state_after.attributes["markdown"]
+    assert "**TV Room**" in nb_state_after.attributes["markdown"]
     assert "Favor economy over extra comfort" in nb_state_after.attributes["markdown"]
+    assert "notes" not in nb_state_after.attributes
 
     # Verify the triggered re-evaluation prompt actually received the new standing notes!
     reeval_prompts = [
@@ -456,7 +457,7 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
 
     # Markdown renders Playbooks section with weather gate hints
     md = store.format_markdown()
-    assert "### Playbooks" in md
+    assert "**Playbooks**" in md
     assert "**Bad Movie Night:**" in md
     assert "**Snowstorm**" in md
     assert "≤ 36°F" in md

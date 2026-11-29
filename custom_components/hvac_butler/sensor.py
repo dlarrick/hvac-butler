@@ -208,6 +208,7 @@ class HvacButlerNotebookSensor(HvacButlerSensorBase):
 
     _attr_translation_key = "notebook"
     _attr_icon = "mdi:notebook-outline"
+    _unrecorded_attributes = frozenset({"markdown"})
 
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         super().__init__(coordinator)
@@ -221,11 +222,6 @@ class HvacButlerNotebookSensor(HvacButlerSensorBase):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         space_names = self.coordinator.get_space_name_map()
-        structured = self.coordinator.notebook_store.to_structured_dict(space_names)
         return {
             "markdown": self.coordinator.notebook_store.format_markdown(space_names),
-            "house": structured["house"],
-            "spaces": structured["spaces"],
-            "playbooks": structured["playbooks"],
-            "notes": structured["notes"],
         }

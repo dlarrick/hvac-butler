@@ -76,6 +76,7 @@ class SpaceIntradayContext:
     )
     space_notes: str = ""
     presence_sensors: dict[str, Any] = field(default_factory=dict)
+    occupancy_state: str | None = None
 
 
 @dataclass(slots=True)
@@ -240,9 +241,9 @@ def get_intraday_instruction_prose(
 2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `day_notes`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `day_notes` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
 
 Domain Context:
-- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—evaluate for yourself whether the reason for this wakeup is actually actionable right now (e.g. a calendar note or playbook applies to today's remaining window, or a sensor/alarm state genuinely warrants changing the schedule). If not, leave the schedule unchanged.
+- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `suspected_occupied` or `suspected_unoccupied` wakeups. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `day_notes`, and `active_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
 - **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
-- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. When a space has multiple presence sensors, it is occupied if **any** sensor is `"on"` and vacant only when **all** are `"off"`.{day_notes_bullet}{playbooks_bullet}
+- **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. Sensor inputs are normalized into four deterministic `occupancy_state` levels: `suspected_occupied` (initial/unconfirmed—may be a brief walk-through, pet trigger, or slow-clearing sensor; in a normally-unoccupied space, prefer leaving the schedule unchanged or a gentle self-expiring `comfort_boost` unless rules/context indicate a stay), `occupied` (continued/confirmed presence), `suspected_unoccupied` (initial vacancy—may be a quiet lull on a bare-metal PIR), and `unoccupied` (continued/confirmed vacancy).{day_notes_bullet}{playbooks_bullet}
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
 
 
@@ -375,6 +376,11 @@ def build_intraday_prompt(
                 "current_temp": s.current_temp,
                 "active_preset": s.active_preset,
                 "space_notes": s.space_notes,
+                **(
+                    {"occupancy_state": s.occupancy_state}
+                    if s.occupancy_state is not None
+                    else {}
+                ),
                 **(
                     {"presence_sensors": dict(s.presence_sensors)}
                     if s.presence_sensors

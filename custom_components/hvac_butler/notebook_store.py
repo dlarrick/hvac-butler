@@ -389,7 +389,7 @@ class ButlerNotebookStore:
 
         house_notes = [n for n in self._notes if n.scope == HOUSE_SCOPE]
         if house_notes:
-            lines = ["### House", *(f"- {n.text}" for n in house_notes)]
+            lines = ["**House**", *(f"- {n.text}" for n in house_notes)]
             sections.append("\n".join(lines))
 
         # Group space notes preserving configured space order, then any remaining scopes
@@ -403,12 +403,12 @@ class ButlerNotebookStore:
         ]
         for scope in ordered_scopes:
             title = names.get(scope, scope.replace("_", " ").title())
-            lines = [f"### {title}", *(f"- {n.text}" for n in by_space[scope])]
+            lines = [f"**{title}**", *(f"- {n.text}" for n in by_space[scope])]
             sections.append("\n".join(lines))
 
         playbooks = [n for n in self._notes if n.scope == PLAYBOOK_SCOPE]
         if playbooks:
-            pb_lines = ["### Playbooks"]
+            pb_lines = ["**Playbooks**"]
             for pb in playbooks:
                 hint = _format_triggers_hint(pb.triggers)
                 if hint:

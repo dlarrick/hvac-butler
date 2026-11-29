@@ -49,8 +49,6 @@ from .const import (
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
     NIGHTLY_PLAN_MINUTE,
-    PRESENCE_OFF_DEBOUNCE_MINUTES,
-    PRESENCE_ON_DEBOUNCE_MINUTES,
 )
 from .guardrails import (
     GuardrailConfig,
@@ -63,6 +61,12 @@ from .heuristics import (
 )
 from .journal import HvacButlerJournal
 from .notebook_store import HOUSE_SCOPE, PLAYBOOK_SCOPE, ButlerNotebookStore
+from .presence import (
+    OccupancyState,
+    OccupancyTracker,
+    OccupancyTransition,
+    SpacePresenceConfig,
+)
 from .prompts import (
     IntradayPlanContext,
     NightlyPlanContext,
@@ -184,17 +188,16 @@ class HvacButlerCoordinator:
         self.butler_schedules: dict[str, str] = {}
         self._registered_fusion_climates: list[str] = []
 
-        # Listeners, debounce timers, cooldowns, and observer callbacks
+        # Listeners, occupancy tracker, cooldowns, and observer callbacks
         self._unsub_listeners: list[Callable[[], None]] = []
-        self._debounce_cancels: dict[str, Callable[[], None]] = {}
-        self._debounce_targets: dict[str, str] = {}
         self._deferred_cancels: dict[str, Callable[[], None]] = {}
-        self._sensor_to_spaces: dict[str, list[str]] = {}
-        self._space_to_sensors: dict[str, list[str]] = {}
         self._last_intraday_by_space: dict[str, datetime] = {}
-        self._last_presence_state_by_space: dict[str, str] = {}
+        self._brief_promoted_by_space: dict[str, bool] = {}
         self._entity_listeners: list[Callable[[], None]] = []
         self._calendar_boundary_cancel: Callable[[], None] | None = None
+        self.occupancy_tracker = OccupancyTracker(
+            hass, self._handle_occupancy_transition
+        )
         self.journal = HvacButlerJournal(hass)
         self.calendar_store = ButlerCalendarStore(hass)
         self.notebook_store = ButlerNotebookStore(hass)
@@ -596,9 +599,8 @@ class HvacButlerCoordinator:
                 )
             )
 
-        # 4. Subscribe to per-space presence sensors (debounced & aggregated per space)
-        sensor_to_spaces: dict[str, list[str]] = {}
-        space_to_sensors: dict[str, list[str]] = {}
+        # 4. Subscribe to per-space presence sensors via deterministic 4-state tracker
+        presence_configs: list[SpacePresenceConfig] = []
         for space_conf in self.spaces:
             climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
             if not climate_eid:
@@ -608,22 +610,26 @@ class HvacButlerCoordinator:
                 str(s) for s in (space_conf.get(CONF_PRESENCE_SENSORS) or []) if s
             ]
             if sensors:
-                space_to_sensors[space_id] = sensors
-            for sensor_eid in sensors:
-                sensor_to_spaces.setdefault(sensor_eid, []).append(space_id)
+                presence_configs.append(
+                    SpacePresenceConfig(
+                        space_id=space_id,
+                        sensors=sensors,
+                        default_mode=space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
+                        has_unoccupied_schedule=bool(
+                            space_conf.get(CONF_UNOCCUPIED_SCHEDULE)
+                        ),
+                    )
+                )
 
-        self._space_to_sensors = space_to_sensors
-        if sensor_to_spaces:
-            self._sensor_to_spaces = sensor_to_spaces
+        watched_sensors = self.occupancy_tracker.configure(presence_configs)
+        if watched_sensors:
             self._unsub_listeners.append(
                 async_track_state_change_event(
                     self.hass,
-                    list(sensor_to_spaces.keys()),
+                    watched_sensors,
                     self._handle_presence_change,
                 )
             )
-        else:
-            self._sensor_to_spaces = {}
 
     async def async_unload(self, *, unregister_presets: bool = False) -> None:
         """Cancel all timers and state listeners; optionally unregister dynamic presets."""
@@ -631,10 +637,8 @@ class HvacButlerCoordinator:
             unsub()
         self._unsub_listeners.clear()
 
-        for cancel in self._debounce_cancels.values():
-            cancel()
-        self._debounce_cancels.clear()
-        self._debounce_targets.clear()
+        self.occupancy_tracker.clear()
+        self._brief_promoted_by_space.clear()
 
         for cancel in self._deferred_cancels.values():
             cancel()
@@ -679,36 +683,12 @@ class HvacButlerCoordinator:
         )
 
     def _is_space_occupied(self, space_id: str) -> bool:
-        """Return True if ANY configured presence sensor for the space is currently 'on'."""
-        sensors = self._space_to_sensors.get(space_id) or []
-        for sensor_eid in sensors:
-            st = self.hass.states.get(sensor_eid)
-            if st is not None and str(st.state).lower() == "on":
-                return True
-        return False
+        """Return True if ANY configured presence sensor for the space is currently active."""
+        return self.occupancy_tracker.is_space_active(space_id)
 
     def _get_space_sensor_states(self, space_id: str) -> dict[str, dict[str, Any]]:
-        """Return rich live presence sensor metadata {entity_id: {state, for_minutes, ...}}."""
-        sensors = self._space_to_sensors.get(space_id) or []
-        now_utc = dt_util.utcnow()
-        result: dict[str, dict[str, Any]] = {}
-        for sensor_eid in sensors:
-            st = self.hass.states.get(sensor_eid)
-            if st is None:
-                result[sensor_eid] = {"state": "unknown"}
-                continue
-            info: dict[str, Any] = {"state": str(st.state).lower()}
-            if st.last_changed is not None:
-                delta_min = max(
-                    0, int((now_utc - st.last_changed).total_seconds() // 60)
-                )
-                info["for_minutes"] = delta_min
-            if friendly := st.attributes.get("friendly_name"):
-                info["name"] = str(friendly)
-            if dev_class := st.attributes.get("device_class"):
-                info["device_class"] = str(dev_class)
-            result[sensor_eid] = info
-        return result
+        """Return rich live presence sensor metadata {entity_id: {state, profile, for_minutes, ...}}."""
+        return self.occupancy_tracker.get_space_sensor_states(space_id)
 
     async def async_run_manual_intraday(self, *, space_id: str | None = None) -> None:
         """Run an on-demand intraday evaluation (live state is passed separately in context)."""
@@ -728,141 +708,108 @@ class HvacButlerCoordinator:
 
     @callback
     def _handle_presence_change(self, event: Event) -> None:
-        entity_id = event.data.get("entity_id")
-        new_state = event.data.get("new_state")
-        old_state = event.data.get("old_state")
-        if not entity_id or old_state is None or new_state is None:
+        """Delegate raw presence sensor state changes to the deterministic OccupancyTracker."""
+        self.occupancy_tracker.handle_state_change(event)
+
+    @callback
+    def _handle_occupancy_transition(self, transition: OccupancyTransition) -> None:
+        """Gate and dispatch canonical 4-state occupancy transitions to the Intraday Reviser."""
+        s_id = transition.space_id
+
+        # 1. Single-schedule spaces (no unoccupied_schedule) do not use presence wakeups
+        if not transition.has_unoccupied_schedule:
             return
-        new_val = str(new_state.state).lower()
-        old_val = str(old_state.state).lower()
+
+        # 2. Normally-occupied spaces use 1-stage arrival resume: suppress redundant
+        # suspected_occupied -> occupied wakeup since arrival already woke the agent.
         if (
-            old_val in _INVALID_PRIOR_STATES
-            or new_val == old_val
-            or new_val not in ("on", "off")
+            not transition.two_stage_arrival
+            and transition.previous_state == OccupancyState.SUSPECTED_OCCUPIED
+            and transition.state == OccupancyState.OCCUPIED
         ):
             return
 
-        space_ids = self._sensor_to_spaces.get(entity_id, [])
-        for space_id in space_ids:
-            # Aggregate occupancy across ALL presence sensors configured for this space:
-            # any sensor 'on' => occupied; ALL sensors 'off' => unoccupied.
-            space_sensors = self._space_to_sensors.get(space_id) or [entity_id]
-            any_on = any(
-                (st := self.hass.states.get(s)) is not None
-                and str(st.state).lower() == "on"
-                for s in space_sensors
-            )
-            desired_state = "on" if any_on else "off"
-
-            # Ignore an individual sensor turning off while another sensor keeps the space occupied
-            if new_val == "off" and any_on:
-                continue
-
-            # If a debounce timer is already counting down for the same aggregate state, keep it
+        # 3. Normally-unoccupied spaces: track whether the visit escalated or changed the
+        # schedule; if a brief visit clears without promotion, skip departure wakeups.
+        if transition.two_stage_arrival:
             if (
-                space_id in self._debounce_cancels
-                and self._debounce_targets.get(space_id) == desired_state
+                transition.state == OccupancyState.SUSPECTED_OCCUPIED
+                and transition.previous_state == OccupancyState.UNOCCUPIED
             ):
-                continue
+                self._brief_promoted_by_space[s_id] = False
+            elif transition.state == OccupancyState.OCCUPIED:
+                self._brief_promoted_by_space[s_id] = True
+            elif transition.state in (
+                OccupancyState.SUSPECTED_UNOCCUPIED,
+                OccupancyState.UNOCCUPIED,
+            ):
+                if not self._brief_promoted_by_space.get(s_id, False):
+                    if transition.state == OccupancyState.UNOCCUPIED:
+                        self._brief_promoted_by_space.pop(s_id, None)
+                    return
+                if transition.state == OccupancyState.UNOCCUPIED:
+                    self._brief_promoted_by_space.pop(s_id, None)
 
-            # Aggregate state flipped direction: cancel any opposite-direction timer
-            if prev := self._debounce_cancels.pop(space_id, None):
-                prev()
-            self._debounce_targets.pop(space_id, None)
-            if prev_def := self._deferred_cancels.pop(space_id, None):
-                prev_def()
+        # Cancel any stale deferred cooldown callback for this space
+        if prev_def := self._deferred_cancels.pop(s_id, None):
+            prev_def()
 
-            delay_minutes = (
-                PRESENCE_ON_DEBOUNCE_MINUTES
-                if desired_state == "on"
-                else PRESENCE_OFF_DEBOUNCE_MINUTES
-            )
+        self._dispatch_occupancy_transition(transition)
 
-            @callback
-            def _dispatch_presence(
-                s_id: str,
-                from_state: str,
-                target_state: str,
-                sensor: str,
-                mins: int,
-            ) -> None:
-                # Re-verify aggregate occupancy still matches target_state
-                sensors_now = self._space_to_sensors.get(s_id) or [sensor]
-                any_on_now = any(
-                    (st := self.hass.states.get(s)) is not None
-                    and str(st.state).lower() == "on"
-                    for s in sensors_now
-                )
-                if any_on_now != (target_state == "on"):
+    @callback
+    def _dispatch_occupancy_transition(self, transition: OccupancyTransition) -> None:
+        """Dispatch an OccupancyTransition, applying cooldown deferral for departures."""
+        s_id = transition.space_id
+        # Arrival and escalation transitions bypass intraday cooldown immediately
+        bypass = transition.state in (
+            OccupancyState.SUSPECTED_OCCUPIED,
+            OccupancyState.OCCUPIED,
+        )
+
+        if not bypass:
+            last_ts = self._last_intraday_by_space.get(s_id)
+            if last_ts is not None:
+                elapsed = (dt_util.now() - last_ts).total_seconds()
+                remaining = INTRADAY_COOLDOWN_MINUTES * 60 - elapsed
+                if remaining > 0:
+                    if prev_d := self._deferred_cancels.pop(s_id, None):
+                        prev_d()
+
+                    @callback
+                    def _fire_after_cooldown(
+                        _now: datetime,
+                        _tr: OccupancyTransition = transition,
+                    ) -> None:
+                        self._deferred_cancels.pop(_tr.space_id, None)
+                        if (
+                            self.occupancy_tracker.get_occupancy_state(_tr.space_id)
+                            != _tr.state
+                        ):
+                            return
+                        self._dispatch_occupancy_transition(_tr)
+
+                    self._deferred_cancels[s_id] = async_call_later(
+                        self.hass, remaining + 1.0, _fire_after_cooldown
+                    )
                     return
 
-                # Opposite-direction arrival (off -> on) bypasses cooldown immediately
-                prev_state = self._last_presence_state_by_space.get(s_id)
-                bypass = target_state == "on" and prev_state == "off"
-
-                if not bypass:
-                    last_ts = self._last_intraday_by_space.get(s_id)
-                    if last_ts is not None:
-                        elapsed = (dt_util.now() - last_ts).total_seconds()
-                        remaining = INTRADAY_COOLDOWN_MINUTES * 60 - elapsed
-                        if remaining > 0:
-                            # Defer until cooldown expires instead of silently dropping
-                            if prev_d := self._deferred_cancels.pop(s_id, None):
-                                prev_d()
-
-                            @callback
-                            def _fire_after_cooldown(
-                                _now: datetime,
-                                _s_id: str = s_id,
-                                _from: str = from_state,
-                                _target: str = target_state,
-                                _sensor: str = sensor,
-                                _mins: int = mins,
-                            ) -> None:
-                                self._deferred_cancels.pop(_s_id, None)
-                                _dispatch_presence(
-                                    _s_id, _from, _target, _sensor, _mins
-                                )
-
-                            self._deferred_cancels[s_id] = async_call_later(
-                                self.hass, remaining + 1.0, _fire_after_cooldown
-                            )
-                            return
-
-                trigger = {
-                    "type": "presence_change",
-                    "space_id": s_id,
-                    "sensor": sensor,
-                    "from": from_state,
-                    "to": target_state,
-                    "state": target_state,
-                    "for_minutes": mins,
-                }
-                self.hass.async_create_task(
-                    self.async_run_intraday_revision(
-                        trigger_event=trigger,
-                        target_space_ids=[s_id],
-                        bypass_cooldown=bypass,
-                    )
-                )
-
-            @callback
-            def _fire_debounced(
-                _now: datetime,
-                s_id: str = space_id,
-                from_state: str = old_val,
-                target_state: str = desired_state,
-                sensor: str = entity_id,
-                mins: int = delay_minutes,
-            ) -> None:
-                self._debounce_cancels.pop(s_id, None)
-                self._debounce_targets.pop(s_id, None)
-                _dispatch_presence(s_id, from_state, target_state, sensor, mins)
-
-            self._debounce_targets[space_id] = desired_state
-            self._debounce_cancels[space_id] = async_call_later(
-                self.hass, delay_minutes * 60, _fire_debounced
+        trigger = {
+            "type": "presence_change",
+            "space_id": s_id,
+            "sensor": transition.trigger_sensor,
+            "sensor_profile": transition.sensor_profile.value,
+            "from": transition.previous_state.value,
+            "to": transition.state.value,
+            "occupancy_state": transition.state.value,
+            "for_minutes": transition.for_minutes,
+        }
+        self.hass.async_create_task(
+            self.async_run_intraday_revision(
+                trigger_event=trigger,
+                target_space_ids=[s_id],
+                bypass_cooldown=bypass,
             )
+        )
 
     async def _async_get_weather_context(
         self, tomorrow_date_str: str
@@ -1395,14 +1342,34 @@ class HvacButlerCoordinator:
             )
             butler_rem = slice_blocks_to_window(butler_week[current_day], now_min, 1440)
 
+            live_occ = self.occupancy_tracker.get_occupancy_state(space_id)
             trigger_type = trigger_event.get("type")
             if trigger_type == "presence_change":
-                wants_unocc = trigger_event.get("state") == "off"
+                occ_val = str(
+                    trigger_event.get("occupancy_state")
+                    or trigger_event.get("to")
+                    or trigger_event.get("state")
+                    or ""
+                ).lower()
+                wants_unocc = occ_val in (
+                    OccupancyState.UNOCCUPIED,
+                    OccupancyState.SUSPECTED_UNOCCUPIED,
+                    "off",
+                ) or (
+                    occ_val == OccupancyState.SUSPECTED_OCCUPIED
+                    and default_mode != MODE_OCCUPIED
+                )
             elif trigger_type == "manual_intraday":
                 if current_alarm_state == "armed_away":
                     wants_unocc = True
-                elif self._space_to_sensors.get(space_id):
-                    wants_unocc = not self._is_space_occupied(space_id)
+                elif live_occ is not None:
+                    wants_unocc = live_occ in (
+                        OccupancyState.UNOCCUPIED,
+                        OccupancyState.SUSPECTED_UNOCCUPIED,
+                    ) or (
+                        live_occ == OccupancyState.SUSPECTED_OCCUPIED
+                        and default_mode != MODE_OCCUPIED
+                    )
                 else:
                     wants_unocc = default_mode != MODE_OCCUPIED
             elif trigger_event.get("to") == "armed_away":
@@ -1423,6 +1390,7 @@ class HvacButlerCoordinator:
                     supported_hvac_modes=modes,
                     space_notes=self.notebook_store.format_notes_for_scope(space_id),
                     presence_sensors=self._get_space_sensor_states(space_id),
+                    occupancy_state=live_occ.value if live_occ is not None else None,
                 )
             )
             space_meta[space_id] = {
@@ -1523,19 +1491,6 @@ class HvacButlerCoordinator:
 
         for space_id, meta in space_meta.items():
             self._last_intraday_by_space[space_id] = now_local
-            if raw_trigger_type == "presence_change" and trigger_event.get("state") in (
-                "on",
-                "off",
-            ):
-                self._last_presence_state_by_space[space_id] = str(
-                    trigger_event["state"]
-                )
-            elif raw_trigger_type == "manual_intraday" and self._space_to_sensors.get(
-                space_id
-            ):
-                self._last_presence_state_by_space[space_id] = (
-                    "on" if self._is_space_occupied(space_id) else "off"
-                )
             ai_entry = (
                 ai_spaces.get(space_id, {}) if isinstance(ai_spaces, dict) else {}
             )
@@ -1573,6 +1528,12 @@ class HvacButlerCoordinator:
                 blocks_changed = after_remaining != before_remaining
                 if blocks_changed:
                     spaces_changed += 1
+                    if (
+                        raw_trigger_type == "presence_change"
+                        and trigger_event.get("occupancy_state")
+                        == OccupancyState.SUSPECTED_OCCUPIED
+                    ):
+                        self._brief_promoted_by_space[space_id] = True
                 merged_today = merge_intraday_blocks(
                     meta["existing_butler_today"], res.blocks, split_min=now_min
                 )
