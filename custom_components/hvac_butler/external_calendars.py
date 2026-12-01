@@ -122,6 +122,8 @@ class FetchedExternalEvent:
     end: str
     all_day: bool
     content_hash: str
+    source_uid: str = ""
+    recurring: bool = False
 
     def start_dt(self) -> datetime:
         return _parse_dt(self.start, self.all_day)
@@ -138,6 +140,8 @@ class FetchedExternalEvent:
             "end": self.end,
             "all_day": self.all_day,
         }
+        if self.recurring:
+            data["recurring"] = True
         if self.description:
             data["description"] = self.description
         if self.location:
@@ -163,6 +167,7 @@ class ExternalEventRecord:
     butler_event_uid: str | None = None
     question_id: str | None = None
     question: str | None = None
+    recurring: bool = False
     updated_at: str = ""
 
     def start_dt(self) -> datetime:
@@ -184,6 +189,8 @@ class ExternalEventRecord:
             "all_day": self.all_day,
             "question": self.question or "",
         }
+        if self.recurring:
+            data["recurring"] = True
         if self.description:
             data["description"] = self.description
         if self.location:
@@ -297,11 +304,52 @@ async def async_fetch_external_events(
                     end=norm_end,
                     all_day=all_day,
                     content_hash=_compute_content_hash(summary, description, location),
+                    source_uid=raw_uid,
+                    recurring=bool(raw_rec_id),
                 )
             )
 
     fetched.sort(key=lambda e: (e.start_dt(), e.summary))
     return fetched, succeeded
+
+
+def mark_recurring_events(
+    target_events: list[FetchedExternalEvent],
+    lookahead_events: list[FetchedExternalEvent],
+    existing_records: dict[str, ExternalEventRecord],
+) -> None:
+    """Mark events as recurring when they repeat across the lookahead window or history."""
+    uid_keys: dict[tuple[str, str], set[str]] = {}
+    title_keys: dict[tuple[str, str], set[str]] = {}
+
+    for ev in lookahead_events:
+        if ev.source_uid:
+            uid_keys.setdefault((ev.calendar_entity_id, ev.source_uid), set()).add(
+                ev.event_key
+            )
+        title_keys.setdefault(
+            (ev.calendar_entity_id, ev.summary.strip().lower()), set()
+        ).add(ev.event_key)
+
+    for rec in existing_records.values():
+        title_keys.setdefault(
+            (rec.calendar_entity_id, rec.summary.strip().lower()), set()
+        ).add(rec.event_key)
+
+    for ev in target_events:
+        if ev.recurring:
+            continue
+        if (
+            ev.source_uid
+            and len(uid_keys.get((ev.calendar_entity_id, ev.source_uid), ())) > 1
+        ):
+            ev.recurring = True
+            continue
+        if (
+            len(title_keys.get((ev.calendar_entity_id, ev.summary.strip().lower()), ()))
+            > 1
+        ):
+            ev.recurring = True
 
 
 class ExternalCalendarStore:
@@ -360,6 +408,7 @@ class ExternalCalendarStore:
                         question=(
                             str(raw["question"]) if raw.get("question") else None
                         ),
+                        recurring=bool(raw.get("recurring", False)),
                         updated_at=str(raw.get("updated_at") or ""),
                     )
                     records[rec.event_key] = rec
@@ -553,6 +602,7 @@ class ExternalCalendarStore:
             question=question.strip()
             if (question and state == ExternalEventState.NEEDS_CLARIFICATION)
             else None,
+            recurring=ev.recurring,
             updated_at=(now or dt_util.now()).isoformat(),
         )
         self._records[ev.event_key] = rec

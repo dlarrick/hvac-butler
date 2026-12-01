@@ -537,7 +537,10 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
     )
     assert len(matched_cal) == 1
     assert "[Bad Movie Night]" in matched_cal[0]
-    assert "Playbook: Bad Movie Night" in ev_explicit.format_day_note()
+    assert "Applies only during: Sat 2026-11-28" in matched_cal[0]
+    day_note = ev_explicit.format_day_note()
+    assert "Playbook: Bad Movie Night" in day_note
+    assert "Sat 2026-11-28" in day_note
 
     # Calendar match via case-insensitive summary substring (external calendar compatible!)
     ev_title = ButlerCalendarEvent(

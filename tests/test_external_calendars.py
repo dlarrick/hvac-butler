@@ -151,8 +151,14 @@ async def test_external_calendar_scan_triage_sync_edit_and_delete(
     await coordinator.external_calendars.async_load()
     await coordinator.external_calendars.async_set_dashboard_path("/lovelace/climate")
 
-    # Butler's own calendar must be excluded from configured_calendars
+    # Butler's own calendar must be excluded from configured_calendars, and external
+    # calendars must appear in Call Butler's live entity inventory.
     assert coordinator.configured_calendars == ["calendar.family"]
+    _spaces_info, inv_entities = coordinator._build_briefing_inventory()
+    cal_entries = [e for e in inv_entities if e["category"] == "calendar"]
+    assert len(cal_entries) == 1
+    assert cal_entries[0]["entity_id"] == "calendar.family"
+    assert cal_entries[0]["name"] == "Family Calendar"
 
     doc_key = f"calendar.family::uid::doc-1::{tomorrow_start.isoformat()[:10]}"
     bill_key = f"calendar.family::uid::bill-1::{tomorrow_start.isoformat()[:10]}"
@@ -368,3 +374,101 @@ async def test_own_calendar_excluded_dynamically_from_registry(
         now + timedelta(days=2),
     )
     assert called_eids == ["calendar.family"]
+
+
+@pytest.mark.asyncio
+async def test_fifteen_day_lookahead_flags_weekly_and_biweekly_recurring_events(
+    hass: HomeAssistant,
+) -> None:
+    """7-day scan fetches 15 days to flag weekly/biweekly repeats without triaging events >7d out."""
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    day1 = now + timedelta(days=1)
+    day8 = now + timedelta(days=8)  # 7 days later (weekly repeat)
+    day15 = now + timedelta(days=14)  # 13 days later (biweekly repeat within 15d)
+
+    hass.states.async_set("calendar.work", "off", {"friendly_name": "Work Calendar"})
+
+    async def _fake_get_events(call: ServiceCall) -> dict[str, Any]:
+        return {
+            "calendar.work": {
+                "events": [
+                    {
+                        "uid": "weekly-sync",
+                        "summary": "Wednesday Sync",
+                        "start": day1.isoformat(),
+                        "end": (day1 + timedelta(hours=1)).isoformat(),
+                    },
+                    {
+                        "uid": "weekly-sync",
+                        "summary": "Wednesday Sync",
+                        "start": day8.isoformat(),
+                        "end": (day8 + timedelta(hours=1)).isoformat(),
+                    },
+                    {
+                        "uid": "biweekly-1on1",
+                        "summary": "1:1 with Manager",
+                        "start": (day1 + timedelta(hours=2)).isoformat(),
+                        "end": (day1 + timedelta(hours=3)).isoformat(),
+                    },
+                    {
+                        "uid": "biweekly-1on1",
+                        "summary": "1:1 with Manager",
+                        "start": day15.isoformat(),
+                        "end": (day15 + timedelta(hours=1)).isoformat(),
+                    },
+                    {
+                        "uid": "one-off",
+                        "summary": "Dentist",
+                        "start": (day1 + timedelta(hours=4)).isoformat(),
+                        "end": (day1 + timedelta(hours=5)).isoformat(),
+                    },
+                ]
+            }
+        }
+
+    hass.services.async_register(
+        "calendar",
+        "get_events",
+        _fake_get_events,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    triage_prompts: list[str] = []
+
+    async def _fake_ai_task(call: ServiceCall) -> dict[str, Any]:
+        triage_prompts.append(call.data["instructions"])
+        return {"data": json.dumps({"decisions": []})}
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_ai_task,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "recurrence_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_CALENDARS: ["calendar.work"],
+            CONF_SPACES: [],
+        },
+    )
+    await coordinator.calendar_store.async_load()
+    await coordinator.notebook_store.async_load()
+    await coordinator.external_calendars.async_load()
+
+    stats = await coordinator.async_scan_external_calendars(days=7)
+    # Only the 3 events inside the 7-day window are fetched/triaged (not day8 or day15)
+    assert stats["fetched"] == 3
+    assert len(triage_prompts) == 1
+    ctx_json = json.loads(triage_prompts[0].rsplit("\nContext:\n", 1)[1])
+    by_summary = {e["summary"]: e for e in ctx_json["events_to_triage"]}
+    assert set(by_summary.keys()) == {"Wednesday Sync", "1:1 with Manager", "Dentist"}
+    assert by_summary["Wednesday Sync"].get("recurring") is True
+    assert by_summary["1:1 with Manager"].get("recurring") is True
+    assert "recurring" not in by_summary["Dentist"]
+
+    await coordinator.async_unload()

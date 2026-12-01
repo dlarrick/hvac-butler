@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import DAYS_OF_WEEK, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -203,29 +203,55 @@ class ButlerCalendarEvent:
             data["playbook"] = self.playbook
         return data
 
-    def format_day_note(self) -> str:
-        """Format into a clear single-string note for the planner's `day_notes` slot."""
+    def to_planner_dict(self) -> dict[str, Any]:
+        """Serialize with explicit day/start/end time bounds for Nightly & Intraday planners."""
+        s_dt = self.start_dt()
+        e_dt = self.end_dt()
+        data: dict[str, Any] = {
+            "day": DAYS_OF_WEEK[s_dt.weekday()],
+            "start": (
+                self.start[:10] if self.all_day else s_dt.strftime("%Y-%m-%d %H:%M")
+            ),
+            "end": (self.end[:10] if self.all_day else e_dt.strftime("%Y-%m-%d %H:%M")),
+            "all_day": self.all_day,
+            "summary": self.summary,
+        }
+        if self.description:
+            data["description"] = self.description
+        if self.spaces:
+            data["spaces"] = list(self.spaces)
+        if self.playbook:
+            data["playbook"] = self.playbook
+        return data
+
+    def format_window_label(self) -> str:
+        """Format a compact date/time window including day-of-week (e.g. 'Sun 2026-11-29 18:30–21:30')."""
         if self.all_day:
             start_d = self.start[:10]
             end_d = self.end[:10]
             try:
                 s_date = date.fromisoformat(start_d)
                 e_date = date.fromisoformat(end_d)
+                s_lbl = s_date.strftime("%a %Y-%m-%d")
                 if e_date <= s_date + timedelta(days=1):
-                    when = f"{start_d} (All Day)"
-                else:
-                    last_inclusive = (e_date - timedelta(days=1)).isoformat()
-                    when = f"{start_d} through {last_inclusive} (All Day)"
+                    return f"{s_lbl} (All Day)"
+                last_inc = e_date - timedelta(days=1)
+                return f"{s_lbl} through {last_inc.strftime('%a %Y-%m-%d')} (All Day)"
             except ValueError:
-                when = f"{start_d} (All Day)"
-        else:
-            s_dt = self.start_dt()
-            e_dt = self.end_dt()
-            if s_dt.date() == e_dt.date():
-                when = f"{s_dt.strftime('%Y-%m-%d %H:%M')}–{e_dt.strftime('%H:%M')}"
-            else:
-                when = f"{s_dt.strftime('%Y-%m-%d %H:%M')} to {e_dt.strftime('%Y-%m-%d %H:%M')}"
+                return f"{start_d} (All Day)"
 
+        s_dt = self.start_dt()
+        e_dt = self.end_dt()
+        if s_dt.date() == e_dt.date():
+            return f"{s_dt.strftime('%a %Y-%m-%d %H:%M')}–{e_dt.strftime('%H:%M')}"
+        return (
+            f"{s_dt.strftime('%a %Y-%m-%d %H:%M')} to "
+            f"{e_dt.strftime('%a %Y-%m-%d %H:%M')}"
+        )
+
+    def format_day_note(self) -> str:
+        """Format into a clear single-string note for the planner's `day_notes` slot."""
+        when = self.format_window_label()
         scope = (
             f" | Spaces: {', '.join(self.spaces)}" if self.spaces else " | Whole House"
         )

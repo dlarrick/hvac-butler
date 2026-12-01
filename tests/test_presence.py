@@ -445,3 +445,70 @@ def test_heuristic_and_prompt_handle_four_state_occupancy() -> None:
     assert '"occupancy_state": "suspected_occupied"' in prompt
     assert "suspected_unoccupied" in prompt
     assert "Occupancy is only one signal" in prompt
+    assert "transition each space to its `default_mode` baseline" in prompt
+
+
+@pytest.mark.asyncio
+async def test_real_async_call_later_executes_on_event_loop_callback(
+    hass: HomeAssistant,
+) -> None:
+    """Regression test: presence timers MUST be @callback so HA runs them on the event loop, not executor."""
+    import asyncio
+
+    from homeassistant.core import HassJob, HassJobType
+
+    from custom_components.hvac_butler.presence import SENSOR_PROFILES, SensorProfile
+
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "real_timer_test",
+        {CONF_NAME: "HVAC Butler", CONF_SPACES: []},
+    )
+    coordinator.async_run_intraday_revision = AsyncMock()
+    hass.states.async_set(
+        "binary_sensor.kitchen_occ", "off", {"device_class": "occupancy"}
+    )
+    coordinator.occupancy_tracker.configure(
+        [
+            SpacePresenceConfig(
+                space_id="first_floor",
+                sensors=["binary_sensor.kitchen_occ"],
+                default_mode=MODE_OCCUPIED,
+                has_unoccupied_schedule=True,
+            )
+        ]
+    )
+
+    # Use a 0-minute debounce profile so the real async_call_later fires immediately on the loop
+    instant_profile = SensorProfile(
+        kind=SensorProfileKind.OCCUPANCY_SLOW,
+        on_debounce_min=0,
+        continued_occupied_min=45,
+        suspected_unoccupied_min=5,
+        continued_unoccupied_min=15,
+    )
+    with patch.dict(
+        SENSOR_PROFILES, {SensorProfileKind.OCCUPANCY_SLOW: instant_profile}
+    ):
+        hass.states.async_set(
+            "binary_sensor.kitchen_occ", "on", {"device_class": "occupancy"}
+        )
+        coordinator._handle_presence_change(
+            _ev(
+                "binary_sensor.kitchen_occ",
+                "off",
+                "on",
+                {"device_class": "occupancy"},
+            )
+        )
+        # Allow the real event-loop timer to fire
+        await asyncio.sleep(0.05)
+        await hass.async_block_till_done()
+
+    # Verify it executed on the event loop without RuntimeError and dispatched intraday revision
+    coordinator.async_run_intraday_revision.assert_awaited_once()
+    assert (
+        HassJob(coordinator.occupancy_tracker._on_arrival_debounced).job_type
+        == HassJobType.Callback
+    )
+    await coordinator.async_unload()

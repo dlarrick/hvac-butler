@@ -55,6 +55,8 @@ class NightlyPlanContext:
     today_start_time: str = "21:00:00"
     location_context: dict[str, Any] = field(default_factory=dict)
     house_notes: str = ""
+    calendar_events: list[dict[str, Any]] = field(default_factory=list)
+    reference_playbooks: dict[str, str] = field(default_factory=dict)
     day_notes: list[str] = field(default_factory=list)
     active_playbooks: list[str] = field(default_factory=list)
 
@@ -92,6 +94,8 @@ class IntradayPlanContext:
     current_alarm_state: str | None = None
     recent_events: list[dict[str, Any]] = field(default_factory=list)
     house_notes: str = ""
+    calendar_events: list[dict[str, Any]] = field(default_factory=list)
+    reference_playbooks: dict[str, str] = field(default_factory=dict)
     day_notes: list[str] = field(default_factory=list)
     active_playbooks: list[str] = field(default_factory=list)
 
@@ -198,12 +202,12 @@ def get_nightly_instruction_prose(
     conversational Butler always knows the exact, up-to-date planner behavior.
     """
     day_notes_guideline = (
-        "\n- **Calendar / Day Notes:** `day_notes` take priority over default occupancy assumptions and routine weather restraint, within Strict Guardrails."
+        "\n- **Calendar Events (`calendar_events`):** Authoritative over default occupancy assumptions and routine weather restraint strictly within each event's explicit `start`–`end` window (`day`, `start`, `end`) and `spaces`, within Strict Guardrails."
         if include_day_notes_guideline
         else ""
     )
     playbooks_guideline = (
-        "\n- **Situational Playbooks (`active_playbooks`):** Playbooks are included whenever a coarse calendar or weather gate *might* match today. Verify that each playbook genuinely applies right now (e.g. actual event window, multi-day heatwave vs. a single warm day, real storm severity) before acting on it."
+        "\n- **Playbook Library (`reference_playbooks`):** This is a reference library of potentially applicable actions—**not** directives for right now. Apply a playbook only during the explicit `start`–`end` window of a `calendar_events` entry that references it, or when actual/forecast weather genuinely calls for a weather playbook."
         if include_playbooks_guideline
         else ""
     )
@@ -227,22 +231,22 @@ def get_intraday_instruction_prose(
     conversational Butler always knows the exact, up-to-date intraday behavior.
     """
     day_notes_bullet = (
-        "\n- **Calendar / Day Notes:** `day_notes` are authoritative for their covered window and spaces—including both explicit occupancy overrides and implied household context."
+        "\n- **Calendar Events (`calendar_events`):** Authoritative strictly for each event's explicit `start`–`end` window and `spaces`—including both explicit occupancy overrides and implied household context."
         if include_day_notes_bullet
         else ""
     )
     playbooks_bullet = (
-        "\n- **Situational Playbooks (`active_playbooks`):** Playbooks are included conservatively when a calendar or weather gate *might* match. Verify that a playbook genuinely applies right now before acting on it."
+        "\n- **Playbook Library (`reference_playbooks`):** This is a reference library of potentially applicable actions—**not** directives for right now. Apply a playbook only when an active `calendar_events` window or actual weather genuinely calls for it."
         if include_playbooks_bullet
         else ""
     )
     return f"""Your Goals (in priority order):
-1. **Respect the Plan's Intent:** `current_butler_schedule_remaining` already reflects the latest `Plan`'s weather and `day_notes` adjustments. Evaluate whether live reality genuinely diverges from what the Plan assumed—if the current schedule already fits the Plan's intent, return `schedule_updates: null`.
-2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `day_notes`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `day_notes` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
+1. **Respect the Plan's Intent:** `current_butler_schedule_remaining` already reflects the latest `Plan`'s weather and `calendar_events` adjustments. Evaluate whether live reality genuinely diverges from what the Plan assumed—if the current schedule already fits the Plan's intent, return `schedule_updates: null`.
+2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `calendar_events`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `calendar_events` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
 
 Domain Context:
-- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `suspected_occupied` or `suspected_unoccupied` wakeups. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `day_notes`, and `active_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
-- **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
+- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `suspected_occupied` or `suspected_unoccupied` wakeups. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `calendar_events`, and `reference_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
+- **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. On an `armed_away` → `disarmed` (or `armed_home`) arrival transition, room presence sensors naturally still show prior vacancy until they react—transition each space to its `default_mode` baseline (preserving any applicable planned/calendar adjustments) rather than treating pre-arrival sensor vacancy as proof nobody is home. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
 - **Occupancy Semantics:** `default_mode` indicates which baseline governs a space by default. Sensor inputs are normalized into four deterministic `occupancy_state` levels: `suspected_occupied` (initial/unconfirmed—may be a brief walk-through, pet trigger, or slow-clearing sensor; in a normally-unoccupied space, prefer leaving the schedule unchanged or a gentle self-expiring `comfort_boost` unless rules/context indicate a stay), `occupied` (continued/confirmed presence), `suspected_unoccupied` (initial vacancy—may be a quiet lull on a bare-metal PIR), and `unoccupied` (continued/confirmed vacancy).{day_notes_bullet}{playbooks_bullet}
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
 
@@ -300,9 +304,13 @@ def build_nightly_prompt(
             for s in context.spaces
         },
     }
-    if context.day_notes:
+    if context.calendar_events:
+        payload["calendar_events"] = list(context.calendar_events)
+    elif context.day_notes:
         payload["day_notes"] = list(context.day_notes)
-    if context.active_playbooks:
+    if context.reference_playbooks:
+        payload["reference_playbooks"] = dict(context.reference_playbooks)
+    elif context.active_playbooks:
         payload["active_playbooks"] = list(context.active_playbooks)
 
     window_intro = (
@@ -312,8 +320,10 @@ def build_nightly_prompt(
     )
     prose = get_nightly_instruction_prose(
         guardrails,
-        include_day_notes_guideline=bool(context.day_notes),
-        include_playbooks_guideline=bool(context.active_playbooks),
+        include_day_notes_guideline=bool(context.calendar_events or context.day_notes),
+        include_playbooks_guideline=bool(
+            context.reference_playbooks or context.active_playbooks
+        ),
     )
 
     return f"""You are the HVAC Butler, a contextual climate planner for a smart home.
@@ -407,14 +417,20 @@ def build_intraday_prompt(
     }
     if context.recent_events:
         payload["recent_events"] = list(context.recent_events)
-    if context.day_notes:
+    if context.calendar_events:
+        payload["calendar_events"] = list(context.calendar_events)
+    elif context.day_notes:
         payload["day_notes"] = list(context.day_notes)
-    if context.active_playbooks:
+    if context.reference_playbooks:
+        payload["reference_playbooks"] = dict(context.reference_playbooks)
+    elif context.active_playbooks:
         payload["active_playbooks"] = list(context.active_playbooks)
 
     prose = get_intraday_instruction_prose(
-        include_day_notes_bullet=bool(context.day_notes),
-        include_playbooks_bullet=bool(context.active_playbooks),
+        include_day_notes_bullet=bool(context.calendar_events or context.day_notes),
+        include_playbooks_bullet=bool(
+            context.reference_playbooks or context.active_playbooks
+        ),
     )
 
     return f"""You are the HVAC Butler Intraday Reviser.
@@ -532,7 +548,7 @@ How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
 
 [Runtime Context Structure Available to Your Agents]
 - Per space: `default_mode`, `occupied_schedule`, optional `unoccupied_schedule`, `current_temp`, `active_preset`, `supported_hvac_modes`, standing `space_notes`, and any sensors scoped to that space.
-- House-wide: `weather` (current + forecast), `location_climate`, `guardrails`, standing `house_notes`, active `day_notes` from your calendar, `active_playbooks` (only those whose gate matched), `recent_events`, and any house-scoped entities (e.g., alarm).
+- House-wide: `weather` (current + forecast), `location_climate`, `guardrails`, standing `house_notes`, `calendar_events` (with explicit `day`, `start`, `end` bounds), `reference_playbooks` (reference library of playbooks matching active events or weather), `recent_events`, and any house-scoped entities (e.g., alarm).
 - `configured_entities` in Context below is the exact live table of entities/sensors currently exposed to you (with fresh `current_state` sampled on every turn). If a sensor is not in `configured_entities`, your agents cannot see it.
 ---
 

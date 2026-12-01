@@ -48,6 +48,7 @@ from .const import (
     DEFAULT_MIN_HEAT_TEMP,
     EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES,
+    EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_URGENT_HOURS,
     INTRADAY_COOLDOWN_MINUTES,
     MIN_DEADBAND_F,
@@ -60,6 +61,7 @@ from .external_calendars import (
     ExternalEventState,
     async_fetch_external_events,
     get_own_calendar_entity_ids,
+    mark_recurring_events,
 )
 from .guardrails import (
     GuardrailConfig,
@@ -392,6 +394,9 @@ class HvacButlerCoordinator:
         if alarm_eid:
             _append_entity(alarm_eid, "alarm", HOUSE_SCOPE)
 
+        for cal_eid in self.configured_calendars:
+            _append_entity(cal_eid, "calendar", HOUSE_SCOPE)
+
         for space_conf in self.spaces:
             climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
             if not climate_eid:
@@ -695,11 +700,23 @@ class HvacButlerCoordinator:
                 window_end = (now_local + timedelta(days=2)).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
+                fetch_end = window_end
             else:
                 window_end = now_local + timedelta(days=days)
+                fetch_end = now_local + timedelta(
+                    days=max(days, EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS)
+                )
 
-            fetched, succeeded = await async_fetch_external_events(
-                self.hass, calendars, window_start, window_end
+            lookahead_fetched, succeeded = await async_fetch_external_events(
+                self.hass, calendars, window_start, fetch_end
+            )
+            fetched = [
+                ev
+                for ev in lookahead_fetched
+                if ev.end_dt() > window_start and ev.start_dt() < window_end
+            ]
+            mark_recurring_events(
+                fetched, lookahead_fetched, self.external_calendars.records
             )
             stats["fetched"] = len(fetched)
             if not succeeded:
@@ -1475,11 +1492,12 @@ class HvacButlerCoordinator:
         tomorrow_end_dt = (now_local + timedelta(days=2)).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
+        event_window_start = max(tonight_start_dt, now_local)
         nightly_events = self.calendar_store.get_events_in_range(
-            tonight_start_dt, tomorrow_end_dt
+            event_window_start, tomorrow_end_dt
         )
-        nightly_day_notes = [ev.format_day_note() for ev in nightly_events]
-        nightly_playbooks = self.notebook_store.format_active_playbooks(
+        nightly_calendar_events = [ev.to_planner_dict() for ev in nightly_events]
+        nightly_playbooks = self.notebook_store.get_reference_playbooks(
             active_events=nightly_events, weather_summary=weather_summary
         )
 
@@ -1493,8 +1511,8 @@ class HvacButlerCoordinator:
             today_start_time=today_start_time,
             location_context=location_context,
             house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
-            day_notes=nightly_day_notes,
-            active_playbooks=nightly_playbooks,
+            calendar_events=nightly_calendar_events,
+            reference_playbooks=nightly_playbooks,
         )
         prompt = build_nightly_prompt(ctx, self.guardrails)
 
@@ -1869,8 +1887,8 @@ class HvacButlerCoordinator:
         intraday_events = self.calendar_store.get_events_in_range(
             now_local, end_of_today_dt
         )
-        intraday_day_notes = [ev.format_day_note() for ev in intraday_events]
-        intraday_playbooks = self.notebook_store.format_active_playbooks(
+        intraday_calendar_events = [ev.to_planner_dict() for ev in intraday_events]
+        intraday_playbooks = self.notebook_store.get_reference_playbooks(
             active_events=intraday_events, weather_summary=weather_summary
         )
         ctx = IntradayPlanContext(
@@ -1883,8 +1901,8 @@ class HvacButlerCoordinator:
             current_alarm_state=current_alarm_state,
             recent_events=recent_events,
             house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
-            day_notes=intraday_day_notes,
-            active_playbooks=intraday_playbooks,
+            calendar_events=intraday_calendar_events,
+            reference_playbooks=intraday_playbooks,
         )
         prompt = build_intraday_prompt(ctx, self.guardrails)
 
