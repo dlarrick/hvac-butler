@@ -384,7 +384,6 @@ export class ButlerTimelineView extends LitElement {
       `;
     }
 
-    const items = groupTimelineItems(spaceEntries, this.selectedSpaceId);
     const fallbackPlan =
       this.latestPlan &&
       (isAll ||
@@ -393,11 +392,11 @@ export class ButlerTimelineView extends LitElement {
         : null;
     const latestPlan =
       spaceEntries.find((e) => e.kind === 'plan') ?? fallbackPlan;
-    const isPlanAlreadyTop =
-      Boolean(latestPlan) &&
-      items[0]?.type === 'entry' &&
-      items[0].entry.id === latestPlan?.id;
-    const showPinnedPlan = Boolean(latestPlan) && !isPlanAlreadyTop;
+    const showPinnedPlan = Boolean(latestPlan);
+    const scrollEntries = latestPlan
+      ? spaceEntries.filter((e) => e.id !== latestPlan.id)
+      : spaceEntries;
+    const items = groupTimelineItems(scrollEntries, this.selectedSpaceId);
 
     let pinnedPlanText = '';
     if (showPinnedPlan && latestPlan) {
@@ -439,43 +438,47 @@ export class ButlerTimelineView extends LitElement {
             </div>
           `
         : nothing}
-      <div class="timeline-scroll">
-        <div class="timeline">
-          ${items.map((item) => {
-            if (item.type === 'entry') {
-              return this._renderEntryRow(item.entry);
-            }
-            const expanded = this._expandedStreaks.has(item.id);
-            return html`
-              <div
-                class="collapsed-row"
-                role="button"
-                tabindex="0"
-                @click=${() => this._toggleStreak(item.id)}
-                @keydown=${(e: KeyboardEvent) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    this._toggleStreak(item.id);
+      ${items.length > 0
+        ? html`
+            <div class="timeline-scroll">
+              <div class="timeline">
+                ${items.map((item) => {
+                  if (item.type === 'entry') {
+                    return this._renderEntryRow(item.entry);
                   }
-                }}
-              >
-                <span class="collapsed-left">
-                  <span>${expanded ? '▾' : '▸'}</span>
-                  <span>${item.entries.length} unchanged checks</span>
-                </span>
-                <span class="time">${formatStreakRange(item.entries)}</span>
-              </div>
-              ${expanded
-                ? html`
-                    <div class="streak-children">
-                      ${item.entries.map((e) => this._renderEntryRow(e))}
+                  const expanded = this._expandedStreaks.has(item.id);
+                  return html`
+                    <div
+                      class="collapsed-row"
+                      role="button"
+                      tabindex="0"
+                      @click=${() => this._toggleStreak(item.id)}
+                      @keydown=${(e: KeyboardEvent) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          this._toggleStreak(item.id);
+                        }
+                      }}
+                    >
+                      <span class="collapsed-left">
+                        <span>${expanded ? '▾' : '▸'}</span>
+                        <span>${item.entries.length} unchanged checks</span>
+                      </span>
+                      <span class="time">${formatStreakRange(item.entries)}</span>
                     </div>
-                  `
-                : nothing}
-            `;
-          })}
-        </div>
-      </div>
+                    ${expanded
+                      ? html`
+                          <div class="streak-children">
+                            ${item.entries.map((e) => this._renderEntryRow(e))}
+                          </div>
+                        `
+                      : nothing}
+                  `;
+                })}
+              </div>
+            </div>
+          `
+        : nothing}
     `;
   }
 }

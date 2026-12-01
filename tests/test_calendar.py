@@ -336,7 +336,7 @@ async def test_calendar_entity_brief_commit_and_day_notes_integration(
     assert res["committed"] == {"added": 1, "updated": 0, "deleted": 0}
     assert res["triggered_reeval"] is True
 
-    # Confirm the immediately triggered intraday revision received `day_notes` in its prompt
+    # Confirm the immediately triggered intraday revision received structured `calendar_events`
     intraday_prompts = [
         instr
         for tname, instr in captured_prompts
@@ -344,7 +344,8 @@ async def test_calendar_entity_brief_commit_and_day_notes_integration(
     ]
     assert len(intraday_prompts) == 1
     assert "Guest staying overnight" in intraday_prompts[0]
-    assert "Calendar / Day Notes" in intraday_prompts[0]
+    assert '"calendar_events"' in intraday_prompts[0]
+    assert "Calendar Events" in intraday_prompts[0]
 
     # Confirm calendar entity now reflects the active event
     cal_state_after = hass.states.get("calendar.hvac_butler_notes")

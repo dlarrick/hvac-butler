@@ -538,7 +538,9 @@ class OccupancyTracker:
     ) -> None:
         self._cancel_timer(rt)
         rt.pending_target = target
-        rt.timer_cancel = async_call_later(self._hass, max(0.0, delay_seconds), action)
+        rt.timer_cancel = async_call_later(
+            self._hass, max(0.0, delay_seconds), callback(action)
+        )
 
     def _schedule_on_debounce(
         self,

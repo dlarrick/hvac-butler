@@ -907,7 +907,7 @@ let ButlerTimelineView = class extends i {
     `;
   }
   render() {
-    var _a2, _b;
+    var _a2;
     if (!this.selectedSpaceId) {
       return b`<div class="empty-state">No spaces configured in HVAC Butler.</div>`;
     }
@@ -923,14 +923,14 @@ let ButlerTimelineView = class extends i {
         </div>
       `;
     }
-    const items = groupTimelineItems(spaceEntries, this.selectedSpaceId);
     const fallbackPlan = this.latestPlan && (isAll || this.latestPlan.spaces && this.selectedSpaceId in this.latestPlan.spaces) ? this.latestPlan : null;
     const latestPlan = spaceEntries.find((e2) => e2.kind === "plan") ?? fallbackPlan;
-    const isPlanAlreadyTop = Boolean(latestPlan) && ((_a2 = items[0]) == null ? void 0 : _a2.type) === "entry" && items[0].entry.id === (latestPlan == null ? void 0 : latestPlan.id);
-    const showPinnedPlan = Boolean(latestPlan) && !isPlanAlreadyTop;
+    const showPinnedPlan = Boolean(latestPlan);
+    const scrollEntries = latestPlan ? spaceEntries.filter((e2) => e2.id !== latestPlan.id) : spaceEntries;
+    const items = groupTimelineItems(scrollEntries, this.selectedSpaceId);
     let pinnedPlanText = "";
     if (showPinnedPlan && latestPlan) {
-      const rec = isAll ? void 0 : (_b = latestPlan.spaces) == null ? void 0 : _b[this.selectedSpaceId];
+      const rec = isAll ? void 0 : (_a2 = latestPlan.spaces) == null ? void 0 : _a2[this.selectedSpaceId];
       pinnedPlanText = !isAll ? (rec == null ? void 0 : rec.summary) || latestPlan.headline || "Plan updated." : latestPlan.headline || "Plan updated.";
     }
     return b`
@@ -961,41 +961,43 @@ let ButlerTimelineView = class extends i {
               <span class="time">${formatShortTimestamp(latestPlan.timestamp)}</span>
             </div>
           ` : A}
-      <div class="timeline-scroll">
-        <div class="timeline">
-          ${items.map((item) => {
+      ${items.length > 0 ? b`
+            <div class="timeline-scroll">
+              <div class="timeline">
+                ${items.map((item) => {
       if (item.type === "entry") {
         return this._renderEntryRow(item.entry);
       }
       const expanded = this._expandedStreaks.has(item.id);
       return b`
-              <div
-                class="collapsed-row"
-                role="button"
-                tabindex="0"
-                @click=${() => this._toggleStreak(item.id)}
-                @keydown=${(e2) => {
+                    <div
+                      class="collapsed-row"
+                      role="button"
+                      tabindex="0"
+                      @click=${() => this._toggleStreak(item.id)}
+                      @keydown=${(e2) => {
         if (e2.key === "Enter" || e2.key === " ") {
           e2.preventDefault();
           this._toggleStreak(item.id);
         }
       }}
-              >
-                <span class="collapsed-left">
-                  <span>${expanded ? "▾" : "▸"}</span>
-                  <span>${item.entries.length} unchanged checks</span>
-                </span>
-                <span class="time">${formatStreakRange(item.entries)}</span>
-              </div>
-              ${expanded ? b`
-                    <div class="streak-children">
-                      ${item.entries.map((e2) => this._renderEntryRow(e2))}
+                    >
+                      <span class="collapsed-left">
+                        <span>${expanded ? "▾" : "▸"}</span>
+                        <span>${item.entries.length} unchanged checks</span>
+                      </span>
+                      <span class="time">${formatStreakRange(item.entries)}</span>
                     </div>
-                  ` : A}
-            `;
+                    ${expanded ? b`
+                          <div class="streak-children">
+                            ${item.entries.map((e2) => this._renderEntryRow(e2))}
+                          </div>
+                        ` : A}
+                  `;
     })}
-        </div>
-      </div>
+              </div>
+            </div>
+          ` : A}
     `;
   }
 };

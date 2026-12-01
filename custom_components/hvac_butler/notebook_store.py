@@ -362,19 +362,65 @@ class ButlerNotebookStore:
 
         return matched
 
+    def get_reference_playbooks(
+        self,
+        *,
+        active_events: list[Any] | None = None,
+        weather_summary: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        """Return a `{name: instructions}` reference library for potentially applicable playbooks."""
+        matched = self.get_matching_playbooks(
+            active_events=active_events, weather_summary=weather_summary
+        )
+        return {pb.name: pb.text for pb in matched}
+
     def format_active_playbooks(
         self,
         *,
         active_events: list[Any] | None = None,
         weather_summary: dict[str, Any] | None = None,
     ) -> list[str]:
-        """Return formatted `active_playbooks` strings for Nightly/Intraday prompts."""
-        return [
-            pb.format_active_playbook()
-            for pb in self.get_matching_playbooks(
-                active_events=active_events, weather_summary=weather_summary
+        """Return formatted `active_playbooks` strings scoped to triggering event windows."""
+        playbooks = self.get_notes_for_scope(PLAYBOOK_SCOPE)
+        if not playbooks:
+            return []
+
+        events = list(active_events or [])
+        formatted: list[str] = []
+
+        for pb in playbooks:
+            pb_name_lower = pb.name.strip().lower()
+            matching_windows: list[str] = []
+            if pb_name_lower and events:
+                for ev in events:
+                    ev_pb = str(getattr(ev, "playbook", "") or "").strip().lower()
+                    ev_summary = str(getattr(ev, "summary", "") or "").strip().lower()
+                    if (ev_pb and ev_pb == pb_name_lower) or (
+                        pb_name_lower in ev_summary
+                    ):
+                        fmt_win = getattr(ev, "format_window_label", None)
+                        if callable(fmt_win):
+                            matching_windows.append(str(fmt_win()))
+                        else:
+                            matching_windows.append(
+                                str(getattr(ev, "summary", "") or "calendar event")
+                            )
+
+            weather_matched = bool(
+                pb.triggers and _weather_matches_triggers(weather_summary, pb.triggers)
             )
-        ]
+            if not matching_windows and not weather_matched:
+                continue
+
+            if matching_windows and not weather_matched:
+                win_str = "; ".join(dict.fromkeys(matching_windows))
+                formatted.append(
+                    f"[{pb.name}] (Applies only during: {win_str}) {pb.text}"
+                )
+            else:
+                formatted.append(pb.format_active_playbook())
+
+        return formatted
 
     def format_markdown(self, space_names: dict[str, str] | None = None) -> str:
         """Render all standing notes & playbooks as clean Markdown grouped by House, Space, and Playbooks."""
