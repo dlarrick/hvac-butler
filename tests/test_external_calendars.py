@@ -472,3 +472,115 @@ async def test_fifteen_day_lookahead_flags_weekly_and_biweekly_recurring_events(
     assert "recurring" not in by_summary["Dentist"]
 
     await coordinator.async_unload()
+
+
+@pytest.mark.asyncio
+async def test_recurring_rrule_event_reconciliation_sync_cancel_and_move(
+    hass: HomeAssistant,
+) -> None:
+    """Source-linked rrule Butler events sync unchanged, cancelled (exdates), and moved occurrences with 0 AI calls."""
+    from custom_components.hvac_butler.calendar_store import ButlerCalendarEvent
+
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    occ1_start = (now + timedelta(days=2)).replace(hour=10, minute=0)
+    occ1_end = occ1_start + timedelta(hours=2)
+
+    hass.states.async_set(
+        "calendar.partner", "off", {"friendly_name": "Partner Calendar"}
+    )
+
+    source_events: list[dict[str, Any]] = [
+        {
+            "summary": "Zhihui",
+            "start": occ1_start.isoformat(),
+            "end": occ1_end.isoformat(),
+        }
+    ]
+
+    async def _fake_get_events(call: ServiceCall) -> dict[str, Any]:
+        return {"calendar.partner": {"events": list(source_events)}}
+
+    hass.services.async_register(
+        "calendar",
+        "get_events",
+        _fake_get_events,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    ai_calls = 0
+
+    async def _fake_ai_task(call: ServiceCall) -> dict[str, Any]:
+        nonlocal ai_calls
+        ai_calls += 1
+        return {"data": json.dumps({"decisions": []})}
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_ai_task,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "rrule_sync_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_CALENDARS: ["calendar.partner"],
+            CONF_SPACES: [],
+        },
+    )
+    await coordinator.calendar_store.async_load()
+    await coordinator.notebook_store.async_load()
+    await coordinator.external_calendars.async_load()
+
+    # Seed a source-linked FREQ=WEEKLY Butler event (matching what Call Butler creates)
+    series = ButlerCalendarEvent(
+        uid="series_zhihui",
+        summary="Zhihui (Away)",
+        description="Off-site meeting; house unoccupied.",
+        start=occ1_start.isoformat(),
+        end=occ1_end.isoformat(),
+        all_day=False,
+        rrule="FREQ=WEEKLY",
+        source_calendar="calendar.partner",
+        source_summary="Zhihui",
+    )
+    coordinator.calendar_store._events.append(series)
+
+    # 1. Unchanged occurrence in source calendar -> matches rrule cleanly (0 AI calls, no duplicate)
+    stats1 = await coordinator.async_scan_external_calendars(days=7)
+    assert ai_calls == 0
+    assert stats1["triaged"] == 0
+    assert len(coordinator.calendar_store.events) == 1
+    assert series.exdates == []
+
+    # 2. Single occurrence moved from 10:00-12:00 to 13:00-15:00 -> exdate + single override (0 AI calls)
+    moved_start = occ1_start + timedelta(hours=3)
+    moved_end = occ1_end + timedelta(hours=3)
+    source_events[0]["start"] = moved_start.isoformat()
+    source_events[0]["end"] = moved_end.isoformat()
+    stats2 = await coordinator.async_scan_external_calendars(days=7)
+    assert ai_calls == 0
+    assert stats2["time_updated"] == 1
+    assert occ1_start.date().isoformat() in series.exdates
+    overrides = [
+        e for e in coordinator.calendar_store.events if e.uid != "series_zhihui"
+    ]
+    assert len(overrides) == 1
+    assert overrides[0].start_dt() == moved_start
+    assert overrides[0].summary == "Zhihui (Away)"
+
+    # 3. Reset exdates & remove occurrence from source calendar (cancelled) -> exdate added, series preserved (0 AI calls)
+    series.exdates.clear()
+    coordinator.calendar_store._events = [series]
+    coordinator.external_calendars._records.clear()
+    source_events.clear()
+    stats3 = await coordinator.async_scan_external_calendars(days=7)
+    assert ai_calls == 0
+    assert stats3["deleted"] == 1
+    assert occ1_start.date().isoformat() in series.exdates
+    assert coordinator.calendar_store.get_event("series_zhihui") is not None
+
+    await coordinator.async_unload()

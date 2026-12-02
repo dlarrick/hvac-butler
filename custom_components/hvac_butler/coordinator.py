@@ -555,6 +555,7 @@ class HvacButlerCoordinator:
                         if ev_obj is not None:
                             ev_obj.source_calendar = rec.calendar_entity_id
                             ev_obj.source_event_key = rec.event_key
+                            ev_obj.source_summary = rec.summary
                             await self.calendar_store._async_save()
                 self.external_calendars.resolve_question(
                     qid,
@@ -723,12 +724,18 @@ class HvacButlerCoordinator:
                 return stats
 
             existing_butler_uids = {ev.uid for ev in self.calendar_store.events}
+            butler_rrule_events = [
+                ev
+                for ev in self.calendar_store.events
+                if ev.rrule and ev.source_calendar
+            ]
             diff = self.external_calendars.reconcile(
                 fetched=fetched,
                 succeeded_calendars=succeeded,
                 window_start=window_start,
                 window_end=window_end,
                 existing_butler_uids=existing_butler_uids,
+                butler_rrule_events=butler_rrule_events,
             )
 
             end_of_today = now_local.replace(
@@ -736,6 +743,45 @@ class HvacButlerCoordinator:
             )
             today_affected_summaries: list[str] = []
             butler_calendar_mutated = False
+
+            # 0. Deterministic sync for source-linked recurring (rrule) Butler events
+            for b_uid, exdate in diff.rrule_exdates:
+                b_ev = self.calendar_store.get_event(b_uid)
+                if await self.calendar_store.async_add_exdate(b_uid, exdate):
+                    stats["deleted"] += 1
+                    butler_calendar_mutated = True
+                    if b_ev is not None and exdate == now_local.date().isoformat():
+                        today_affected_summaries.append(b_ev.summary)
+
+            for b_uid, exdate, moved_ev in diff.rrule_time_overrides:
+                b_ev = self.calendar_store.get_event(b_uid)
+                if b_ev is None:
+                    continue
+                await self.calendar_store.async_add_exdate(b_uid, exdate)
+                override = await self.calendar_store.async_upsert_external_event(
+                    existing_uid=None,
+                    summary=b_ev.summary,
+                    description=b_ev.description,
+                    start=moved_ev.start,
+                    end=moved_ev.end,
+                    all_day=moved_ev.all_day,
+                    spaces=list(b_ev.spaces),
+                    playbook=b_ev.playbook,
+                    source_calendar=moved_ev.calendar_entity_id,
+                    source_event_key=moved_ev.event_key,
+                    now=now_local,
+                )
+                if override is not None:
+                    self.external_calendars.upsert_record(
+                        moved_ev,
+                        state=ExternalEventState.IMPORTED,
+                        butler_event_uid=override.uid,
+                        now=now_local,
+                    )
+                    stats["time_updated"] += 1
+                    butler_calendar_mutated = True
+                    if override.expand_occurrences(now_local, end_of_today):
+                        today_affected_summaries.append(override.summary)
 
             # 1. Deterministic time-only sync on tracked imported events (0 AI calls)
             for rec, ev in diff.time_updates:
@@ -907,6 +953,8 @@ class HvacButlerCoordinator:
                 diff.user_deleted_keys
                 or diff.time_updates
                 or diff.deleted_records
+                or diff.rrule_exdates
+                or diff.rrule_time_overrides
                 or stats["triaged"]
             )
             if dirty:
@@ -1164,13 +1212,23 @@ class HvacButlerCoordinator:
             return
 
         # 2. Normally-occupied spaces use 1-stage arrival resume: suppress redundant
-        # suspected_occupied -> occupied wakeup since arrival already woke the agent.
-        if (
-            not transition.two_stage_arrival
-            and transition.previous_state == OccupancyState.SUSPECTED_OCCUPIED
-            and transition.state == OccupancyState.OCCUPIED
-        ):
-            return
+        # suspected_occupied -> occupied wakeup ONLY if arrival already revised the schedule.
+        # If suspected_occupied made no schedule change, let occupied wake as a safety net.
+        if not transition.two_stage_arrival:
+            if (
+                transition.state == OccupancyState.SUSPECTED_OCCUPIED
+                and transition.previous_state
+                in (OccupancyState.UNOCCUPIED, OccupancyState.SUSPECTED_UNOCCUPIED)
+            ):
+                self._brief_promoted_by_space[s_id] = False
+            elif (
+                transition.previous_state == OccupancyState.SUSPECTED_OCCUPIED
+                and transition.state == OccupancyState.OCCUPIED
+            ):
+                if self._brief_promoted_by_space.get(s_id, False):
+                    return
+            elif transition.state == OccupancyState.UNOCCUPIED:
+                self._brief_promoted_by_space.pop(s_id, None)
 
         # 3. Normally-unoccupied spaces: track whether the visit escalated or changed the
         # schedule; if a brief visit clears without promotion, skip departure wakeups.

@@ -40,6 +40,8 @@ class ButlerCalendarEvent:
     playbook: str | None = None
     source_calendar: str | None = None
     source_event_key: str | None = None
+    source_summary: str | None = None
+    source_uid: str | None = None
 
     def start_dt(self) -> datetime:
         """Return timezone-aware local start datetime for range comparisons."""
@@ -400,6 +402,16 @@ class ButlerCalendarStore:
                                 if raw.get("source_event_key")
                                 else None
                             ),
+                            source_summary=(
+                                str(raw["source_summary"]).strip()
+                                if raw.get("source_summary")
+                                else None
+                            ),
+                            source_uid=(
+                                str(raw["source_uid"]).strip()
+                                if raw.get("source_uid")
+                                else None
+                            ),
                         )
                     )
                 except (KeyError, ValueError, TypeError):
@@ -496,6 +508,18 @@ class ButlerCalendarStore:
     def get_event(self, uid: str) -> ButlerCalendarEvent | None:
         """Return a master ButlerCalendarEvent by uid, or None if not found."""
         return next((ev for ev in self._events if ev.uid == uid), None)
+
+    async def async_add_exdate(self, uid: str, exdate: str) -> bool:
+        """Exclude a single date (YYYY-MM-DD) from a recurring ButlerCalendarEvent."""
+        target = self.get_event(uid)
+        if target is None or not target.rrule:
+            return False
+        day_str = exdate[:10]
+        if day_str not in target.exdates:
+            target.exdates.append(day_str)
+            await self._async_save()
+            return True
+        return False
 
     async def async_update_event_times(
         self,
