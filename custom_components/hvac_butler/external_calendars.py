@@ -206,6 +206,8 @@ class ReconcileResult:
     time_updates: list[tuple[ExternalEventRecord, FetchedExternalEvent]]
     deleted_records: list[ExternalEventRecord]
     user_deleted_keys: list[str]
+    rrule_exdates: list[tuple[str, str]]
+    rrule_time_overrides: list[tuple[str, str, FetchedExternalEvent]]
 
 
 async def async_fetch_external_events(
@@ -495,6 +497,7 @@ class ExternalCalendarStore:
         window_start: datetime,
         window_end: datetime,
         existing_butler_uids: set[str],
+        butler_rrule_events: list[Any] | None = None,
     ) -> ReconcileResult:
         """Compute deterministic diff between fetched events and tracked records."""
         w_start = dt_util.as_local(window_start)
@@ -513,11 +516,83 @@ class ExternalCalendarStore:
                 user_deleted_keys.append(key)
 
         fetched_by_key = {ev.event_key: ev for ev in fetched}
+        rrule_uids = {
+            ev.uid for ev in (butler_rrule_events or []) if getattr(ev, "rrule", None)
+        }
+        rrule_exdates: list[tuple[str, str]] = []
+        rrule_time_overrides: list[tuple[str, str, FetchedExternalEvent]] = []
+        handled_by_rrule: set[str] = set()
+
+        # 1b. Reconcile source-linked recurring (rrule) Butler events against live occurrences
+        for b_ev in butler_rrule_events or []:
+            src_cal = getattr(b_ev, "source_calendar", None)
+            if not getattr(b_ev, "rrule", None) or src_cal not in succeeded_calendars:
+                continue
+            src_uid = str(getattr(b_ev, "source_uid", "") or "").strip()
+            src_sum = str(getattr(b_ev, "source_summary", "") or "").strip().lower()
+            b_sum = str(getattr(b_ev, "summary", "") or "").strip().lower()
+            try:
+                occurrences = b_ev.expand_occurrences(w_start, w_end)
+            except ValueError:
+                continue
+
+            for occ in occurrences:
+                occ_date = occ.start[:10]
+                matched_ev: FetchedExternalEvent | None = None
+                for ev in fetched:
+                    if ev.calendar_entity_id != src_cal or ev.start[:10] != occ_date:
+                        continue
+                    ev_sum = ev.summary.strip().lower()
+                    if (
+                        (src_uid and ev.source_uid == src_uid)
+                        or (src_sum and ev_sum == src_sum)
+                        or (not src_sum and ev_sum and ev_sum in b_sum)
+                    ):
+                        matched_ev = ev
+                        break
+
+                if matched_ev is None:
+                    # Single occurrence cancelled in source calendar -> exclude via exdates
+                    rrule_exdates.append((b_ev.uid, occ_date))
+                    continue
+
+                if matched_ev.event_key in self._records:
+                    rec = self._records[matched_ev.event_key]
+                    if (
+                        rec.butler_event_uid == b_ev.uid
+                        and matched_ev.content_hash == rec.content_hash
+                        and (
+                            matched_ev.start != occ.start
+                            or matched_ev.end != occ.end
+                            or matched_ev.all_day != occ.all_day
+                        )
+                    ):
+                        handled_by_rrule.add(matched_ev.event_key)
+                        rrule_time_overrides.append((b_ev.uid, occ_date, matched_ev))
+                    continue
+
+                handled_by_rrule.add(matched_ev.event_key)
+                same_time = (
+                    matched_ev.start == occ.start
+                    and matched_ev.end == occ.end
+                    and matched_ev.all_day == occ.all_day
+                )
+                if same_time:
+                    self.upsert_record(
+                        matched_ev,
+                        state=ExternalEventState.IMPORTED,
+                        butler_event_uid=b_ev.uid,
+                    )
+                else:
+                    rrule_time_overrides.append((b_ev.uid, occ_date, matched_ev))
+
         needs_triage: list[tuple[FetchedExternalEvent, ExternalEventRecord | None]] = []
         time_updates: list[tuple[ExternalEventRecord, FetchedExternalEvent]] = []
 
         # 2. Classify each fetched event against existing records
         for ev in fetched:
+            if ev.event_key in handled_by_rrule:
+                continue
             rec = self._records.get(ev.event_key)
             if rec is None:
                 needs_triage.append((ev, None))
@@ -539,6 +614,7 @@ class ExternalCalendarStore:
                 if (
                     rec.state == ExternalEventState.IMPORTED.value
                     and rec.butler_event_uid
+                    and rec.butler_event_uid not in rrule_uids
                 ):
                     time_updates.append((rec, ev))
 
@@ -551,7 +627,10 @@ class ExternalCalendarStore:
                 continue
             try:
                 if rec.end_dt() > w_start and rec.start_dt() < w_end:
-                    deleted_records.append(rec)
+                    # Never delete an entire rrule master series for a single missing occurrence;
+                    # step 1b already added that date to rrule_exdates.
+                    if rec.butler_event_uid not in rrule_uids:
+                        deleted_records.append(rec)
                     self._records.pop(key, None)
             except ValueError:
                 continue
@@ -561,6 +640,8 @@ class ExternalCalendarStore:
             time_updates=time_updates,
             deleted_records=deleted_records,
             user_deleted_keys=user_deleted_keys,
+            rrule_exdates=rrule_exdates,
+            rrule_time_overrides=rrule_time_overrides,
         )
 
     def upsert_record(

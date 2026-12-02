@@ -271,7 +271,9 @@ async def test_normally_occupied_one_stage_arrival_and_single_schedule_ignored(
             ]
         )
 
-        # 1. Normally-occupied: wakes on suspected_occupied, suppresses redundant occupied wakeup
+        # 1. Normally-occupied: wakes on suspected_occupied. If that wakeup promoted
+        # the schedule, the subsequent suspected_occupied -> occupied wakeup is suppressed;
+        # if it did NOT promote, occupied wakes as a safety net.
         hass.states.async_set("binary_sensor.lr_pir", "on", pir_attrs)
         coordinator._handle_presence_change(
             _ev("binary_sensor.lr_pir", "off", "on", pir_attrs)
@@ -286,13 +288,38 @@ async def test_normally_occupied_one_stage_arrival_and_single_schedule_ignored(
             == "suspected_occupied"
         )
 
-        # Fire 15m continued_occupied -> state becomes OCCUPIED, but NO redundant AI wakeup
+        # Simulate that suspected_occupied already resumed the schedule -> occupied is suppressed
+        coordinator._brief_promoted_by_space["living_room"] = True
         scheduled.pop(0)[1](dt_util.now())
         await hass.async_block_till_done()
         assert coordinator.async_run_intraday_revision.await_count == 1
         assert (
             coordinator.occupancy_tracker.get_occupancy_state("living_room")
             == OccupancyState.OCCUPIED
+        )
+
+        # Now test safety net: if suspected_occupied did NOT change the schedule, occupied DOES wake!
+        coordinator.occupancy_tracker._spaces[
+            "living_room"
+        ].state = OccupancyState.UNOCCUPIED
+        hass.states.async_set("binary_sensor.lr_pir", "off", pir_attrs)
+        hass.states.async_set("binary_sensor.lr_pir", "on", pir_attrs)
+        coordinator._handle_presence_change(
+            _ev("binary_sensor.lr_pir", "off", "on", pir_attrs)
+        )
+        scheduled.pop(0)[1](
+            dt_util.now()
+        )  # 3m -> suspected_occupied (does NOT promote)
+        await hass.async_block_till_done()
+        assert coordinator.async_run_intraday_revision.await_count == 2
+        scheduled.pop(0)[1](dt_util.now())  # 15m -> occupied MUST wake as safety net!
+        await hass.async_block_till_done()
+        assert coordinator.async_run_intraday_revision.await_count == 3
+        assert (
+            coordinator.async_run_intraday_revision.call_args.kwargs["trigger_event"][
+                "occupancy_state"
+            ]
+            == "occupied"
         )
 
         # 2. Single-schedule space: tracks state passively, zero AI wakeups
@@ -302,7 +329,7 @@ async def test_normally_occupied_one_stage_arrival_and_single_schedule_ignored(
         )
         scheduled.pop(0)[1](dt_util.now())
         await hass.async_block_till_done()
-        assert coordinator.async_run_intraday_revision.await_count == 1
+        assert coordinator.async_run_intraday_revision.await_count == 3
         assert (
             coordinator.occupancy_tracker.get_occupancy_state("hallway")
             == OccupancyState.SUSPECTED_OCCUPIED
