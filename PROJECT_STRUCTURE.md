@@ -30,6 +30,7 @@ hvac-butler/
 │       ├── config_flow.py              # Initial onboarding & 2-menu Options Flow (with hvac_fusion auto-discovery)
 │       ├── const.py                    # Domain constants, config keys, and baked-in defaults
 │       ├── coordinator.py              # Nightly 21:00 macro-planner, intraday loop & external calendar scanner
+│       ├── diagnostics.py              # Standard HA Diagnostics download (config, occupancy, notebook, calendars, journal)
 │       ├── external_calendars.py       # Read-only HA calendar.* reader, diffing & clarification tracking store
 │       ├── frontend_loader.py          # Content-hashed auto-registration for hvac-butler-cards.js
 │       ├── guardrails.py               # Deterministic 'Trust, but Verify' validator & clamping
@@ -67,6 +68,7 @@ hvac-butler/
     ├── test_calendar.py                # Calendar store, CalendarEntity, Call Butler briefing & day_notes tests
     ├── test_config_flow.py             # Onboarding, hvac_fusion pre-population, 2-menu Options Flow tests
     ├── test_coordinator.py             # End-to-end nightly plan, native schedule write, intraday & shadow-mode tests
+    ├── test_diagnostics.py             # Standard HA Diagnostics export tests
     ├── test_external_calendars.py      # External calendar scan, AI triage, time/content sync, deletes & Q&A tests
     ├── test_guardrails.py              # Directed deadband, hard bounds, mode coercion, delta clamp, fallback tests
     ├── test_heuristics.py              # Deterministic non-AI heuristic fallback & LLM outage degradation tests

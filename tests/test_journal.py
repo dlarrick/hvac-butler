@@ -232,6 +232,17 @@ async def test_journal_keyframed_short_term_memory_and_cap_fallback(
             "spaces": {"first_floor": {"changed": True, "summary": "FF vacant"}},
         }
     )
+    # Unchanged no-op intraday check MUST be excluded from recent_events (no echo chamber)
+    await journal.async_append(
+        {
+            "timestamp": (now - timedelta(minutes=30)).isoformat(),
+            "kind": "intraday",
+            "trigger": {"type": "presence_change", "label": "Presence"},
+            "spaces": {
+                "first_floor": {"changed": False, "summary": "No change needed."}
+            },
+        }
+    )
 
     # Under cap: includes cross-space events in chronological order starting at latest Plan
     mem = journal.get_recent_context_since_keyframe(
