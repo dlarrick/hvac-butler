@@ -73,6 +73,7 @@ class SpaceIntradayContext:
     occupied_remaining: list[ScheduleBlock]
     unoccupied_remaining: list[ScheduleBlock]
     current_butler_remaining: list[ScheduleBlock]
+    planned_remaining: list[ScheduleBlock] = field(default_factory=list)
     supported_hvac_modes: list[str] = field(
         default_factory=lambda: ["heat_cool", "heat", "cool", "off"]
     )
@@ -241,8 +242,8 @@ def get_intraday_instruction_prose(
         else ""
     )
     return f"""Your Goals (in priority order):
-1. **Respect the Plan's Intent:** `current_butler_schedule_remaining` already reflects the latest `Plan`'s weather and `calendar_events` adjustments. Evaluate whether live reality genuinely diverges from what the Plan assumed—if the current schedule already fits the Plan's intent, return `schedule_updates: null`.
-2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, `calendar_events`, or actual weather diverge meaningfully from what the Plan assumed. When a revision is warranted, follow the guidance of `calendar_events` and the latest `Plan` in `recent_events`—carrying forward any applicable planned adjustments rather than falling back to raw baseline, and applying the same restraint as the Planner.
+1. **Respect the Plan's Intent:** `planned_schedule_remaining` (when present) is today's original Plan—already incorporating weather and `calendar_events` adjustments—while `current_butler_schedule_remaining` is what is active right now (including any earlier intraday setbacks or revisions). If `current_butler_schedule_remaining` already matches `planned_schedule_remaining` and fits live reality, return `schedule_updates: null`. If they differ and `planned_schedule_remaining` is equally as good as or better than `current_butler_schedule_remaining` for live reality, revert to `planned_schedule_remaining`.
+2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, alarm state, `calendar_events`, or actual weather diverge meaningfully from both `planned_schedule_remaining` and `current_butler_schedule_remaining`.
 
 Domain Context:
 - **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `suspected_occupied` or `suspected_unoccupied` wakeups. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `calendar_events`, and `reference_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
@@ -406,6 +407,15 @@ def build_intraday_prompt(
                         ]
                     }
                     if s.unoccupied_remaining
+                    else {}
+                ),
+                **(
+                    {
+                        "planned_schedule_remaining": [
+                            b.to_ha_dict() for b in s.planned_remaining
+                        ]
+                    }
+                    if s.planned_remaining
                     else {}
                 ),
                 "current_butler_schedule_remaining": [

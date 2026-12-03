@@ -171,12 +171,23 @@ class HvacButlerJournal:
         if not self._entries:
             return []
 
-        # Collect newest-first entries back to and including the most recent 'plan' keyframe
+        # Collect newest-first entries back to and including the most recent 'plan' keyframe,
+        # skipping unchanged no-op intraday checks so they don't create an AI echo chamber.
         since_keyframe: list[dict[str, Any]] = []
         for entry in self._entries:
-            since_keyframe.append(entry)
             if entry.get("kind") == "plan":
+                since_keyframe.append(entry)
                 break
+            raw_spaces = entry.get("spaces")
+            if isinstance(raw_spaces, dict) and any(
+                isinstance(rec, dict)
+                and (
+                    bool(rec.get("changed"))
+                    or bool((rec.get("comfort_boost") or {}).get("applied"))
+                )
+                for rec in raw_spaces.values()
+            ):
+                since_keyframe.append(entry)
 
         # Fallback: only filter to target_space_ids if we exceed max_entries
         if len(since_keyframe) > max_entries and target_space_ids:

@@ -100,6 +100,7 @@ from .schedule_utils import (
     build_butler_week_payload,
     merge_intraday_blocks,
     minutes_to_time_str,
+    parse_ha_blocks,
     slice_blocks_to_window,
 )
 
@@ -1794,6 +1795,14 @@ class HvacButlerCoordinator:
             ):
                 current_alarm_state = str(alarm_st.state).lower()
 
+        latest_plan = self.journal.get_latest_plan()
+        latest_plan_spaces = (
+            latest_plan.get("spaces")
+            if isinstance(latest_plan, dict)
+            and isinstance(latest_plan.get("spaces"), dict)
+            else {}
+        )
+
         space_contexts: list[SpaceIntradayContext] = []
         space_meta: dict[str, dict[str, Any]] = {}
 
@@ -1843,6 +1852,17 @@ class HvacButlerCoordinator:
                 else []
             )
             butler_rem = slice_blocks_to_window(butler_week[current_day], now_min, 1440)
+            planned_rem = []
+            plan_rec = latest_plan_spaces.get(space_id)
+            if isinstance(plan_rec, dict):
+                raw_plan_day = (plan_rec.get("after_blocks") or {}).get(current_day)
+                if isinstance(raw_plan_day, list) and raw_plan_day:
+                    try:
+                        planned_rem = slice_blocks_to_window(
+                            parse_ha_blocks(raw_plan_day), now_min, 1440
+                        )
+                    except (ValueError, KeyError, TypeError):
+                        planned_rem = []
 
             live_occ = self.occupancy_tracker.get_occupancy_state(space_id)
             trigger_type = trigger_event.get("type")
@@ -1889,6 +1909,7 @@ class HvacButlerCoordinator:
                     occupied_remaining=occ_rem,
                     unoccupied_remaining=unocc_rem,
                     current_butler_remaining=butler_rem,
+                    planned_remaining=planned_rem,
                     supported_hvac_modes=modes,
                     space_notes=self.notebook_store.format_notes_for_scope(space_id),
                     presence_sensors=self._get_space_sensor_states(space_id),
