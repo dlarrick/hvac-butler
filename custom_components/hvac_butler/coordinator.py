@@ -1966,7 +1966,9 @@ class HvacButlerCoordinator:
         intraday_events = self.calendar_store.get_events_in_range(
             now_local, end_of_today_dt
         )
-        intraday_calendar_events = [ev.to_planner_dict() for ev in intraday_events]
+        intraday_calendar_events = [
+            ev.to_planner_dict(now=now_local) for ev in intraday_events
+        ]
         intraday_playbooks = self.notebook_store.get_reference_playbooks(
             active_events=intraday_events, weather_summary=weather_summary
         )
