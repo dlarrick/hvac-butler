@@ -205,7 +205,7 @@ class ButlerCalendarEvent:
             data["playbook"] = self.playbook
         return data
 
-    def to_planner_dict(self) -> dict[str, Any]:
+    def to_planner_dict(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Serialize with explicit day/start/end time bounds for Nightly & Intraday planners."""
         s_dt = self.start_dt()
         e_dt = self.end_dt()
@@ -218,6 +218,14 @@ class ButlerCalendarEvent:
             "all_day": self.all_day,
             "summary": self.summary,
         }
+        if now is not None:
+            now_local = dt_util.as_local(now)
+            if s_dt <= now_local < e_dt:
+                data["status"] = "active_now"
+            elif now_local < s_dt:
+                data["status"] = "upcoming"
+            else:
+                data["status"] = "ended"
         if self.description:
             data["description"] = self.description
         if self.spaces:
