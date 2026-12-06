@@ -84,11 +84,8 @@ class HvacButlerCalendarEntity(CalendarEntity):
         recurrence_range: str | None = None,
     ) -> None:
         """Allow deleting an event (or single recurrence) from HA's native Calendar UI."""
-        deleted = await self._coordinator.calendar_store.async_delete_event(
+        await self._coordinator.async_delete_calendar_event(
             uid,
             recurrence_id=recurrence_id,
             recurrence_range=recurrence_range,
         )
-        if deleted:
-            self._coordinator.reschedule_calendar_boundary()
-            self._coordinator.notify_state_changed()
