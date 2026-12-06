@@ -425,6 +425,144 @@ class HvacButlerCoordinator:
 
         return spaces_info, entities
 
+    @staticmethod
+    def _get_plan_period_start(now_local: datetime) -> datetime:
+        """Return the start of the active planning period (yesterday's 21:00 plan)."""
+        return (now_local - timedelta(days=1)).replace(
+            hour=NIGHTLY_PLAN_HOUR,
+            minute=NIGHTLY_PLAN_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+
+    def _calendar_snapshot(
+        self, start_dt: datetime, end_dt: datetime
+    ) -> list[dict[str, Any]]:
+        """Return a comparable snapshot of calendar occurrences overlapping [start_dt, end_dt)."""
+        return [
+            ev.to_prompt_dict()
+            for ev in self.calendar_store.get_events_in_range(start_dt, end_dt)
+        ]
+
+    @staticmethod
+    def _build_calendar_or_note_trigger(
+        *,
+        before_today_cal: list[dict[str, Any]],
+        after_today_cal: list[dict[str, Any]],
+        before_tomorrow_cal: list[dict[str, Any]],
+        after_tomorrow_cal: list[dict[str, Any]],
+        affected_notes: list[Any],
+    ) -> dict[str, Any]:
+        """Build a descriptive trigger_event for calendar or standing-note re-evaluation."""
+        if (
+            before_today_cal != after_today_cal
+            or before_tomorrow_cal != after_tomorrow_cal
+        ):
+            before_list = (
+                before_today_cal
+                if before_today_cal != after_today_cal
+                else before_tomorrow_cal
+            )
+            after_list = (
+                after_today_cal
+                if before_today_cal != after_today_cal
+                else after_tomorrow_cal
+            )
+            before_by_uid = {ev.get("uid"): ev for ev in before_list}
+            after_by_uid = {ev.get("uid"): ev for ev in after_list}
+            removed = [
+                ev for uid, ev in before_by_uid.items() if uid not in after_by_uid
+            ]
+            changed_or_added = [
+                ev
+                for uid, ev in after_by_uid.items()
+                if uid not in before_by_uid or before_by_uid[uid] != ev
+            ]
+            if changed_or_added:
+                ev0 = changed_or_added[0]
+                return {
+                    "type": "calendar_event",
+                    "phase": "updated",
+                    "summary": str(ev0.get("summary") or "Calendar updated"),
+                }
+            if removed:
+                ev0 = removed[0]
+                return {
+                    "type": "calendar_event",
+                    "phase": "deleted",
+                    "summary": str(ev0.get("summary") or "Calendar event deleted"),
+                }
+            return {
+                "type": "calendar_event",
+                "phase": "updated",
+                "summary": "Calendar updated",
+            }
+
+        standing_affected = [n for n in affected_notes if n.scope != PLAYBOOK_SCOPE]
+        return {
+            "type": "notebook_updated",
+            "summary": (
+                standing_affected[0].text[:80]
+                if standing_affected
+                else "Standing guidance updated"
+            ),
+        }
+
+    async def async_replan_and_reconcile(
+        self, *, trigger_event: dict[str, Any]
+    ) -> None:
+        """Re-run the macro-planner to refresh the Plan, then immediately reconcile live intraday state."""
+        await self.async_run_nightly_plan()
+        await self.async_run_intraday_revision(
+            trigger_event=trigger_event,
+            bypass_cooldown=True,
+        )
+
+    async def async_delete_calendar_event(
+        self,
+        uid: str,
+        *,
+        recurrence_id: str | None = None,
+        recurrence_range: str | None = None,
+    ) -> bool:
+        """Delete a Butler calendar event and re-plan+reconcile if it touched the active planning period."""
+        now_local = dt_util.now()
+        plan_period_start = self._get_plan_period_start(now_local)
+        end_of_today = (now_local + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        tomorrow_end = end_of_today + timedelta(days=1)
+        before_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
+        before_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
+
+        deleted = await self.calendar_store.async_delete_event(
+            uid,
+            recurrence_id=recurrence_id,
+            recurrence_range=recurrence_range,
+        )
+        if not deleted:
+            return False
+
+        self.reschedule_calendar_boundary()
+        self._notify_entities()
+
+        after_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
+        after_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
+        today_changed = before_today_cal != after_today_cal
+        tomorrow_changed = before_tomorrow_cal != after_tomorrow_cal
+        if today_changed or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_changed):
+            trigger = self._build_calendar_or_note_trigger(
+                before_today_cal=before_today_cal,
+                after_today_cal=after_today_cal,
+                before_tomorrow_cal=before_tomorrow_cal,
+                after_tomorrow_cal=after_tomorrow_cal,
+                affected_notes=[],
+            )
+            self.hass.async_create_task(
+                self.async_replan_and_reconcile(trigger_event=trigger)
+            )
+        return True
+
     async def async_brief_butler(
         self,
         messages: list[dict[str, str]],
@@ -436,9 +574,12 @@ class HvacButlerCoordinator:
         today_day = DAYS_OF_WEEK[now_local.weekday()]
         spaces_info, entities = self._build_briefing_inventory()
 
+        plan_period_start = self._get_plan_period_start(now_local)
         upcoming = [
             ev.to_prompt_dict()
-            for ev in self.calendar_store.get_upcoming_events(now_local, days=30)
+            for ev in self.calendar_store.get_upcoming_events(
+                plan_period_start, days=31
+            )
         ]
         standing_notes = [n.to_prompt_dict() for n in self.notebook_store.notes]
         pending_questions = [
@@ -508,6 +649,14 @@ class HvacButlerCoordinator:
             if sc.get(CONF_CLIMATE_ENTITY)
         }
         now_local = dt_util.now()
+        plan_period_start = self._get_plan_period_start(now_local)
+        end_of_today = (now_local + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        tomorrow_end = end_of_today + timedelta(days=1)
+        before_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
+        before_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
+
         counts, affected = await self.calendar_store.async_apply_actions(
             actions, now=now_local, valid_space_ids=valid_space_ids
         )
@@ -577,54 +726,29 @@ class HvacButlerCoordinator:
         self.reschedule_calendar_boundary()
         self._notify_entities()
 
-        # Immediate re-evaluation if standing house/space notes changed, or any
-        # committed calendar event overlaps today (or tomorrow after 21:00).
+        # Immediate re-plan + intraday reconciliation if standing house/space notes
+        # changed, or if any calendar occurrence changed since yesterday's 21:00 plan
+        # (or tomorrow at/after 21:00).
         triggered_reeval = False
         standing_notes_changed = any(n.scope != PLAYBOOK_SCOPE for n in affected_notes)
-        calendar_changed = any(counts.values())
-        if standing_notes_changed or calendar_changed:
-            end_of_today = now_local.replace(
-                hour=23, minute=59, second=59, microsecond=0
+        after_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
+        after_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
+        today_calendar_changed = before_today_cal != after_today_cal
+        tomorrow_calendar_changed = before_tomorrow_cal != after_tomorrow_cal
+        affects_today = standing_notes_changed or today_calendar_changed
+        affects_tomorrow = standing_notes_changed or tomorrow_calendar_changed
+        if affects_today or (now_local.hour >= NIGHTLY_PLAN_HOUR and affects_tomorrow):
+            triggered_reeval = True
+            trigger = self._build_calendar_or_note_trigger(
+                before_today_cal=before_today_cal,
+                after_today_cal=after_today_cal,
+                before_tomorrow_cal=before_tomorrow_cal,
+                after_tomorrow_cal=after_tomorrow_cal,
+                affected_notes=affected_notes,
             )
-            tomorrow_end = end_of_today + timedelta(days=1)
-            today_affected = [
-                ev for ev in affected if ev.expand_occurrences(now_local, end_of_today)
-            ]
-            tomorrow_affected = [
-                ev
-                for ev in affected
-                if ev.expand_occurrences(end_of_today, tomorrow_end)
-            ]
-            affects_today = standing_notes_changed or bool(today_affected)
-            affects_tomorrow = standing_notes_changed or bool(tomorrow_affected)
-            if now_local.hour >= NIGHTLY_PLAN_HOUR and (
-                affects_tomorrow or affects_today
-            ):
-                triggered_reeval = True
-                self.hass.async_create_task(self.async_run_nightly_plan())
-            elif affects_today:
-                triggered_reeval = True
-                if today_affected:
-                    trigger = {
-                        "type": "calendar_event",
-                        "phase": "updated",
-                        "summary": today_affected[0].summary,
-                    }
-                else:
-                    standing_affected = [
-                        n for n in affected_notes if n.scope != PLAYBOOK_SCOPE
-                    ]
-                    trigger = {
-                        "type": "notebook_updated",
-                        "summary": standing_affected[0].text[:80]
-                        if standing_affected
-                        else "Standing guidance updated",
-                    }
-                self.hass.async_create_task(
-                    self.async_run_intraday_revision(
-                        trigger_event=trigger, bypass_cooldown=True
-                    )
-                )
+            self.hass.async_create_task(
+                self.async_replan_and_reconcile(trigger_event=trigger)
+            )
 
         return {
             "committed": counts,
@@ -739,9 +863,13 @@ class HvacButlerCoordinator:
                 butler_rrule_events=butler_rrule_events,
             )
 
-            end_of_today = now_local.replace(
-                hour=23, minute=59, second=59, microsecond=0
+            plan_period_start = self._get_plan_period_start(now_local)
+            end_of_today = (now_local + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
             )
+            tomorrow_end = end_of_today + timedelta(days=1)
+            before_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
+            before_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
             today_affected_summaries: list[str] = []
             butler_calendar_mutated = False
 
@@ -966,16 +1094,24 @@ class HvacButlerCoordinator:
             if dirty or butler_calendar_mutated:
                 self._notify_entities()
 
-            if today_affected_summaries:
+            after_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
+            after_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
+            today_cal_changed = before_today_cal != after_today_cal
+            tomorrow_cal_changed = before_tomorrow_cal != after_tomorrow_cal
+            if (
+                today_cal_changed
+                or bool(today_affected_summaries)
+                or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_cal_changed)
+            ):
+                trigger = self._build_calendar_or_note_trigger(
+                    before_today_cal=before_today_cal,
+                    after_today_cal=after_today_cal,
+                    before_tomorrow_cal=before_tomorrow_cal,
+                    after_tomorrow_cal=after_tomorrow_cal,
+                    affected_notes=[],
+                )
                 self.hass.async_create_task(
-                    self.async_run_intraday_revision(
-                        trigger_event={
-                            "type": "calendar_event",
-                            "phase": "updated",
-                            "summary": today_affected_summaries[0],
-                        },
-                        bypass_cooldown=True,
-                    )
+                    self.async_replan_and_reconcile(trigger_event=trigger)
                 )
 
             return stats

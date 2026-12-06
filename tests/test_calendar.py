@@ -36,10 +36,12 @@ from custom_components.hvac_butler.prompts import build_briefing_prompt
 @pytest.mark.asyncio
 async def test_calendar_store_crud_boundaries_and_persistence(
     hass: HomeAssistant,
+    freezer: Any,
 ) -> None:
     """Verify ButlerCalendarStore add/update/delete, day_notes formatting, and boundary lookup."""
     tz = dt_util.DEFAULT_TIME_ZONE
     now = datetime(2026, 11, 25, 19, 30, 0, tzinfo=tz)
+    freezer.move_to(now)
 
     store = ButlerCalendarStore(hass)
     await store.async_load()
@@ -452,3 +454,260 @@ async def test_calendar_store_recurring_events_rrule_and_exdates(
     assert len(store2.events) == 1
     assert store2.events[0].rrule == "FREQ=WEEKLY;BYDAY=TU,WE,TH"
     assert len(store2.events[0].exdates) == 1
+
+
+@pytest.mark.asyncio
+async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
+    hass: HomeAssistant,
+) -> None:
+    """Shortening an active event to end now/earlier or deleting it since yesterday's 21:00 plan must re-plan then reconcile intraday."""
+    hass.states.async_set(
+        "climate.first_floor_space",
+        "heat_cool",
+        {
+            "friendly_name": "First Floor Space",
+            "space_id": "first_floor",
+            "current_temperature": 68.0,
+            "preset_mode": "Butler",
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            "schedule_editing": False,
+        },
+    )
+
+    occ_week = {
+        day: [
+            {
+                "from": "00:00:00",
+                "to": "24:00:00",
+                "data": {"hvac_mode": "heat_cool", "heat_to": 68.0, "cool_to": 74.0},
+            }
+        ]
+        for day in DAYS_OF_WEEK
+    }
+    unocc_week = {
+        day: [
+            {
+                "from": "00:00:00",
+                "to": "24:00:00",
+                "data": {"hvac_mode": "heat_cool", "heat_to": 60.0, "cool_to": 80.0},
+            }
+        ]
+        for day in DAYS_OF_WEEK
+    }
+
+    async def _handle_get_schedule(call: ServiceCall) -> dict[str, Any]:
+        eid = call.data["entity_id"]
+        if eid == "schedule.first_occ":
+            return {eid: occ_week}
+        if eid == "schedule.first_unocc":
+            return {eid: unocc_week}
+        return {eid: {day: [] for day in DAYS_OF_WEEK}}
+
+    captured_tasks: list[tuple[str, str]] = []
+
+    async def _handle_generate_data(call: ServiceCall) -> dict[str, Any]:
+        task_name = call.data["task_name"]
+        instructions = call.data["instructions"]
+        captured_tasks.append((task_name, instructions))
+        if task_name == "hvac_butler_briefing":
+            return {
+                "data": json.dumps(
+                    {
+                        "reply": "Noted.",
+                        "ready_to_commit": True,
+                        "calendar_actions": [],
+                    }
+                )
+            }
+        if task_name == "hvac_butler_nightly_plan":
+            return {
+                "data": json.dumps(
+                    {
+                        "spaces": {
+                            "first_floor": {
+                                "tonight_remaining": [],
+                                "tomorrow": [],
+                                "daily_plan_summary": "Refreshed plan without Movie Night.",
+                            }
+                        }
+                    }
+                )
+            }
+        return {
+            "data": json.dumps(
+                {
+                    "spaces": {
+                        "first_floor": {
+                            "schedule_updates": None,
+                            "comfort_boost": None,
+                            "intraday_explanation": "Reconciled with live state.",
+                        }
+                    }
+                }
+            )
+        }
+
+    hass.services.async_register(
+        "schedule",
+        "get_schedule",
+        _handle_get_schedule,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _handle_generate_data,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.gemini",
+            CONF_WEATHER_ENTITY: "",
+            CONF_ALARM_ENTITY: "",
+            CONF_HOUSE_NOTES: "",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.first_floor_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.first_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.first_unocc",
+                    CONF_DEFAULT_MODE: "occupied",
+                    CONF_PRESENCE_SENSORS: [],
+                    CONF_SPACE_NOTES: "",
+                }
+            ],
+        },
+        options={},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    now_local = dt_util.now()
+    movie_start = (now_local - timedelta(hours=2)).isoformat()
+    movie_orig_end = (now_local + timedelta(hours=1)).isoformat()
+
+    # Seed an active "Movie Night" event ending in 1 hour
+    _, added = await coordinator.calendar_store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Movie Night",
+                "description": "Set back First Floor during Movie Night.",
+                "start": movie_start,
+                "end": movie_orig_end,
+                "all_day": False,
+                "spaces": ["first_floor"],
+            }
+        ],
+        now=now_local,
+    )
+    movie_uid = added[0].uid
+
+    # 1. Shorten Movie Night to end right now (<= now_local) via Call Butler commit
+    captured_tasks.clear()
+    ended_now = (now_local - timedelta(seconds=5)).isoformat()
+    res_shorten = await coordinator.async_commit_briefing(
+        [{"role": "user", "content": "Movie Night is ending early."}],
+        proposed_actions=[
+            {
+                "action": "update",
+                "uid": movie_uid,
+                "summary": "Movie Night",
+                "description": "Ended early.",
+                "start": movie_start,
+                "end": ended_now,
+                "all_day": False,
+                "spaces": ["first_floor"],
+            }
+        ],
+    )
+    await hass.async_block_till_done()
+
+    assert res_shorten["triggered_reeval"] is True
+    assert [t[0] for t in captured_tasks] == [
+        "hvac_butler_nightly_plan",
+        "hvac_butler_intraday_revision",
+    ]
+    # Nightly re-plan should NOT include the now-ended Movie Night
+    assert "Movie Night" not in captured_tasks[0][1]
+
+    # 2. Call Butler briefing still sees the recently ended Movie Night (since yesterday's 21:00 plan)
+    captured_tasks.clear()
+    await coordinator.async_brief_butler(
+        [{"role": "user", "content": "Actually delete Movie Night altogether."}]
+    )
+    assert len(captured_tasks) == 1
+    assert captured_tasks[0][0] == "hvac_butler_briefing"
+    assert "Movie Night" in captured_tasks[0][1]
+
+    # 3. Deleting Movie Night via Call Butler also triggers re-plan then immediate intraday reconciliation
+    captured_tasks.clear()
+    res_delete = await coordinator.async_commit_briefing(
+        [{"role": "user", "content": "Delete Movie Night."}],
+        proposed_actions=[{"action": "delete", "uid": movie_uid}],
+    )
+    await hass.async_block_till_done()
+
+    assert res_delete["committed"]["deleted"] == 1
+    assert res_delete["triggered_reeval"] is True
+    assert [t[0] for t in captured_tasks] == [
+        "hvac_butler_nightly_plan",
+        "hvac_butler_intraday_revision",
+    ]
+    assert '"phase": "deleted"' in captured_tasks[1][1]
+
+    # 4. Adding and deleting a far-future event (next week) does NOT trigger re-plan
+    captured_tasks.clear()
+    far_start = (now_local + timedelta(days=7)).isoformat()
+    far_end = (now_local + timedelta(days=7, hours=2)).isoformat()
+    res_far = await coordinator.async_commit_briefing(
+        [{"role": "user", "content": "Next week dinner."}],
+        proposed_actions=[
+            {
+                "action": "add",
+                "summary": "Next Week Dinner",
+                "description": "Guests next week.",
+                "start": far_start,
+                "end": far_end,
+                "all_day": False,
+                "spaces": ["first_floor"],
+            }
+        ],
+    )
+    await hass.async_block_till_done()
+
+    assert res_far["triggered_reeval"] is False
+    assert captured_tasks == []
+
+    # 5. Native Calendar UI delete of an event in the active planning period triggers re-plan + reconcile
+    _, added2 = await coordinator.calendar_store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Dinner Party",
+                "description": "Hosting dinner.",
+                "start": (now_local - timedelta(hours=3)).isoformat(),
+                "end": (now_local - timedelta(hours=1)).isoformat(),
+                "all_day": False,
+                "spaces": ["first_floor"],
+            }
+        ],
+        now=now_local,
+    )
+    captured_tasks.clear()
+    assert await coordinator.async_delete_calendar_event(added2[0].uid) is True
+    await hass.async_block_till_done()
+
+    assert [t[0] for t in captured_tasks] == [
+        "hvac_butler_nightly_plan",
+        "hvac_butler_intraday_revision",
+    ]
+    assert '"phase": "deleted"' in captured_tasks[1][1]
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
