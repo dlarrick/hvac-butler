@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import homeassistant.helpers.config_validation as cv
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -11,6 +12,7 @@ from .coordinator import HvacButlerCoordinator, async_unregister_fusion_presets
 from .frontend_loader import async_register_frontend
 from .websocket_api import async_register_websocket_commands
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON, Platform.CALENDAR]
 
 
