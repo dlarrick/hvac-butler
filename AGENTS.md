@@ -16,6 +16,9 @@ Start by reading [`PROJECT_STRUCTURE.md`](PROJECT_STRUCTURE.md) for repository l
 - **Goals Over Prescriptions:** Lead prompts with clear goals and priority order; let the model reason over `Context` instead of prescribing scenario trees, numeric weather thresholds, or truth tables.
 - **Domain Meaning Over Enumeration:** Do not enumerate self-describing JSON inputs, subfields, or trigger types in prose. Document only non-obvious *domain meaning* (authority/priority, gotchas, blind spots, physical/system mechanics) and strict output/guardrail contracts.
 
+## Starter Rule Toolbox Invariant
+- Whenever adding or modifying any starter rule template in `rules_engine.py`, verify it passes Stage 1 deterministic `lint_rule()` in unit tests AND manually perform an adversarial review (check for forgotten-lamp latches, `armed_away` priority collisions, oscillation between occupancy scoring and schedule actions, and unavailable sensor fail-closed behavior).
+
 ## Bug Handling Workflow
 When presented with a bug:
 1. **Diagnose** root cause.
