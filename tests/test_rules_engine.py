@@ -18,6 +18,9 @@ from custom_components.hvac_butler.rules_engine import (
     RuleSchemaError,
     SpaceThermalSnapshot,
     build_ai_snapshot,
+    build_garage_arrival_rule,
+    build_room_activity_rule,
+    build_room_lights_off_leaving_rule,
     build_starter_rules,
     evaluate_actions,
     evaluate_occupancy,
@@ -425,36 +428,177 @@ def test_high_high_contradiction_escalates_to_ai() -> None:
     assert decisions["first_floor"].matched_rule_id == "starter_escalate_contradiction"
 
 
-def test_calendar_event_reactive_override() -> None:
-    rule = OccupancyRule(
-        id="bad_movie_night_ff_unoccupied",
-        name="Hold First Floor unoccupied during Bad Movie Night",
-        space_id="first_floor",
-        priority=90,
-        when={
-            "calendar_event": {
-                "active": True,
-                "playbook": "Bad Movie Night",
-            }
+def test_calendar_event_occupancy_effects_and_unannotated_escalation() -> None:
+    spaces_cfg = {
+        "first_floor": {
+            "default_mode": MODE_OCCUPIED,
+            "presence_sensors": ["binary_sensor.ecobee_ff"],
         },
-        effect=OccupancyEffect(min_unoccupied=90, max_occupied=10),
+        "loft": {
+            "default_mode": MODE_UNOCCUPIED,
+            "presence_sensors": ["binary_sensor.ecobee_loft"],
+        },
+    }
+    occ_rules, act_rules = build_starter_rules(
+        spaces_cfg, person_entities=["person.doug", "person.alissa"]
+    )
+
+    # 1. Movie Night with truthful occupancy_effects:
+    #    - Loft held occupied (85/15) even while Ecobee is quiet
+    #    - First Floor capped at max_occupied=25 (inside the <=30 low-occupied band)
+    #      so a brief trip downstairs (+50) cannot wake First Floor.
+    movie_night = CalendarEventSnapshot(
+        event_id="ev_movie",
+        summary="Movie Night",
+        playbook="Movie Night",
+        spaces=["first_floor", "loft"],
+        active=True,
+        occupancy_effects={
+            "loft": OccupancyEffect(min_occupied=85, max_unoccupied=15),
+            "first_floor": OccupancyEffect(max_occupied=25, min_unoccupied=85),
+        },
     )
     ctx = EvaluationContext(
-        now=_dt(17, 0),
-        calendar_events=[
-            CalendarEventSnapshot(
-                event_id="ev1",
-                summary="Bad Movie Night",
-                playbook="Bad Movie Night",
-                spaces=["first_floor", "loft"],
-                active=True,
-            )
-        ],
-        spaces={"first_floor": SpaceThermalSnapshot(space_id="first_floor")},
+        now=_dt(20, 0),
+        calendar_events=[movie_night],
+        entities={
+            "binary_sensor.ecobee_ff": EntitySnapshot(
+                "binary_sensor.ecobee_ff", "on", for_minutes=3
+            ),
+            "binary_sensor.ecobee_loft": EntitySnapshot(
+                "binary_sensor.ecobee_loft", "off", for_minutes=25
+            ),
+            "person.doug": EntitySnapshot("person.doug", "home", for_minutes=120),
+            "person.alissa": EntitySnapshot("person.alissa", "home", for_minutes=120),
+        },
+        spaces={
+            "first_floor": SpaceThermalSnapshot(
+                space_id="first_floor",
+                current_mode="unoccupied",
+                default_mode=MODE_OCCUPIED,
+                has_unoccupied_schedule=True,
+            ),
+            "loft": SpaceThermalSnapshot(
+                space_id="loft",
+                current_mode="unoccupied",
+                default_mode=MODE_UNOCCUPIED,
+                has_unoccupied_schedule=True,
+            ),
+        },
     )
-    certs = evaluate_occupancy([rule], ctx)
-    assert certs["first_floor"].occupied == 0
-    assert certs["first_floor"].unoccupied == 90
+    certs = evaluate_occupancy(occ_rules, ctx)
+    assert certs["loft"].occupied == 85
+    assert certs["loft"].unoccupied == 15
+    assert "calendar:ev_movie" in certs["loft"].matched_rules
+    assert certs["first_floor"].occupied == 25
+    assert certs["first_floor"].unoccupied == 85
+
+    # Action Decision Engine handles Movie Night deterministically (no AI escalation!)
+    decisions = evaluate_actions(act_rules, ctx, certs)
+    assert decisions["loft"].action == "conform_schedule"
+    assert decisions["loft"].schedule == "occupied"
+    assert decisions["first_floor"].action == "no_op"
+
+    # 2. Unannotated active calendar event ("Housesitter") without occupancy_effects:
+    #    Even though all persons are not_home, Action Decision Engine escalates to AI
+    #    instead of blindly shifting to unoccupied.
+    ctx.calendar_events = [
+        CalendarEventSnapshot(
+            event_id="ev_sitter",
+            summary="Housesitter staying over",
+            spaces=[],
+            active=True,
+        )
+    ]
+    ctx.entities["person.doug"] = EntitySnapshot(
+        "person.doug", "not_home", for_minutes=60
+    )
+    ctx.entities["person.alissa"] = EntitySnapshot(
+        "person.alissa", "not_home", for_minutes=60
+    )
+    ctx.spaces["first_floor"].current_mode = "planned"
+    certs = evaluate_occupancy(occ_rules, ctx)
+    decisions = evaluate_actions(act_rules, ctx, certs)
+    assert decisions["first_floor"].action == "escalate_ai"
+    assert (
+        decisions["first_floor"].matched_rule_id
+        == "starter_escalate_active_calendar_event"
+    )
+
+
+def test_default_occupied_one_stage_arrival_and_optional_toolkits() -> None:
+    spaces_cfg = {
+        "first_floor": {
+            "default_mode": MODE_OCCUPIED,
+            "presence_sensors": [
+                "binary_sensor.ecobee_ff",
+                "light.living_room_lamp",  # must be skipped from auto-seeded starter rules
+            ],
+        }
+    }
+    occ_rules, act_rules = build_starter_rules(
+        spaces_cfg,
+        alarm_entity="alarm_control_panel.home",
+        alarm_supported_states={"disarmed", "armed_away", "armed_vacation"},
+    )
+    # light.* is intentionally excluded from auto-activated starter rules
+    assert not any("living_room_lamp" in r.id for r in occ_rules)
+
+    # 1-stage arrival on default_mode == occupied space: Ecobee on 2m (+50) restores occupied
+    ctx = EvaluationContext(
+        now=_dt(17, 0),
+        alarm=EntitySnapshot("alarm_control_panel.home", "disarmed", for_minutes=120),
+        entities={
+            "binary_sensor.ecobee_ff": EntitySnapshot(
+                "binary_sensor.ecobee_ff", "on", for_minutes=2
+            )
+        },
+        spaces={
+            "first_floor": SpaceThermalSnapshot(
+                space_id="first_floor",
+                current_temp_f=66.0,
+                target_heat_f=68.0,
+                current_mode="unoccupied",
+                default_mode=MODE_OCCUPIED,
+                has_unoccupied_schedule=True,
+            )
+        },
+    )
+    certs = evaluate_occupancy(occ_rules, ctx)
+    assert certs["first_floor"].occupied == 50
+    decisions = evaluate_actions(act_rules, ctx, certs)
+    assert decisions["first_floor"].action == "conform_schedule"
+    assert decisions["first_floor"].schedule == "occupied"
+    assert decisions["first_floor"].request_comfort_boost is True
+
+    # armed_vacation marks unoccupied when supported
+    ctx.alarm = EntitySnapshot(
+        "alarm_control_panel.home", "armed_vacation", for_minutes=10
+    )
+    certs = evaluate_occupancy(occ_rules, ctx)
+    assert certs["first_floor"].unoccupied == 95
+    assert certs["first_floor"].occupied == 5
+
+    # Optional garage arrival toolkit rule pre-empts armed_away for 5 minutes
+    garage_rule = build_garage_arrival_rule("first_floor", "cover.garage_door")
+    ctx.alarm = EntitySnapshot("alarm_control_panel.home", "armed_away", for_minutes=60)
+    ctx.entities["cover.garage_door"] = EntitySnapshot(
+        "cover.garage_door",
+        "open",
+        for_minutes=1,
+        last_changed_to="open",
+        last_changed_from="closed",
+        changed_minutes_ago=1,
+    )
+    certs = evaluate_occupancy([*occ_rules, garage_rule], ctx)
+    assert certs["first_floor"].occupied == 75
+    assert certs["first_floor"].unoccupied == 25
+
+    # Verify optional activity & lights-off toolkit builders produce valid rules
+    act_rule = build_room_activity_rule("first_floor", area="living_room")
+    leave_rule = build_room_lights_off_leaving_rule("first_floor", area="living_room")
+    assert act_rule.effect.min_occupied == 85
+    assert leave_rule.effect.add_unoccupied == 60
 
 
 # ---------------------------------------------------------------------------

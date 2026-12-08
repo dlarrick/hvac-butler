@@ -16,6 +16,9 @@ from custom_components.hvac_butler.guardrails import GuardrailConfig
 from custom_components.hvac_butler.rules_engine import (
     RULE_KIND_ACTION,
     RULE_KIND_OCCUPANCY,
+    build_garage_arrival_rule,
+    build_room_activity_rule,
+    build_room_lights_off_leaving_rule,
     build_starter_rules,
 )
 from custom_components.hvac_butler.rules_linter import (
@@ -41,6 +44,8 @@ def _setup_test_home(hass: HomeAssistant) -> str:
     hass.states.async_set("binary_sensor.office_mmwave", "off")
     hass.states.async_set("media_player.living_room_tv", "idle")
     hass.states.async_set("light.living_room_lamp", "off")
+    hass.states.async_set("person.doug", "home")
+    hass.states.async_set("cover.garage_door", "closed")
 
     area_reg = ar.async_get(hass)
     dev_reg = dr.async_get(hass)
@@ -65,14 +70,15 @@ def _setup_test_home(hass: HomeAssistant) -> str:
 async def test_starter_toolbox_rules_all_pass_deterministic_lint(
     hass: HomeAssistant,
 ) -> None:
-    """Every rule emitted by the starter toolbox must pass Stage 1 lint cleanly."""
-    _setup_test_home(hass)
+    """Every rule emitted by the starter & optional toolbox must pass Stage 1 lint cleanly."""
+    living_area_id = _setup_test_home(hass)
     spaces_cfg = {
         "first_floor": {
             "default_mode": MODE_OCCUPIED,
             "presence_sensors": [
                 "binary_sensor.ecobee_ff",
                 "media_player.living_room_tv",
+                "light.living_room_lamp",
             ],
         },
         "loft": {
@@ -93,6 +99,14 @@ async def test_starter_toolbox_rules_all_pass_deterministic_lint(
         spaces_cfg,
         alarm_entity="alarm_control_panel.home",
         sensor_kinds=sensor_kinds,
+        person_entities=["person.doug"],
+    )
+    occ_rules.extend(
+        [
+            build_room_activity_rule("first_floor", area=living_area_id),
+            build_room_lights_off_leaving_rule("first_floor", area=living_area_id),
+            build_garage_arrival_rule("first_floor", "cover.garage_door"),
+        ]
     )
     configured_spaces = set(spaces_cfg.keys())
 
@@ -106,7 +120,7 @@ async def test_starter_toolbox_rules_all_pass_deterministic_lint(
         )
         assert (
             res.valid
-        ), f"Starter occupancy rule '{rule.id}' failed lint: {res.errors}"
+        ), f"Toolbox occupancy rule '{rule.id}' failed lint: {res.errors}"
 
     for rule in act_rules:
         res = lint_rule(
@@ -116,7 +130,7 @@ async def test_starter_toolbox_rules_all_pass_deterministic_lint(
             configured_space_ids=configured_spaces,
             alarm_entity="alarm_control_panel.home",
         )
-        assert res.valid, f"Starter action rule '{rule.id}' failed lint: {res.errors}"
+        assert res.valid, f"Toolbox action rule '{rule.id}' failed lint: {res.errors}"
 
 
 async def test_stage1_lint_catches_errors_and_warnings(hass: HomeAssistant) -> None:

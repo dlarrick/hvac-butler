@@ -7,12 +7,15 @@ and starter rule templates remain fast, deterministic, and easily testable
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
-from .const import DAYS_OF_WEEK, MODE_OCCUPIED, MODE_UNOCCUPIED
+from .const import DAYS_OF_WEEK, MODE_OCCUPIED
 
 MAX_PREDICATE_DEPTH = 3
 
@@ -122,7 +125,8 @@ def _normalize_str_list(val: Any) -> list[str]:
 #       "within_minutes"?: 15
 #   }}
 #   {"calendar_event": {
-#       "active": true, "playbook"?: "Bad Movie Night", "title_contains"?: "movie"
+#       "active": true, "playbook"?: "Movie Night",
+#       "title_contains"?: "movie", "has_occupancy_effects"?: false
 #   }}
 #   {"space_certainty": {        # Action Decision Engine only
 #       "space_id": "$space",
@@ -495,13 +499,30 @@ class EntitySnapshot:
 
 @dataclass(slots=True)
 class CalendarEventSnapshot:
-    """Active/tracked Butler calendar event visible to both rule engines."""
+    """Active/tracked Butler calendar event visible to both rule engines.
+
+    `occupancy_effects` optionally maps a `space_id` (or `"$space"` / `"*"` for
+    all spaces) to a truthful `OccupancyEffect` applied natively by the
+    Occupancy Combiner Engine at priority 90 while the event is active.
+    """
 
     event_id: str
     summary: str
     playbook: str | None = None
     spaces: list[str] = field(default_factory=list)
     active: bool = True
+    occupancy_effects: dict[str, OccupancyEffect] = field(default_factory=dict)
+
+    def effect_for_space(self, space_id: str | None) -> OccupancyEffect | None:
+        """Return the OccupancyEffect targeting `space_id`, if any."""
+        if not self.occupancy_effects:
+            return None
+        if space_id and space_id in self.occupancy_effects:
+            return self.occupancy_effects[space_id]
+        for wildcard in ("$space", "*"):
+            if wildcard in self.occupancy_effects:
+                return self.occupancy_effects[wildcard]
+        return None
 
 
 @dataclass(slots=True)
@@ -797,8 +818,9 @@ def _eval_calendar_event(
 ) -> bool:
     """Check whether a matching Butler calendar event is currently active (or inactive).
 
-    Example:
-        {"active": True, "playbook": "Bad Movie Night"}
+    Examples:
+        {"active": True, "playbook": "Movie Night"}
+        {"active": True, "has_occupancy_effects": False}
     """
     want_active = bool(spec["active"])
     playbook_filter = (
@@ -808,6 +830,9 @@ def _eval_calendar_event(
         str(spec["title_contains"]).strip().lower()
         if spec.get("title_contains")
         else None
+    )
+    has_effects_filter = (
+        bool(spec["has_occupancy_effects"]) if "has_occupancy_effects" in spec else None
     )
 
     matched_active = False
@@ -820,6 +845,10 @@ def _eval_calendar_event(
             continue
         if title_filter and title_filter not in ev.summary.lower():
             continue
+        if has_effects_filter is not None:
+            has_eff = ev.effect_for_space(current_space_id) is not None
+            if has_eff is not has_effects_filter:
+                continue
         matched_active = True
         break
 
@@ -1022,25 +1051,37 @@ def evaluate_occupancy(
         # Sort ascending by priority (tie-break by id for determinism)
         applicable.sort(key=lambda r: (r.priority, r.id))
 
-        matched: list[OccupancyRule] = [
-            r
+        # Match enabled OccupancyRules plus any active calendar event occupancy_effects
+        matched_items: list[tuple[int, str, str, OccupancyEffect]] = [
+            (r.priority, r.id, r.name, r.effect)
             for r in applicable
             if evaluate_predicate(r.when, ctx, current_space_id=space_id)
         ]
+        for ev in ctx.calendar_events:
+            if not ev.active:
+                continue
+            if ev.spaces and space_id not in ev.spaces:
+                continue
+            cal_eff = ev.effect_for_space(space_id)
+            if cal_eff is not None:
+                matched_items.append(
+                    (90, f"calendar:{ev.event_id}", f"Calendar: {ev.summary}", cal_eff)
+                )
+
+        matched_items.sort(key=lambda item: (item[0], item[1]))
 
         occ = 0
         unocc = 0
 
         # Phase 1: Additive effects
-        for rule in matched:
-            if rule.effect.add_occupied:
-                occ = _clamp_certainty(occ + rule.effect.add_occupied)
-            if rule.effect.add_unoccupied:
-                unocc = _clamp_certainty(unocc + rule.effect.add_unoccupied)
+        for _prio, _rid, _rname, eff in matched_items:
+            if eff.add_occupied:
+                occ = _clamp_certainty(occ + eff.add_occupied)
+            if eff.add_unoccupied:
+                unocc = _clamp_certainty(unocc + eff.add_unoccupied)
 
         # Phase 2: Floor/cap effects (highest priority runs last and wins)
-        for rule in matched:
-            eff = rule.effect
+        for _prio, _rid, _rname, eff in matched_items:
             if eff.min_occupied is not None:
                 occ = max(occ, eff.min_occupied)
             if eff.max_occupied is not None:
@@ -1056,8 +1097,8 @@ def evaluate_occupancy(
             space_id=space_id,
             occupied=occ,
             unoccupied=unocc,
-            matched_rules=[r.id for r in matched],
-            matched_rule_names=[r.name for r in matched],
+            matched_rules=[item[1] for item in matched_items],
+            matched_rule_names=[item[2] for item in matched_items],
         )
 
     return results
@@ -1285,13 +1326,42 @@ def should_escalate_ai(
 
 
 # ---------------------------------------------------------------------------
-# Tunable Starter Rule Toolbox
+# Tunable Starter Rule Toolbox (Declarative JSON Catalog + Instantiator)
 # ---------------------------------------------------------------------------
-# Calibrated rule templates for the Occupancy Combiner Engine and Action
-# Decision Engine. Butler or initial onboarding can instantiate templates from
-# this toolbox as needed (for example, on first setup or during a House Tour);
-# once instantiated into RulesStore, every rule is an ordinary entry that the
-# homeowner or Butler can inspect, tune, or delete.
+# Rule templates live in `rule_templates.json` in the exact JSON schema Butler
+# emits, using `{var}` placeholders for instantiation (`$space` remains a
+# runtime wildcard). Butler or onboarding can instantiate templates on demand;
+# once saved in RulesStore, every rule is an ordinary editable/deletable entry.
+
+_EXACT_PLACEHOLDER_RE = re.compile(r"^\{([a-zA-Z0-9_]+)\}$")
+_INLINE_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+
+
+@lru_cache(maxsize=1)
+def load_rule_templates() -> dict[str, Any]:
+    """Load the declarative rule template catalog from `rule_templates.json`."""
+    path = Path(__file__).with_name("rule_templates.json")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _render_template(node: Any, variables: dict[str, Any]) -> Any:
+    """Recursively substitute `{var}` placeholders while preserving non-string types."""
+    if isinstance(node, str):
+        exact = _EXACT_PLACEHOLDER_RE.match(node)
+        if exact and exact.group(1) in variables:
+            val = variables[exact.group(1)]
+            return list(val) if isinstance(val, list) else val
+        return _INLINE_PLACEHOLDER_RE.sub(
+            lambda m: str(variables[m.group(1)])
+            if m.group(1) in variables
+            else m.group(0),
+            node,
+        )
+    if isinstance(node, list):
+        return [_render_template(item, variables) for item in node]
+    if isinstance(node, dict):
+        return {k: _render_template(v, variables) for k, v in node.items()}
+    return node
 
 
 def _slug(text: str) -> str:
@@ -1302,440 +1372,277 @@ def build_starter_rules(
     spaces_config: dict[str, dict[str, Any]],
     alarm_entity: str | None = None,
     sensor_kinds: dict[str, str] | None = None,
+    *,
+    alarm_supported_states: set[str] | None = None,
+    person_entities: list[str] | None = None,
 ) -> tuple[list[OccupancyRule], list[ActionRule]]:
-    """Build editable starter rule templates for the given spaces and alarm.
-
-    `sensor_kinds` optionally maps entity_id to one of:
-    'occupancy_slow' (default for binary_sensor), 'motion_pir',
-    'presence_mmwave', or 'supplemental' (default for light/switch/media_player).
-    """
+    """Instantiate starter rules from `rule_templates.json` for spaces, alarm & persons."""
+    catalog = load_rule_templates()
+    occ_starters: dict[str, list[dict[str, Any]]] = catalog["occupancy_starters"]
     occ_rules: list[OccupancyRule] = []
     kinds = sensor_kinds or {}
 
     if alarm_entity:
-        # Priority 100: armed_away overrides everything across all spaces
+        away_states = ["armed_away"]
+        if alarm_supported_states and "armed_vacation" in alarm_supported_states:
+            away_states.append("armed_vacation")
+        arrival_states = ["disarmed"]
+        if alarm_supported_states is None or "armed_home" in alarm_supported_states:
+            arrival_states.append("armed_home")
+
+        for tpl in occ_starters["alarm_armed_away"]:
+            occ_rules.append(
+                OccupancyRule.from_dict(
+                    _render_template(tpl, {"away_states": away_states})
+                )
+            )
+        for space_id, scfg in spaces_config.items():
+            if scfg.get("default_mode", MODE_OCCUPIED) == MODE_OCCUPIED:
+                for tpl in occ_starters["alarm_arrival_bridge"]:
+                    occ_rules.append(
+                        OccupancyRule.from_dict(
+                            _render_template(
+                                tpl,
+                                {
+                                    "space_id": space_id,
+                                    "space_slug": _slug(space_id),
+                                    "away_states": away_states,
+                                    "arrival_states": arrival_states,
+                                },
+                            )
+                        )
+                    )
+
+    clean_persons = [p.strip() for p in (person_entities or []) if p and p.strip()]
+    if clean_persons:
         occ_rules.append(
-            OccupancyRule(
-                id="starter_alarm_armed_away",
-                name="Alarm armed away marks all spaces unoccupied",
-                space_id="$space",
-                priority=100,
-                source="starter",
-                description="Whole-house armed_away overrides interior sensor state.",
-                when={"alarm": {"in": ["armed_away"]}},
-                effect=OccupancyEffect(min_unoccupied=95, max_occupied=5),
+            OccupancyRule.from_dict(
+                {
+                    "id": "starter_all_persons_away",
+                    "name": "All household members away marks all spaces unoccupied",
+                    "space_id": "$space",
+                    "priority": 95,
+                    "source": "starter",
+                    "description": "Whole-house vacancy when every tracked person is not_home >= 10m.",
+                    "when": {
+                        "all": [
+                            {
+                                "entity": {
+                                    "id": pid,
+                                    "in": ["not_home"],
+                                    "for_minutes": 10,
+                                }
+                            }
+                            for pid in clean_persons
+                        ]
+                    },
+                    "effect": {"min_unoccupied": 90, "max_occupied": 10},
+                }
             )
         )
-        # Alarm arrival lag: disarming from armed_away restores normally-occupied spaces
         for space_id, scfg in spaces_config.items():
             if scfg.get("default_mode", MODE_OCCUPIED) == MODE_OCCUPIED:
                 occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{_slug(space_id)}_alarm_arrival",
-                        name=f"Alarm disarmed restores {space_id} baseline",
-                        space_id=space_id,
-                        priority=80,
-                        source="starter",
-                        description=(
-                            "Prevents pre-arrival interior sensor vacancy from holding "
-                            "normally-occupied spaces back when arriving home."
-                        ),
-                        when={
-                            "alarm": {
-                                "changed_to": ["disarmed", "armed_home"],
-                                "changed_from": ["armed_away"],
-                                "within_minutes": 15,
-                            }
-                        },
-                        effect=OccupancyEffect(min_occupied=75, max_unoccupied=25),
+                    OccupancyRule.from_dict(
+                        {
+                            "id": f"starter_{_slug(space_id)}_person_arrival",
+                            "name": f"Household member arrival restores {space_id} (15m bridge)",
+                            "space_id": space_id,
+                            "priority": 80,
+                            "source": "starter",
+                            "description": (
+                                "15-minute arrival bridge when any household member "
+                                "transitions from not_home to home."
+                            ),
+                            "when": {
+                                "any": [
+                                    {
+                                        "entity": {
+                                            "id": pid,
+                                            "changed_to": ["home"],
+                                            "changed_from": ["not_home"],
+                                            "within_minutes": 15,
+                                        }
+                                    }
+                                    for pid in clean_persons
+                                ]
+                            },
+                            "effect": {"min_occupied": 75, "max_unoccupied": 25},
+                        }
                     )
                 )
 
     for space_id, scfg in spaces_config.items():
-        sensors = list(scfg.get("presence_sensors") or [])
-        for eid in sensors:
+        sslug = _slug(space_id)
+        for eid in scfg.get("presence_sensors") or []:
             domain = eid.split(".", 1)[0].lower() if "." in eid else ""
+            if domain == "light":
+                continue
+
             default_kind = (
-                "supplemental"
-                if domain in ("light", "switch", "media_player")
-                else "occupancy_slow"
+                domain if domain in ("media_player", "switch") else "occupancy_slow"
             )
             kind = kinds.get(eid, default_kind)
-            eslug = _slug(eid)
-            sslug = _slug(space_id)
-
             if kind == "supplemental":
+                kind = "media_player" if domain == "media_player" else "switch"
+
+            tpl_list = occ_starters.get(kind, occ_starters["occupancy_slow"])
+            vars_map = {
+                "space_id": space_id,
+                "space_slug": sslug,
+                "entity_id": eid,
+                "entity_slug": _slug(eid),
+            }
+            for tpl in tpl_list:
                 occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_active",
-                        name=f"{eid} active indicates {space_id} occupied",
-                        space_id=space_id,
-                        priority=40,
-                        source="starter",
-                        when={
-                            "entity": {
-                                "id": eid,
-                                "in": ["on", "playing"],
-                                "for_minutes": 1,
-                            }
-                        },
-                        effect=OccupancyEffect(add_occupied=60),
-                    )
-                )
-            elif kind == "presence_mmwave":
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_on",
-                        name=f"mmWave {eid} detects presence in {space_id}",
-                        space_id=space_id,
-                        priority=40,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["on"], "for_minutes": 1}},
-                        effect=OccupancyEffect(add_occupied=85),
-                    )
-                )
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_off",
-                        name=f"mmWave {eid} clear in {space_id}",
-                        space_id=space_id,
-                        priority=40,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["off"], "for_minutes": 10}},
-                        effect=OccupancyEffect(add_unoccupied=85),
-                    )
-                )
-            elif kind == "motion_pir":
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_motion",
-                        name=f"PIR {eid} recent motion in {space_id}",
-                        space_id=space_id,
-                        priority=40,
-                        source="starter",
-                        when={
-                            "any": [
-                                {"entity": {"id": eid, "in": ["on"]}},
-                                {
-                                    "entity": {
-                                        "id": eid,
-                                        "changed_to": ["on"],
-                                        "within_minutes": 5,
-                                    }
-                                },
-                            ]
-                        },
-                        effect=OccupancyEffect(add_occupied=50),
-                    )
-                )
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_sustained",
-                        name=f"PIR {eid} sustained motion in {space_id}",
-                        space_id=space_id,
-                        priority=45,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["on"], "for_minutes": 10}},
-                        effect=OccupancyEffect(add_occupied=35),
-                    )
-                )
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_clear_15m",
-                        name=f"PIR {eid} quiet 15m in {space_id}",
-                        space_id=space_id,
-                        priority=40,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["off"], "for_minutes": 15}},
-                        effect=OccupancyEffect(add_unoccupied=60),
-                    )
-                )
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_clear_30m",
-                        name=f"PIR {eid} quiet 30m in {space_id}",
-                        space_id=space_id,
-                        priority=45,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["off"], "for_minutes": 30}},
-                        effect=OccupancyEffect(add_unoccupied=25),
-                    )
-                )
-            else:
-                # occupancy_slow (Ecobee-calibrated: 1-2m on, ~30m latch)
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_on_initial",
-                        name=f"{eid} occupied in {space_id}",
-                        space_id=space_id,
-                        priority=40,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["on"]}},
-                        effect=OccupancyEffect(add_occupied=50),
-                    )
-                )
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_on_sustained",
-                        name=f"{eid} sustained occupied (>=35m) in {space_id}",
-                        space_id=space_id,
-                        priority=45,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["on"], "for_minutes": 35}},
-                        effect=OccupancyEffect(add_occupied=35),
-                    )
-                )
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_off_5m",
-                        name=f"{eid} clear >=5m in {space_id}",
-                        space_id=space_id,
-                        priority=40,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["off"], "for_minutes": 5}},
-                        effect=OccupancyEffect(add_unoccupied=60),
-                    )
-                )
-                occ_rules.append(
-                    OccupancyRule(
-                        id=f"starter_{sslug}_{eslug}_off_20m",
-                        name=f"{eid} clear >=20m in {space_id}",
-                        space_id=space_id,
-                        priority=45,
-                        source="starter",
-                        when={"entity": {"id": eid, "in": ["off"], "for_minutes": 20}},
-                        effect=OccupancyEffect(add_unoccupied=25),
-                    )
+                    OccupancyRule.from_dict(_render_template(tpl, vars_map))
                 )
 
-    # Action Decision Engine starter rules (evaluated priority descending)
-    action_rules: list[ActionRule] = [
-        ActionRule(
-            id="starter_escalate_contradiction",
-            name="Escalate high/high occupancy contradiction to AI",
-            priority=100,
-            source="starter",
-            description=(
-                "When strong occupied and unoccupied signals conflict, let the AI "
-                "agent resolve the contradiction."
-            ),
-            when={
-                "space_certainty": {
-                    "space_id": "$space",
-                    "occupied_gte": 60,
-                    "unoccupied_gte": 60,
-                }
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="escalate_ai",
-                reason="Contradictory occupied and unoccupied signals",
-            ),
-        ),
-        ActionRule(
-            id="starter_shift_unoccupied_high_certainty",
-            name="Shift to unoccupied schedule on high vacancy certainty",
-            priority=90,
-            source="starter",
-            when={
-                "all": [
-                    {
-                        "space_certainty": {
-                            "space_id": "$space",
-                            "unoccupied_gte": 85,
-                            "occupied_lte": 30,
-                        }
-                    },
-                    {
-                        "space_thermal": {
-                            "space_id": "$space",
-                            "has_unoccupied_schedule": True,
-                            "current_mode_in": ["occupied", "planned"],
-                        }
-                    },
-                ]
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="conform_schedule",
-                schedule="unoccupied",
-                reason="High unoccupied certainty",
-            ),
-        ),
-        ActionRule(
-            id="starter_restore_occupied_high_certainty",
-            name="Restore occupied schedule on high occupancy certainty",
-            priority=80,
-            source="starter",
-            when={
-                "all": [
-                    {
-                        "space_certainty": {
-                            "space_id": "$space",
-                            "occupied_gte": 70,
-                            "unoccupied_lte": 30,
-                        }
-                    },
-                    {
-                        "space_thermal": {
-                            "space_id": "$space",
-                            "current_mode_in": ["unoccupied"],
-                        }
-                    },
-                ]
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="conform_schedule",
-                schedule="occupied",
-                comfort_boost_if_below_target_f=1.5,
-                reason="High occupied certainty",
-            ),
-        ),
-        ActionRule(
-            id="starter_two_stage_arrival_boost",
-            name="Issue Stage-1 comfort boost on normally-unoccupied space arrival",
-            priority=70,
-            source="starter",
-            when={
-                "all": [
-                    {
-                        "space_certainty": {
-                            "space_id": "$space",
-                            "occupied_gte": 45,
-                            "occupied_lte": 69,
-                            "unoccupied_lte": 30,
-                        }
-                    },
-                    {
-                        "space_thermal": {
-                            "space_id": "$space",
-                            "default_mode_in": [MODE_UNOCCUPIED],
-                            "has_unoccupied_schedule": True,
-                            "current_mode_in": ["unoccupied"],
-                        }
-                    },
-                ]
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="comfort_boost",
-                reason="Medium occupancy certainty (Stage-1 arrival)",
-            ),
-        ),
-        ActionRule(
-            id="starter_hold_occupied",
-            name="Hold steady when already occupied with high certainty",
-            priority=60,
-            source="starter",
-            when={
-                "all": [
-                    {
-                        "space_certainty": {
-                            "space_id": "$space",
-                            "occupied_gte": 70,
-                            "unoccupied_lte": 30,
-                        }
-                    },
-                    {
-                        "space_thermal": {
-                            "space_id": "$space",
-                            "current_mode_in": ["occupied", "planned"],
-                        }
-                    },
-                ]
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="no_op",
-                reason="Already following occupied/planned schedule",
-            ),
-        ),
-        ActionRule(
-            id="starter_hold_unoccupied",
-            name="Hold steady when already unoccupied with high vacancy certainty",
-            priority=55,
-            source="starter",
-            when={
-                "all": [
-                    {
-                        "space_certainty": {
-                            "space_id": "$space",
-                            "unoccupied_gte": 85,
-                            "occupied_lte": 30,
-                        }
-                    },
-                    {
-                        "space_thermal": {
-                            "space_id": "$space",
-                            "current_mode_in": ["unoccupied"],
-                        }
-                    },
-                ]
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="no_op",
-                reason="Already following unoccupied schedule",
-            ),
-        ),
-        ActionRule(
-            id="starter_revert_planned_ambiguous",
-            name="Revert to planned schedule when certainty is ambiguous",
-            priority=40,
-            source="starter",
-            when={
-                "all": [
-                    {
-                        "space_certainty": {
-                            "space_id": "$space",
-                            "occupied_lte": 69,
-                            "unoccupied_lte": 84,
-                        }
-                    },
-                    {
-                        "space_thermal": {
-                            "space_id": "$space",
-                            "current_mode_in": ["occupied", "unoccupied"],
-                        }
-                    },
-                ]
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="conform_schedule",
-                schedule="planned",
-                reason="Reverting to planned schedule (gravitational center)",
-            ),
-        ),
-        ActionRule(
-            id="starter_hold_planned_ambiguous",
-            name="Hold planned schedule when certainty is ambiguous",
-            priority=30,
-            source="starter",
-            when={
-                "all": [
-                    {
-                        "space_certainty": {
-                            "space_id": "$space",
-                            "occupied_lte": 69,
-                            "unoccupied_lte": 84,
-                        }
-                    },
-                    {
-                        "space_thermal": {
-                            "space_id": "$space",
-                            "current_mode_in": ["planned"],
-                        }
-                    },
-                ]
-            },
-            then=ActionSpec(
-                spaces=["$space"],
-                action="no_op",
-                reason="Holding planned schedule",
-            ),
-        ),
-    ]
-
+    action_rules = [ActionRule.from_dict(tpl) for tpl in catalog["action_starters"]]
     return occ_rules, action_rules
+
+
+# ---------------------------------------------------------------------------
+# Optional Toolkit Template Instantiators (Not Auto-Activated)
+# ---------------------------------------------------------------------------
+
+
+def build_room_activity_rule(
+    space_id: str,
+    *,
+    area: str | None = None,
+    domain: str = "light",
+    entity_id: str | None = None,
+    above: float | None = None,
+    after: str | None = "sunset-30m",
+    before: str | None = "23:30",
+    exclude: list[str] | None = None,
+    for_minutes: int = 2,
+    priority: int = 50,
+) -> OccupancyRule:
+    """Instantiate a level-sensitive room activity rule from `optional_toolkits`."""
+    toolkits = load_rule_templates()["optional_toolkits"]
+    if area:
+        raw = _render_template(
+            toolkits["room_area_activity"],
+            {
+                "space_id": space_id,
+                "space_slug": _slug(space_id),
+                "area": area,
+                "area_slug": _slug(area),
+                "domain": domain,
+                "active_states": ["playing"] if domain == "media_player" else ["on"],
+                "after": after or "00:00",
+                "before": before or "24:00",
+                "for_minutes": for_minutes,
+                "priority": priority,
+            },
+        )
+        if exclude:
+            raw["when"]["all"][1]["area_entities"]["exclude"] = list(exclude)
+        if not (after and before):
+            raw["when"] = raw["when"]["all"][1]
+        return OccupancyRule.from_dict(raw)
+
+    if entity_id:
+        if above is not None:
+            raw = _render_template(
+                toolkits["room_power_load_activity"],
+                {
+                    "space_id": space_id,
+                    "space_slug": _slug(space_id),
+                    "entity_id": entity_id,
+                    "entity_slug": _slug(entity_id),
+                    "above": above,
+                    "for_minutes": for_minutes,
+                    "priority": priority,
+                },
+            )
+        else:
+            raw = _render_template(
+                toolkits["room_entity_activity"],
+                {
+                    "space_id": space_id,
+                    "space_slug": _slug(space_id),
+                    "entity_id": entity_id,
+                    "entity_slug": _slug(entity_id),
+                    "active_states": (
+                        ["playing"] if entity_id.startswith("media_player.") else ["on"]
+                    ),
+                    "for_minutes": for_minutes,
+                    "priority": priority,
+                },
+            )
+        if after and before:
+            raw["when"] = {
+                "all": [
+                    {"time_window": {"after": after, "before": before}},
+                    raw["when"],
+                ]
+            }
+        return OccupancyRule.from_dict(raw)
+
+    raise RuleSchemaError("build_room_activity_rule requires 'area' or 'entity_id'")
+
+
+def build_room_lights_off_leaving_rule(
+    space_id: str,
+    area: str,
+    *,
+    exclude: list[str] | None = None,
+    motion_entity_id: str | None = None,
+    for_minutes: int = 5,
+    priority: int = 50,
+) -> OccupancyRule:
+    """Instantiate a lights-off departure rule from `optional_toolkits`."""
+    tpl = load_rule_templates()["optional_toolkits"]["room_lights_off_leaving"]
+    raw = _render_template(
+        tpl,
+        {
+            "space_id": space_id,
+            "space_slug": _slug(space_id),
+            "area": area,
+            "area_slug": _slug(area),
+            "for_minutes": for_minutes,
+            "priority": priority,
+        },
+    )
+    if exclude:
+        raw["when"]["area_entities"]["exclude"] = list(exclude)
+    if motion_entity_id:
+        raw["when"] = {
+            "all": [
+                raw["when"],
+                {
+                    "entity": {
+                        "id": motion_entity_id,
+                        "in": ["off"],
+                        "for_minutes": for_minutes,
+                    }
+                },
+            ]
+        }
+    return OccupancyRule.from_dict(raw)
+
+
+def build_garage_arrival_rule(
+    space_id: str,
+    cover_entity_id: str,
+    *,
+    within_minutes: int = 5,
+    priority: int = 105,
+) -> OccupancyRule:
+    """Instantiate a pre-disarm garage arrival rule from `optional_toolkits`."""
+    tpl = load_rule_templates()["optional_toolkits"]["garage_arrival"]
+    raw = _render_template(
+        tpl,
+        {
+            "space_id": space_id,
+            "space_slug": _slug(space_id),
+            "entity_id": cover_entity_id,
+            "entity_slug": _slug(cover_entity_id),
+            "within_minutes": within_minutes,
+            "priority": priority,
+        },
+    )
+    return OccupancyRule.from_dict(raw)

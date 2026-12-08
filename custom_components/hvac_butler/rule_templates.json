@@ -1,0 +1,435 @@
+{
+  "occupancy_starters": {
+    "alarm_armed_away": [
+      {
+        "id": "starter_alarm_armed_away",
+        "name": "Alarm armed away marks all spaces unoccupied",
+        "space_id": "$space",
+        "priority": 100,
+        "source": "starter",
+        "description": "Whole-house armed_away overrides interior sensor state.",
+        "when": {
+          "alarm": { "in": "{away_states}" }
+        },
+        "effect": { "min_unoccupied": 95, "max_occupied": 5 }
+      }
+    ],
+    "alarm_arrival_bridge": [
+      {
+        "id": "starter_{space_slug}_alarm_arrival",
+        "name": "Alarm disarmed restores {space_id} baseline (15m bridge)",
+        "space_id": "{space_id}",
+        "priority": 80,
+        "source": "starter",
+        "description": "15-minute arrival bridge so stale interior sensor vacancy does not hold normally-occupied spaces back when arriving home.",
+        "when": {
+          "alarm": {
+            "changed_to": "{arrival_states}",
+            "changed_from": "{away_states}",
+            "within_minutes": 15
+          }
+        },
+        "effect": { "min_occupied": 75, "max_unoccupied": 25 }
+      }
+    ],
+    "media_player": [
+      {
+        "id": "starter_{space_slug}_{entity_slug}_active",
+        "name": "{entity_id} active indicates {space_id} occupied",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["playing"], "for_minutes": 2 }
+        },
+        "effect": { "add_occupied": 70 }
+      }
+    ],
+    "switch": [
+      {
+        "id": "starter_{space_slug}_{entity_slug}_active",
+        "name": "{entity_id} active indicates {space_id} occupied",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["on"], "for_minutes": 2 }
+        },
+        "effect": { "add_occupied": 60 }
+      }
+    ],
+    "presence_mmwave": [
+      {
+        "id": "starter_{space_slug}_{entity_slug}_on",
+        "name": "mmWave {entity_id} detects presence in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["on"], "for_minutes": 1 }
+        },
+        "effect": { "add_occupied": 85 }
+      },
+      {
+        "id": "starter_{space_slug}_{entity_slug}_off",
+        "name": "mmWave {entity_id} clear in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["off"], "for_minutes": 10 }
+        },
+        "effect": { "add_unoccupied": 85 }
+      }
+    ],
+    "motion_pir": [
+      {
+        "id": "starter_{space_slug}_{entity_slug}_motion",
+        "name": "PIR {entity_id} recent motion in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "any": [
+            { "entity": { "id": "{entity_id}", "in": ["on"] } },
+            { "entity": { "id": "{entity_id}", "changed_to": ["on"], "within_minutes": 5 } }
+          ]
+        },
+        "effect": { "add_occupied": 50 }
+      },
+      {
+        "id": "starter_{space_slug}_{entity_slug}_clear_15m",
+        "name": "PIR {entity_id} quiet 15m in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["off"], "for_minutes": 15 }
+        },
+        "effect": { "add_unoccupied": 60 }
+      },
+      {
+        "id": "starter_{space_slug}_{entity_slug}_clear_30m",
+        "name": "PIR {entity_id} quiet 30m in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 45,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["off"], "for_minutes": 30 }
+        },
+        "effect": { "add_unoccupied": 25 }
+      }
+    ],
+    "occupancy_slow": [
+      {
+        "id": "starter_{space_slug}_{entity_slug}_on_initial",
+        "name": "{entity_id} occupied in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["on"] }
+        },
+        "effect": { "add_occupied": 50 }
+      },
+      {
+        "id": "starter_{space_slug}_{entity_slug}_on_sustained",
+        "name": "{entity_id} sustained occupied (>=35m) in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 45,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["on"], "for_minutes": 35 }
+        },
+        "effect": { "add_occupied": 35 }
+      },
+      {
+        "id": "starter_{space_slug}_{entity_slug}_off_5m",
+        "name": "{entity_id} clear >=5m in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 40,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["off"], "for_minutes": 5 }
+        },
+        "effect": { "add_unoccupied": 60 }
+      },
+      {
+        "id": "starter_{space_slug}_{entity_slug}_off_20m",
+        "name": "{entity_id} clear >=20m in {space_id}",
+        "space_id": "{space_id}",
+        "priority": 45,
+        "source": "starter",
+        "when": {
+          "entity": { "id": "{entity_id}", "in": ["off"], "for_minutes": 20 }
+        },
+        "effect": { "add_unoccupied": 25 }
+      }
+    ]
+  },
+  "action_starters": [
+    {
+      "id": "starter_escalate_contradiction",
+      "name": "Escalate high/high occupancy contradiction to AI",
+      "priority": 100,
+      "source": "starter",
+      "description": "When strong occupied and unoccupied signals conflict, let the AI agent resolve the contradiction.",
+      "when": {
+        "space_certainty": { "space_id": "$space", "occupied_gte": 60, "unoccupied_gte": 60 }
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "escalate_ai",
+        "reason": "Contradictory occupied and unoccupied signals"
+      }
+    },
+    {
+      "id": "starter_escalate_active_calendar_event",
+      "name": "Escalate active calendar event without occupancy_effects to AI",
+      "priority": 95,
+      "source": "starter",
+      "description": "Defer to AI judgement during active Butler calendar events that do not carry structured occupancy_effects (e.g., Housesitter or custom setpoint instructions).",
+      "when": {
+        "calendar_event": { "active": true, "has_occupancy_effects": false }
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "escalate_ai",
+        "reason": "Active Butler calendar event requires AI judgement"
+      }
+    },
+    {
+      "id": "starter_shift_unoccupied_high_certainty",
+      "name": "Shift to unoccupied schedule on high vacancy certainty",
+      "priority": 90,
+      "source": "starter",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "unoccupied_gte": 85, "occupied_lte": 30 } },
+          { "space_thermal": { "space_id": "$space", "has_unoccupied_schedule": true, "current_mode_in": ["occupied", "planned"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "conform_schedule",
+        "schedule": "unoccupied",
+        "reason": "High unoccupied certainty"
+      }
+    },
+    {
+      "id": "starter_restore_occupied_high_certainty",
+      "name": "Restore occupied schedule on high occupancy certainty",
+      "priority": 80,
+      "source": "starter",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "occupied_gte": 70, "unoccupied_lte": 30 } },
+          { "space_thermal": { "space_id": "$space", "current_mode_in": ["unoccupied"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "conform_schedule",
+        "schedule": "occupied",
+        "comfort_boost_if_below_target_f": 1.5,
+        "reason": "High occupied certainty"
+      }
+    },
+    {
+      "id": "starter_restore_occupied_default_space",
+      "name": "Restore normally-occupied space immediately on arrival signal",
+      "priority": 75,
+      "source": "starter",
+      "description": "1-stage arrival for normally-occupied spaces: any solid occupancy signal (>=45) restores the occupied schedule without waiting.",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "occupied_gte": 45, "unoccupied_lte": 30 } },
+          { "space_thermal": { "space_id": "$space", "default_mode_in": ["occupied"], "current_mode_in": ["unoccupied"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "conform_schedule",
+        "schedule": "occupied",
+        "comfort_boost_if_below_target_f": 1.5,
+        "reason": "Arrival detected in normally-occupied space"
+      }
+    },
+    {
+      "id": "starter_two_stage_arrival_boost",
+      "name": "Issue Stage-1 comfort boost on normally-unoccupied space arrival",
+      "priority": 70,
+      "source": "starter",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "occupied_gte": 45, "occupied_lte": 69, "unoccupied_lte": 30 } },
+          { "space_thermal": { "space_id": "$space", "default_mode_in": ["unoccupied"], "has_unoccupied_schedule": true, "current_mode_in": ["unoccupied"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "comfort_boost",
+        "reason": "Medium occupancy certainty (Stage-1 arrival)"
+      }
+    },
+    {
+      "id": "starter_hold_occupied",
+      "name": "Hold steady when already occupied with high certainty",
+      "priority": 60,
+      "source": "starter",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "occupied_gte": 70, "unoccupied_lte": 30 } },
+          { "space_thermal": { "space_id": "$space", "current_mode_in": ["occupied", "planned"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "no_op",
+        "reason": "Already following occupied/planned schedule"
+      }
+    },
+    {
+      "id": "starter_hold_unoccupied",
+      "name": "Hold steady when already unoccupied with high vacancy certainty",
+      "priority": 55,
+      "source": "starter",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "unoccupied_gte": 85, "occupied_lte": 30 } },
+          { "space_thermal": { "space_id": "$space", "current_mode_in": ["unoccupied"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "no_op",
+        "reason": "Already following unoccupied schedule"
+      }
+    },
+    {
+      "id": "starter_revert_planned_ambiguous",
+      "name": "Revert to planned schedule when certainty is ambiguous",
+      "priority": 40,
+      "source": "starter",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "occupied_lte": 69, "unoccupied_lte": 84 } },
+          { "space_thermal": { "space_id": "$space", "current_mode_in": ["occupied", "unoccupied"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "conform_schedule",
+        "schedule": "planned",
+        "reason": "Reverting to planned schedule (gravitational center)"
+      }
+    },
+    {
+      "id": "starter_hold_planned_ambiguous",
+      "name": "Hold planned schedule when certainty is ambiguous",
+      "priority": 30,
+      "source": "starter",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "occupied_lte": 69, "unoccupied_lte": 84 } },
+          { "space_thermal": { "space_id": "$space", "current_mode_in": ["planned"] } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "no_op",
+        "reason": "Holding planned schedule"
+      }
+    }
+  ],
+  "optional_toolkits": {
+    "room_area_activity": {
+      "id": "toolkit_{space_slug}_{area_slug}_{domain}_activity",
+      "name": "{area} {domain} activity indicates {space_id} occupied",
+      "space_id": "{space_id}",
+      "priority": "{priority}",
+      "source": "starter",
+      "when": {
+        "all": [
+          { "time_window": { "after": "{after}", "before": "{before}" } },
+          {
+            "area_entities": {
+              "area": "{area}",
+              "domain": "{domain}",
+              "any_in": "{active_states}",
+              "for_minutes": "{for_minutes}"
+            }
+          }
+        ]
+      },
+      "effect": { "min_occupied": 85, "max_unoccupied": 15 }
+    },
+    "room_entity_activity": {
+      "id": "toolkit_{space_slug}_{entity_slug}_activity",
+      "name": "{entity_id} activity indicates {space_id} occupied",
+      "space_id": "{space_id}",
+      "priority": "{priority}",
+      "source": "starter",
+      "when": {
+        "entity": {
+          "id": "{entity_id}",
+          "in": "{active_states}",
+          "for_minutes": "{for_minutes}"
+        }
+      },
+      "effect": { "min_occupied": 85, "max_unoccupied": 15 }
+    },
+    "room_power_load_activity": {
+      "id": "toolkit_{space_slug}_{entity_slug}_activity",
+      "name": "{entity_id} load indicates {space_id} occupied",
+      "space_id": "{space_id}",
+      "priority": "{priority}",
+      "source": "starter",
+      "when": {
+        "entity": {
+          "id": "{entity_id}",
+          "above": "{above}",
+          "for_minutes": "{for_minutes}"
+        }
+      },
+      "effect": { "min_occupied": 85, "max_unoccupied": 15 }
+    },
+    "room_lights_off_leaving": {
+      "id": "toolkit_{space_slug}_{area_slug}_lights_off_leaving",
+      "name": "{area} lights off signals departure from {space_id}",
+      "space_id": "{space_id}",
+      "priority": "{priority}",
+      "source": "starter",
+      "when": {
+        "area_entities": {
+          "area": "{area}",
+          "domain": "light",
+          "all_in": ["off"],
+          "for_minutes": "{for_minutes}"
+        }
+      },
+      "effect": { "add_unoccupied": 60 }
+    },
+    "garage_arrival": {
+      "id": "toolkit_{space_slug}_{entity_slug}_arrival",
+      "name": "Garage {entity_id} opening anticipates arrival in {space_id}",
+      "space_id": "{space_id}",
+      "priority": "{priority}",
+      "source": "starter",
+      "description": "Short edge-bounded arrival head-start before a slow-polling alarm reports disarmed; automatically expires back to armed_away.",
+      "when": {
+        "all": [
+          { "alarm": { "in": ["armed_away"] } },
+          {
+            "entity": {
+              "id": "{entity_id}",
+              "changed_to": ["open", "opening"],
+              "within_minutes": "{within_minutes}"
+            }
+          }
+        ]
+      },
+      "effect": { "min_occupied": 75, "max_unoccupied": 25 }
+    }
+  }
+}

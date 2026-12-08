@@ -199,6 +199,13 @@ def lint_rule(
 
     leaves = _iter_leaves(when_pred)
     has_time_window = any(k == "time_window" for k, _ in leaves)
+    has_short_edge_bound = any(
+        k == "entity"
+        and "within_minutes" in s
+        and isinstance(s["within_minutes"], (int, float))
+        and s["within_minutes"] <= 10
+        for k, s in leaves
+    )
     uses_light_signal = False
     guards_armed_away = False
 
@@ -288,11 +295,12 @@ def lint_rule(
             and alarm_entity
             and parsed_occ.priority >= 100
             and not guards_armed_away
+            and not has_short_edge_bound
         ):
             errors.append(
                 f"OccupancyRule priority {parsed_occ.priority} >= 100 would override "
-                "the priority-100 armed_away safety rule; use priority < 100 or "
-                "explicitly guard alarm not_in ['armed_away']"
+                "the priority-100 armed_away safety rule; use priority < 100, guard "
+                "alarm not_in ['armed_away'], or bound with a short edge (within_minutes <= 10)"
             )
         if raises_occupied and uses_light_signal and not has_time_window:
             warnings.append(
