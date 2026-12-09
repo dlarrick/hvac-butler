@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -191,16 +192,54 @@ def extract_predicate_references(
                 _walk(val)
             return
         if key == "entity" and isinstance(val, dict) and val.get("id"):
-            entity_ids.add(str(val["id"]).strip())
+            entity_ids.add(str(val["id"]).strip().lower())
         elif key == "area_entities" and isinstance(val, dict):
             area = str(val.get("area") or "").strip()
             dom = str(val.get("domain") or "").strip().lower()
-            excl = tuple(sorted(str(e).strip() for e in (val.get("exclude") or [])))
+            excl = tuple(
+                sorted(str(e).strip().lower() for e in (val.get("exclude") or []))
+            )
             if area and dom:
                 area_queries.add((area, dom, excl))
 
     _walk(pred)
     return entity_ids, area_queries
+
+
+def extract_numeric_thresholds(
+    occupancy_rules: list[OccupancyRule],
+    action_rules: list[ActionRule],
+) -> dict[str, set[tuple[str, float]]]:
+    """Extract numeric (op, threshold) pairs per entity_id across enabled rules."""
+    thresholds: dict[str, set[tuple[str, float]]] = {}
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, dict) or len(node) != 1:
+            return
+        key, val = next(iter(node.items()))
+        if key in VALID_COMBINATORS:
+            if key in ("all", "any") and isinstance(val, list):
+                for child in val:
+                    _walk(child)
+            elif key == "not":
+                _walk(val)
+            return
+        if key == "entity" and isinstance(val, dict) and val.get("id"):
+            eid = str(val["id"]).strip().lower()
+            for op in ("above", "below"):
+                if op in val and val[op] is not None:
+                    try:
+                        thresholds.setdefault(eid, set()).add((op, float(val[op])))
+                    except (TypeError, ValueError):
+                        pass
+
+    for rule in occupancy_rules:
+        if rule.enabled:
+            _walk(rule.when)
+    for rule in action_rules:
+        if rule.enabled:
+            _walk(rule.when)
+    return thresholds
 
 
 def build_area_entity_map_and_watched_ids(
@@ -213,7 +252,7 @@ def build_area_entity_map_and_watched_ids(
     watched: set[str] = set()
     area_map: dict[str, dict[str, list[str]]] = {}
     if alarm_entity:
-        watched.add(alarm_entity)
+        watched.add(alarm_entity.strip().lower())
 
     all_preds = [r.when for r in occupancy_rules if r.enabled] + [
         r.when for r in action_rules if r.enabled
@@ -233,8 +272,13 @@ def build_area_entity_map_and_watched_ids(
 class RulesStore:
     """HA Store-backed persistence for active rules, pending proposals & telemetry."""
 
-    def __init__(self, hass: HomeAssistant) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        on_rules_changed: Callable[[], None] | None = None,
+    ) -> None:
         self._hass = hass
+        self._on_rules_changed = on_rules_changed
         self._store: Store[dict[str, Any]] = Store(
             hass, RULES_STORAGE_VERSION, RULES_STORAGE_KEY
         )
@@ -243,6 +287,10 @@ class RulesStore:
         self._action_rules: list[ActionRule] = []
         self._pending_proposals: list[RuleProposal] = []
         self._telemetry: dict[str, dict[str, str]] = {}
+
+    def _notify_rules_changed(self) -> None:
+        if self._on_rules_changed is not None:
+            self._on_rules_changed()
 
     @property
     def seeded(self) -> bool:
@@ -312,6 +360,7 @@ class RulesStore:
         self._action_rules = [ActionRule.from_dict(r.to_dict()) for r in action_rules]
         self._seeded = True
         await self.async_save()
+        self._notify_rules_changed()
         return True
 
     def _apply_telemetry(self, rule: OccupancyRule | ActionRule) -> None:
@@ -354,11 +403,13 @@ class RulesStore:
         self._occupancy_rules = [r for r in self._occupancy_rules if r.id != rule.id]
         self._occupancy_rules.append(rule)
         await self.async_save()
+        self._notify_rules_changed()
 
     async def async_upsert_action_rule(self, rule: ActionRule) -> None:
         self._action_rules = [r for r in self._action_rules if r.id != rule.id]
         self._action_rules.append(rule)
         await self.async_save()
+        self._notify_rules_changed()
 
     async def async_delete_rule(self, rule_id: str) -> bool:
         removed = False
@@ -375,6 +426,7 @@ class RulesStore:
         if removed:
             self._telemetry.pop(rule_id, None)
             await self.async_save()
+            self._notify_rules_changed()
         return removed
 
     async def async_approve_proposal(
@@ -389,19 +441,27 @@ class RulesStore:
         if target.operation == "delete":
             rule_id = str(target.rule.get("id") or "").strip()
             if rule_id:
-                await self.async_delete_rule(rule_id)
+                self._occupancy_rules = [
+                    r for r in self._occupancy_rules if r.id != rule_id
+                ]
+                self._action_rules = [r for r in self._action_rules if r.id != rule_id]
+                self._telemetry.pop(rule_id, None)
                 result = rule_id
         elif target.rule_kind == RULE_KIND_OCCUPANCY:
             payload = dict(target.rule)
             payload["source"] = "user_approved"
             rule = OccupancyRule.from_dict(payload)
-            await self.async_upsert_occupancy_rule(rule)
+            self._occupancy_rules = [
+                r for r in self._occupancy_rules if r.id != rule.id
+            ]
+            self._occupancy_rules.append(rule)
             result = rule
         elif target.rule_kind == RULE_KIND_ACTION:
             payload = dict(target.rule)
             payload["source"] = "user_approved"
             rule = ActionRule.from_dict(payload)
-            await self.async_upsert_action_rule(rule)
+            self._action_rules = [r for r in self._action_rules if r.id != rule.id]
+            self._action_rules.append(rule)
             result = rule
         else:
             raise RuleSchemaError(f"Unknown rule_kind: '{target.rule_kind}'")
@@ -410,6 +470,7 @@ class RulesStore:
             p for p in self._pending_proposals if p.id != proposal_id
         ]
         await self.async_save()
+        self._notify_rules_changed()
         return result
 
     async def async_reject_proposal(self, proposal_id: str) -> bool:

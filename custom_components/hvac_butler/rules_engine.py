@@ -11,6 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -23,23 +24,160 @@ RULE_KIND_OCCUPANCY = "occupancy"
 RULE_KIND_ACTION = "action"
 VALID_RULE_KINDS = frozenset({RULE_KIND_OCCUPANCY, RULE_KIND_ACTION})
 
+
+class ScheduleMode(StrEnum):
+    """Canonical schedule mode tracked per space by the Action Decision Engine."""
+
+    OCCUPIED = "occupied"
+    UNOCCUPIED = "unoccupied"
+    PLANNED = "planned"
+
+
 VALID_RULE_SOURCES = frozenset({"starter", "user_approved", "ai_proposed"})
 VALID_PROPOSAL_OPERATIONS = frozenset({"add", "update", "delete"})
 VALID_REVIEW_VERDICTS = frozenset({"approve", "revise", "skipped"})
 VALID_ACTIONS = frozenset({"conform_schedule", "comfort_boost", "no_op", "escalate_ai"})
-VALID_SCHEDULES = frozenset({"occupied", "unoccupied", "planned"})
+VALID_SCHEDULES = frozenset({m.value for m in ScheduleMode})
 VALID_COMBINATORS = frozenset({"all", "any", "not"})
-VALID_LEAF_PREDICATES = frozenset(
-    {
-        "entity",
-        "area_entities",
-        "time_window",
-        "alarm",
-        "calendar_event",
-        "space_certainty",
-        "space_thermal",
-    }
-)
+
+# Single source of truth for leaf predicate schemas (consumed by both
+# validate_predicate() and rules_linter.py to guarantee schema parity).
+LEAF_PREDICATE_SPECS: dict[str, dict[str, frozenset[str]]] = {
+    "entity": {
+        "allowed": frozenset(
+            {
+                "id",
+                "in",
+                "not_in",
+                "above",
+                "below",
+                "for_minutes",
+                "changed_to",
+                "changed_from",
+                "within_minutes",
+            }
+        ),
+        "condition_keys": frozenset(
+            {
+                "in",
+                "not_in",
+                "above",
+                "below",
+                "changed_to",
+                "changed_from",
+                "within_minutes",
+            }
+        ),
+        "numeric": frozenset({"above", "below", "for_minutes", "within_minutes"}),
+        "int": frozenset(),
+        "bool": frozenset(),
+    },
+    "area_entities": {
+        "allowed": frozenset(
+            {"area", "domain", "any_in", "all_in", "none_in", "exclude", "for_minutes"}
+        ),
+        "condition_keys": frozenset({"any_in", "all_in", "none_in"}),
+        "numeric": frozenset({"for_minutes"}),
+        "int": frozenset(),
+        "bool": frozenset(),
+    },
+    "time_window": {
+        "allowed": frozenset({"after", "before", "days"}),
+        "condition_keys": frozenset({"after", "before"}),
+        "numeric": frozenset(),
+        "int": frozenset(),
+        "bool": frozenset(),
+    },
+    "alarm": {
+        "allowed": frozenset(
+            {
+                "in",
+                "not_in",
+                "for_minutes",
+                "changed_to",
+                "changed_from",
+                "within_minutes",
+            }
+        ),
+        "condition_keys": frozenset(
+            {
+                "in",
+                "not_in",
+                "for_minutes",
+                "changed_to",
+                "changed_from",
+                "within_minutes",
+            }
+        ),
+        "numeric": frozenset({"for_minutes", "within_minutes"}),
+        "int": frozenset(),
+        "bool": frozenset(),
+    },
+    "calendar_event": {
+        "allowed": frozenset(
+            {"active", "playbook", "title_contains", "has_occupancy_effects"}
+        ),
+        "condition_keys": frozenset({"active"}),
+        "numeric": frozenset(),
+        "int": frozenset(),
+        "bool": frozenset({"active", "has_occupancy_effects"}),
+    },
+    "space_certainty": {
+        "allowed": frozenset(
+            {
+                "space_id",
+                "occupied_gte",
+                "occupied_lte",
+                "unoccupied_gte",
+                "unoccupied_lte",
+            }
+        ),
+        "condition_keys": frozenset(
+            {"occupied_gte", "occupied_lte", "unoccupied_gte", "unoccupied_lte"}
+        ),
+        "numeric": frozenset(),
+        "int": frozenset(
+            {"occupied_gte", "occupied_lte", "unoccupied_gte", "unoccupied_lte"}
+        ),
+        "bool": frozenset(),
+    },
+    "space_thermal": {
+        "allowed": frozenset(
+            {
+                "space_id",
+                "temp_below_target_gte",
+                "temp_above_target_gte",
+                "outside_temp_lte",
+                "outside_temp_gte",
+                "current_mode_in",
+                "default_mode_in",
+                "has_unoccupied_schedule",
+            }
+        ),
+        "condition_keys": frozenset(
+            {
+                "temp_below_target_gte",
+                "temp_above_target_gte",
+                "outside_temp_lte",
+                "outside_temp_gte",
+                "current_mode_in",
+                "default_mode_in",
+                "has_unoccupied_schedule",
+            }
+        ),
+        "numeric": frozenset(
+            {
+                "temp_below_target_gte",
+                "temp_above_target_gte",
+                "outside_temp_lte",
+                "outside_temp_gte",
+            }
+        ),
+        "int": frozenset(),
+        "bool": frozenset({"has_unoccupied_schedule"}),
+    },
+}
+VALID_LEAF_PREDICATES = frozenset(LEAF_PREDICATE_SPECS.keys())
 
 INVALID_ENTITY_STATES = frozenset({"unknown", "unavailable", "none", ""})
 _DAY_ALIASES: dict[str, set[str]] = {
@@ -168,6 +306,28 @@ def validate_predicate(pred: Any, depth: int = 0) -> None:
     if not isinstance(val, dict):
         raise RuleSchemaError(f"Leaf predicate '{key}' must be a dict")
 
+    spec = LEAF_PREDICATE_SPECS[key]
+    unknown_keys = set(val.keys()) - spec["allowed"]
+    if unknown_keys:
+        raise RuleSchemaError(
+            f"Unknown keys in '{key}' predicate: {sorted(unknown_keys)}"
+        )
+    if not any(k in val for k in spec["condition_keys"]):
+        raise RuleSchemaError(
+            f"Leaf predicate '{key}' must specify at least one condition key"
+        )
+    for num_k in spec["numeric"]:
+        if num_k in val and _parse_float(val[num_k]) is None:
+            raise RuleSchemaError(f"'{key}.{num_k}' must be numeric")
+    for int_k in spec["int"]:
+        if int_k in val and (
+            isinstance(val[int_k], bool) or not isinstance(val[int_k], int)
+        ):
+            raise RuleSchemaError(f"'{key}.{int_k}' must be an integer")
+    for bool_k in spec["bool"]:
+        if bool_k in val and not isinstance(val[bool_k], bool):
+            raise RuleSchemaError(f"'{key}.{bool_k}' must be a boolean")
+
     if key == "entity":
         if not isinstance(val.get("id"), str) or not val["id"].strip():
             raise RuleSchemaError("entity predicate requires non-empty 'id'")
@@ -176,19 +336,38 @@ def validate_predicate(pred: Any, depth: int = 0) -> None:
             raise RuleSchemaError("area_entities predicate requires non-empty 'area'")
         if not isinstance(val.get("domain"), str) or not val["domain"].strip():
             raise RuleSchemaError("area_entities predicate requires non-empty 'domain'")
-        if not any(k in val for k in ("any_in", "all_in", "none_in")):
+        if "exclude" in val and (
+            not isinstance(val["exclude"], list)
+            or not all(isinstance(e, str) and e.strip() for e in val["exclude"])
+        ):
             raise RuleSchemaError(
-                "area_entities predicate requires one of 'any_in', 'all_in', 'none_in'"
+                "area_entities 'exclude' must be a list of entity_id strings"
             )
     elif key == "time_window":
         if "after" not in val or "before" not in val:
             raise RuleSchemaError("time_window predicate requires 'after' and 'before'")
+        if "days" in val:
+            valid_day_tokens = set(DAYS_OF_WEEK) | set(_DAY_ALIASES.keys())
+            if not isinstance(val["days"], list) or not all(
+                isinstance(d, str) and d.strip().lower() in valid_day_tokens
+                for d in val["days"]
+            ):
+                raise RuleSchemaError(
+                    "time_window 'days' must be a list of valid day names or weekday/weekend"
+                )
         for bound in ("after", "before"):
             raw = str(val[bound]).strip()
-            if not (_CLOCK_RE.match(raw) or _SUN_EVENT_RE.match(raw)):
+            m_clock = _CLOCK_RE.match(raw)
+            if m_clock:
+                hh, mm = int(m_clock.group(1)), int(m_clock.group(2))
+                if not ((0 <= hh <= 23 and 0 <= mm <= 59) or (hh == 24 and mm == 0)):
+                    raise RuleSchemaError(
+                        f"Out-of-range time_window '{bound}' clock value: '{raw}'"
+                    )
+            elif not _SUN_EVENT_RE.match(raw):
                 raise RuleSchemaError(f"Invalid time_window '{bound}' value: '{raw}'")
     elif key == "calendar_event":
-        if "active" not in val or not isinstance(val["active"], bool):
+        if "active" not in val:
             raise RuleSchemaError("calendar_event predicate requires boolean 'active'")
     elif key in ("space_certainty", "space_thermal") and (
         not isinstance(val.get("space_id"), str) or not val["space_id"].strip()
@@ -254,7 +433,7 @@ class OccupancyEffect:
                 raise RuleSchemaError(f"Effect '{name}' must be in [{low}, {high}]")
             return val
 
-        return cls(
+        eff = cls(
             add_occupied=_check_int("add_occupied", -100, 100) or 0,
             add_unoccupied=_check_int("add_unoccupied", -100, 100) or 0,
             min_occupied=_check_int("min_occupied", 0, 100),
@@ -262,6 +441,11 @@ class OccupancyEffect:
             min_unoccupied=_check_int("min_unoccupied", 0, 100),
             max_unoccupied=_check_int("max_unoccupied", 0, 100),
         )
+        if not eff.to_dict():
+            raise RuleSchemaError(
+                "OccupancyRule 'effect' must specify at least one non-zero adjustment or bound"
+            )
+        return eff
 
 
 @dataclass(slots=True)
@@ -478,7 +662,7 @@ class ActionRule:
 
 @dataclass(slots=True)
 class EntitySnapshot:
-    """Point-in-time state and recency metadata for a single HA entity."""
+    """Point-in-time state and rolling recent-transition metadata for an HA entity."""
 
     entity_id: str
     state: str
@@ -487,6 +671,10 @@ class EntitySnapshot:
     last_changed_from: str | None = None
     changed_minutes_ago: float | None = None
     numeric_value: float | None = None
+    # Rolling history of recent transitions: (from_state, to_state, minutes_ago)
+    recent_transitions: tuple[tuple[str, str, float], ...] = ()
+    # Continuous minutes spent satisfying numeric thresholds: {("above"|"below", thresh): minutes}
+    threshold_for_minutes: dict[tuple[str, float], float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.numeric_value is None:
@@ -533,7 +721,7 @@ class SpaceThermalSnapshot:
     current_temp_f: float | None = None
     target_heat_f: float | None = None
     target_cool_f: float | None = None
-    current_mode: str = "planned"  # "occupied" | "unoccupied" | "planned"
+    current_mode: str = ScheduleMode.PLANNED
     default_mode: str = MODE_OCCUPIED
     has_unoccupied_schedule: bool = False
     schedule_block_key: str = ""
@@ -657,7 +845,14 @@ def _resolve_time_anchor(raw: str, ctx: EvaluationContext) -> datetime | None:
                 timedelta(hours=amount) if unit == "h" else timedelta(minutes=amount)
             )
             resolved = resolved + delta if sign == "+" else resolved - delta
-        return resolved
+        # Normalize time-of-day back onto ctx.now's calendar date so sun offsets
+        # crossing midnight (e.g., sunset+4h = 00:30) trigger wrap-around cleanly.
+        return ctx.now.replace(
+            hour=resolved.hour,
+            minute=resolved.minute,
+            second=resolved.second,
+            microsecond=0,
+        )
     return None
 
 
@@ -679,8 +874,8 @@ def _eval_entity_snapshot(snap: EntitySnapshot | None, spec: dict[str, Any]) -> 
         allowed = _normalize_str_list(spec["in"])
         if state_low not in allowed:
             return False
-    elif is_invalid and any(k in spec for k in ("not_in", "above", "below")):
-        # Fail closed on unavailable/unknown sensors for negations and thresholds
+    elif is_invalid:
+        # Fail closed on unavailable/unknown sensors unless explicitly matched via 'in'
         return False
 
     if "not_in" in spec:
@@ -688,40 +883,83 @@ def _eval_entity_snapshot(snap: EntitySnapshot | None, spec: dict[str, Any]) -> 
         if state_low in disallowed:
             return False
 
+    above_thresh: float | None = None
     if "above" in spec:
-        thresh = _parse_float(spec["above"])
-        if thresh is None or snap.numeric_value is None or snap.numeric_value <= thresh:
+        above_thresh = _parse_float(spec["above"])
+        if (
+            above_thresh is None
+            or snap.numeric_value is None
+            or snap.numeric_value <= above_thresh
+        ):
             return False
 
+    below_thresh: float | None = None
     if "below" in spec:
-        thresh = _parse_float(spec["below"])
-        if thresh is None or snap.numeric_value is None or snap.numeric_value >= thresh:
+        below_thresh = _parse_float(spec["below"])
+        if (
+            below_thresh is None
+            or snap.numeric_value is None
+            or snap.numeric_value >= below_thresh
+        ):
             return False
 
     if "for_minutes" in spec:
         req_min = _parse_float(spec["for_minutes"])
-        if req_min is None or snap.for_minutes < req_min:
+        if req_min is None:
             return False
-
-    if "changed_to" in spec:
-        targets = _normalize_str_list(spec["changed_to"])
-        actual = (snap.last_changed_to or "").lower()
-        if actual not in targets:
-            return False
-
-    if "changed_from" in spec:
-        sources = _normalize_str_list(spec["changed_from"])
-        actual = (snap.last_changed_from or "").lower()
-        if actual not in sources:
-            return False
-
-    if "within_minutes" in spec:
-        max_min = _parse_float(spec["within_minutes"])
+        # For numeric threshold rules, prefer continuous threshold duration so minor
+        # sensor wobble (e.g. 110.2W -> 111.5W) never resets for_minutes.
+        effective_for = snap.for_minutes
         if (
-            max_min is None
-            or snap.changed_minutes_ago is None
-            or snap.changed_minutes_ago > max_min
+            above_thresh is not None
+            and ("above", above_thresh) in snap.threshold_for_minutes
         ):
+            effective_for = snap.threshold_for_minutes[("above", above_thresh)]
+        elif (
+            below_thresh is not None
+            and ("below", below_thresh) in snap.threshold_for_minutes
+        ):
+            effective_for = snap.threshold_for_minutes[("below", below_thresh)]
+        if effective_for < req_min:
+            return False
+
+    if any(k in spec for k in ("changed_to", "changed_from", "within_minutes")):
+        targets = (
+            _normalize_str_list(spec["changed_to"]) if "changed_to" in spec else None
+        )
+        sources = (
+            _normalize_str_list(spec["changed_from"])
+            if "changed_from" in spec
+            else None
+        )
+        max_min = (
+            _parse_float(spec["within_minutes"]) if "within_minutes" in spec else None
+        )
+        if "within_minutes" in spec and max_min is None:
+            return False
+
+        candidates: list[tuple[str, str, float | None]] = (
+            [(f.lower(), t.lower(), mins) for f, t, mins in snap.recent_transitions]
+            if snap.recent_transitions
+            else [
+                (
+                    (snap.last_changed_from or "").lower(),
+                    (snap.last_changed_to or "").lower(),
+                    snap.changed_minutes_ago,
+                )
+            ]
+        )
+
+        def _matches_transition(from_s: str, to_s: str, mins_ago: float | None) -> bool:
+            if targets is not None and to_s not in targets:
+                return False
+            if sources is not None and from_s not in sources:
+                return False
+            return not (
+                max_min is not None and (mins_ago is None or mins_ago > max_min)
+            )
+
+        if not any(_matches_transition(f, t, m) for f, t, m in candidates):
             return False
 
     return True
@@ -789,6 +1027,25 @@ def _eval_time_window(spec: dict[str, Any], ctx: EvaluationContext) -> bool:
         {"after": "sunset-30m", "before": "23:30"}
         {"after": "22:00", "before": "06:00", "days": ["weekday"]}
     """
+    after_dt = _resolve_time_anchor(str(spec["after"]), ctx)
+    before_dt = _resolve_time_anchor(str(spec["before"]), ctx)
+    if after_dt is None or before_dt is None:
+        return False
+
+    now = ctx.now
+    if after_dt <= before_dt:
+        if not (after_dt <= now < before_dt):
+            return False
+        effective_weekday = now.weekday()
+    else:
+        # Midnight wrap-around (e.g., 22:00 -> 06:00): post-midnight belongs to previous day
+        if now >= after_dt:
+            effective_weekday = now.weekday()
+        elif now < before_dt:
+            effective_weekday = (now.weekday() - 1) % 7
+        else:
+            return False
+
     if spec.get("days"):
         allowed_days: set[str] = set()
         for d in spec["days"]:
@@ -797,20 +1054,10 @@ def _eval_time_window(spec: dict[str, Any], ctx: EvaluationContext) -> bool:
                 allowed_days.update(_DAY_ALIASES[key])
             else:
                 allowed_days.add(key)
-        today_name = DAYS_OF_WEEK[ctx.now.weekday()]
-        if today_name not in allowed_days:
+        if DAYS_OF_WEEK[effective_weekday] not in allowed_days:
             return False
 
-    after_dt = _resolve_time_anchor(str(spec["after"]), ctx)
-    before_dt = _resolve_time_anchor(str(spec["before"]), ctx)
-    if after_dt is None or before_dt is None:
-        return False
-
-    now = ctx.now
-    if after_dt <= before_dt:
-        return after_dt <= now < before_dt
-    # Midnight wrap-around (e.g., 22:00 -> 06:00)
-    return now >= after_dt or now < before_dt
+    return True
 
 
 def _eval_calendar_event(
@@ -868,7 +1115,7 @@ def _eval_space_certainty(
     if certainties is None:
         return False
     target_space = str(spec["space_id"])
-    if target_space == "$space":
+    if target_space in ("$space", "*"):
         if not current_space_id:
             return False
         target_space = current_space_id
@@ -899,7 +1146,7 @@ def _eval_space_thermal(
         {"space_id": "$space", "current_mode_in": ["unoccupied"], "temp_below_target_gte": 1.5}
     """
     target_space = str(spec["space_id"])
-    if target_space == "$space":
+    if target_space in ("$space", "*"):
         if not current_space_id:
             return False
         target_space = current_space_id
@@ -1001,7 +1248,9 @@ def evaluate_predicate(
         )
 
     if key == "entity":
-        return _eval_entity_snapshot(ctx.entities.get(val["id"]), val)
+        eid = str(val["id"]).strip()
+        snap = ctx.entities.get(eid) or ctx.entities.get(eid.lower())
+        return _eval_entity_snapshot(snap, val)
     if key == "area_entities":
         return _eval_area_entities(val, ctx)
     if key == "time_window":
@@ -1124,7 +1373,11 @@ def evaluate_actions(
     for space_id in ctx.spaces:
         matched_decision: SpaceActionDecision | None = None
         for rule in enabled_rules:
-            targets_space = "$space" in rule.then.spaces or space_id in rule.then.spaces
+            targets_space = (
+                "$space" in rule.then.spaces
+                or "*" in rule.then.spaces
+                or space_id in rule.then.spaces
+            )
             if not targets_space:
                 continue
             if not evaluate_predicate(
@@ -1352,9 +1605,9 @@ def _render_template(node: Any, variables: dict[str, Any]) -> Any:
             val = variables[exact.group(1)]
             return list(val) if isinstance(val, list) else val
         return _INLINE_PLACEHOLDER_RE.sub(
-            lambda m: str(variables[m.group(1)])
-            if m.group(1) in variables
-            else m.group(0),
+            lambda m: (
+                str(variables[m.group(1)]) if m.group(1) in variables else m.group(0)
+            ),
             node,
         )
     if isinstance(node, list):
@@ -1371,7 +1624,7 @@ def _slug(text: str) -> str:
 def build_starter_rules(
     spaces_config: dict[str, dict[str, Any]],
     alarm_entity: str | None = None,
-    sensor_kinds: dict[str, str] | None = None,
+    sensor_kinds: dict[str, str | None] | None = None,
     *,
     alarm_supported_states: set[str] | None = None,
     person_entities: list[str] | None = None,
@@ -1452,7 +1705,7 @@ def build_starter_rules(
                             "source": "starter",
                             "description": (
                                 "15-minute arrival bridge when any household member "
-                                "transitions from not_home to home."
+                                "arrives home (from not_home or any named HA Zone)."
                             ),
                             "when": {
                                 "any": [
@@ -1460,7 +1713,6 @@ def build_starter_rules(
                                         "entity": {
                                             "id": pid,
                                             "changed_to": ["home"],
-                                            "changed_from": ["not_home"],
                                             "within_minutes": 15,
                                         }
                                     }
@@ -1479,10 +1731,18 @@ def build_starter_rules(
             if domain == "light":
                 continue
 
-            default_kind = (
-                domain if domain in ("media_player", "switch") else "occupancy_slow"
-            )
-            kind = kinds.get(eid, default_kind)
+            if eid in kinds:
+                kind = kinds[eid]
+                if not kind:
+                    continue
+            else:
+                if domain == "binary_sensor":
+                    kind = "occupancy_slow"
+                elif domain in ("media_player", "switch"):
+                    kind = domain
+                else:
+                    continue
+
             if kind == "supplemental":
                 kind = "media_player" if domain == "media_player" else "switch"
 
@@ -1498,7 +1758,20 @@ def build_starter_rules(
                     OccupancyRule.from_dict(_render_template(tpl, vars_map))
                 )
 
-    action_rules = [ActionRule.from_dict(tpl) for tpl in catalog["action_starters"]]
+    action_rules: list[ActionRule] = []
+    for tpl in catalog["action_starters"]:
+        raw_act = json.loads(json.dumps(tpl))
+        if (
+            alarm_entity
+            and raw_act.get("id") == "starter_escalate_active_calendar_event"
+        ):
+            raw_act["when"] = {
+                "all": [
+                    raw_act["when"],
+                    {"not": {"alarm": {"in": away_states}}},
+                ]
+            }
+        action_rules.append(ActionRule.from_dict(raw_act))
     return occ_rules, action_rules
 
 
@@ -1540,7 +1813,7 @@ def build_room_activity_rule(
         )
         if exclude:
             raw["when"]["all"][1]["area_entities"]["exclude"] = list(exclude)
-        if not (after and before):
+        if not (after or before):
             raw["when"] = raw["when"]["all"][1]
         return OccupancyRule.from_dict(raw)
 
@@ -1573,10 +1846,15 @@ def build_room_activity_rule(
                     "priority": priority,
                 },
             )
-        if after and before:
+        if after or before:
             raw["when"] = {
                 "all": [
-                    {"time_window": {"after": after, "before": before}},
+                    {
+                        "time_window": {
+                            "after": after or "00:00",
+                            "before": before or "24:00",
+                        }
+                    },
                     raw["when"],
                 ]
             }

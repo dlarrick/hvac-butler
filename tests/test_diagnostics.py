@@ -21,14 +21,17 @@ from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
 from custom_components.hvac_butler.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.hvac_butler.presence import SpacePresenceConfig
+from custom_components.hvac_butler.rules_engine import (
+    SpaceCertainty,
+    build_starter_rules,
+)
 
 
 @pytest.mark.asyncio
 async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calendars(
     hass: HomeAssistant,
 ) -> None:
-    """Diagnostics export returns sanitized config, live occupancy, notebook, calendars & journal."""
+    """Diagnostics export returns sanitized config, live rules/occupancy, notebook, calendars & journal."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="HVAC Butler",
@@ -59,16 +62,24 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
     await coordinator.calendar_store.async_load()
     await coordinator.notebook_store.async_load()
     await coordinator.external_calendars.async_load()
-    coordinator.occupancy_tracker.configure(
-        [
-            SpacePresenceConfig(
-                space_id="first_floor",
-                sensors=["binary_sensor.kitchen"],
-                default_mode=MODE_OCCUPIED,
-                has_unoccupied_schedule=True,
-            )
-        ]
+    await coordinator.rules_store.async_load()
+
+    starter_occ, starter_act = build_starter_rules(
+        {
+            "first_floor": {
+                "default_mode": MODE_OCCUPIED,
+                "presence_sensors": ["binary_sensor.kitchen"],
+            }
+        }
     )
+    await coordinator.rules_store.async_seed_starter_rules(starter_occ, starter_act)
+    coordinator._last_certainties["first_floor"] = SpaceCertainty(
+        space_id="first_floor",
+        occupied=0,
+        unoccupied=85,
+        matched_rules=["starter_first_floor_binary_sensor_kitchen_off_20m"],
+    )
+
     await coordinator.journal.async_append(
         {
             "timestamp": "2026-12-02T12:00:00-05:00",
@@ -84,11 +95,13 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
     assert diag["runtime"]["loaded"] is True
-    assert diag["occupancy"]["first_floor"]["occupancy_state"] == "unoccupied"
+    assert diag["occupancy"]["first_floor"]["certainty"]["unoccupied"] == 85
     assert (
         diag["occupancy"]["first_floor"]["sensors"]["binary_sensor.kitchen"]["profile"]
         == "occupancy_slow"
     )
+    assert len(diag["rules"]["occupancy_rules"]) == len(starter_occ)
+    assert len(diag["rules"]["action_rules"]) == len(starter_act)
     assert len(diag["recent_journal"]) == 1
     assert "raw_response" not in diag["recent_journal"][0]
     assert "notebook" in diag

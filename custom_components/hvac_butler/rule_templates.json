@@ -21,13 +21,22 @@
         "space_id": "{space_id}",
         "priority": 80,
         "source": "starter",
-        "description": "15-minute arrival bridge so stale interior sensor vacancy does not hold normally-occupied spaces back when arriving home.",
+        "description": "15-minute arrival bridge so stale interior sensor vacancy does not hold normally-occupied spaces back when arriving home (supports both direct and pending entry-delay panels).",
         "when": {
-          "alarm": {
-            "changed_to": "{arrival_states}",
-            "changed_from": "{away_states}",
-            "within_minutes": 15
-          }
+          "all": [
+            {
+              "alarm": {
+                "changed_to": "{arrival_states}",
+                "within_minutes": 15
+              }
+            },
+            {
+              "alarm": {
+                "changed_from": "{away_states}",
+                "within_minutes": 20
+              }
+            }
+          ]
         },
         "effect": { "min_occupied": 75, "max_unoccupied": 25 }
       }
@@ -42,7 +51,7 @@
         "when": {
           "entity": { "id": "{entity_id}", "in": ["playing"], "for_minutes": 2 }
         },
-        "effect": { "add_occupied": 70 }
+        "effect": { "add_occupied": 70, "max_unoccupied": 25 }
       }
     ],
     "switch": [
@@ -55,7 +64,7 @@
         "when": {
           "entity": { "id": "{entity_id}", "in": ["on"], "for_minutes": 2 }
         },
-        "effect": { "add_occupied": 60 }
+        "effect": { "add_occupied": 60, "max_unoccupied": 25 }
       }
     ],
     "presence_mmwave": [
@@ -217,6 +226,24 @@
       }
     },
     {
+      "id": "starter_hold_single_schedule_unoccupied",
+      "name": "Hold steady on single-schedule space when vacancy is high",
+      "priority": 88,
+      "source": "starter",
+      "description": "Spaces without an unoccupied_schedule stay on their planned schedule during armed_away or vacancy.",
+      "when": {
+        "all": [
+          { "space_certainty": { "space_id": "$space", "unoccupied_gte": 85, "occupied_lte": 30 } },
+          { "space_thermal": { "space_id": "$space", "has_unoccupied_schedule": false } }
+        ]
+      },
+      "then": {
+        "spaces": ["$space"],
+        "action": "no_op",
+        "reason": "Single-schedule space (no unoccupied schedule configured)"
+      }
+    },
+    {
       "id": "starter_restore_occupied_high_certainty",
       "name": "Restore occupied schedule on high occupancy certainty",
       "priority": 80,
@@ -224,7 +251,12 @@
       "when": {
         "all": [
           { "space_certainty": { "space_id": "$space", "occupied_gte": 70, "unoccupied_lte": 30 } },
-          { "space_thermal": { "space_id": "$space", "current_mode_in": ["unoccupied"] } }
+          {
+            "any": [
+              { "space_thermal": { "space_id": "$space", "current_mode_in": ["unoccupied"] } },
+              { "space_thermal": { "space_id": "$space", "current_mode_in": ["planned"], "default_mode_in": ["unoccupied"] } }
+            ]
+          }
         ]
       },
       "then": {
@@ -263,7 +295,7 @@
       "when": {
         "all": [
           { "space_certainty": { "space_id": "$space", "occupied_gte": 45, "occupied_lte": 69, "unoccupied_lte": 30 } },
-          { "space_thermal": { "space_id": "$space", "default_mode_in": ["unoccupied"], "has_unoccupied_schedule": true, "current_mode_in": ["unoccupied"] } }
+          { "space_thermal": { "space_id": "$space", "default_mode_in": ["unoccupied"], "has_unoccupied_schedule": true, "current_mode_in": ["unoccupied", "planned"] } }
         ]
       },
       "then": {
@@ -278,9 +310,24 @@
       "priority": 60,
       "source": "starter",
       "when": {
-        "all": [
-          { "space_certainty": { "space_id": "$space", "occupied_gte": 70, "unoccupied_lte": 30 } },
-          { "space_thermal": { "space_id": "$space", "current_mode_in": ["occupied", "planned"] } }
+        "any": [
+          {
+            "all": [
+              { "space_certainty": { "space_id": "$space", "occupied_gte": 70, "unoccupied_lte": 30 } },
+              {
+                "any": [
+                  { "space_thermal": { "space_id": "$space", "current_mode_in": ["occupied"] } },
+                  { "space_thermal": { "space_id": "$space", "current_mode_in": ["planned"], "default_mode_in": ["occupied"] } }
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              { "space_certainty": { "space_id": "$space", "occupied_gte": 45, "unoccupied_lte": 30 } },
+              { "space_thermal": { "space_id": "$space", "default_mode_in": ["occupied"], "current_mode_in": ["occupied", "planned"] } }
+            ]
+          }
         ]
       },
       "then": {

@@ -6,11 +6,17 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from collections import deque
+from collections.abc import Callable, Coroutine
+from datetime import date, datetime, timedelta
 from typing import Any
 
+from homeassistant.components.alarm_control_panel import AlarmControlPanelState
+from homeassistant.const import SUN_EVENT_SUNRISE, SUN_EVENT_SUNSET
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.area_registry import EVENT_AREA_REGISTRY_UPDATED
+from homeassistant.helpers.device_registry import EVENT_DEVICE_REGISTRY_UPDATED
+from homeassistant.helpers.entity_registry import EVENT_ENTITY_REGISTRY_UPDATED
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_point_in_time,
@@ -18,12 +24,14 @@ from homeassistant.helpers.event import (
     async_track_time_change,
     async_track_time_interval,
 )
+from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
 from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
     BUTLER_PRESET_NAME,
+    COMFORT_BOOST_THROTTLE_PERIOD,
     CONF_AI_TASK_ENTITY,
     CONF_ALARM_ENTITY,
     CONF_BUTLER_SCHEDULE,
@@ -55,6 +63,9 @@ from .const import (
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
     NIGHTLY_PLAN_MINUTE,
+    RULES_TICK_INTERVAL,
+    STATE_CHANGE_COALESCE_PERIOD,
+    UNAVAILABLE_GRACE_PERIOD,
 )
 from .external_calendars import (
     ExternalCalendarStore,
@@ -74,12 +85,6 @@ from .heuristics import (
 )
 from .journal import HvacButlerJournal
 from .notebook_store import HOUSE_SCOPE, PLAYBOOK_SCOPE, ButlerNotebookStore
-from .presence import (
-    OccupancyState,
-    OccupancyTracker,
-    OccupancyTransition,
-    SpacePresenceConfig,
-)
 from .prompts import (
     IntradayPlanContext,
     NightlyPlanContext,
@@ -91,12 +96,38 @@ from .prompts import (
     build_nightly_prompt,
     summarize_forecast,
 )
+from .rules_engine import (
+    INVALID_ENTITY_STATES,
+    CalendarEventSnapshot,
+    EntitySnapshot,
+    EvaluationContext,
+    LastAISnapshot,
+    OccupancyEffect,
+    RuleSchemaError,
+    ScheduleMode,
+    SpaceCertainty,
+    SpaceThermalSnapshot,
+    build_ai_snapshot,
+    build_starter_rules,
+    evaluate_actions,
+    evaluate_occupancy,
+    load_rule_templates,
+    should_escalate_ai,
+)
+from .rules_linter import get_supported_alarm_states
+from .rules_store import (
+    RulesStore,
+    build_area_entity_map_and_watched_ids,
+    extract_numeric_thresholds,
+    extract_predicate_references,
+)
 from .schedule_store import (
     async_ensure_butler_schedule,
     async_read_schedule,
     async_write_butler_schedule,
 )
 from .schedule_utils import (
+    ScheduleBlock,
     build_butler_week_payload,
     merge_intraday_blocks,
     minutes_to_time_str,
@@ -106,9 +137,17 @@ from .schedule_utils import (
 
 _LOGGER = logging.getLogger(__name__)
 
-_ALARM_TRIGGER_STATES = frozenset({"armed_away", "disarmed", "armed_home"})
-_INVALID_PRIOR_STATES = frozenset({"unknown", "unavailable", "none", ""})
 AI_RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 15.0)
+_TRANSITION_RETENTION = timedelta(minutes=60)
+_FAILED_ESCALATION_TTL = timedelta(minutes=60)
+_PLAN_MAX_AGE = timedelta(hours=30)
+_REGISTRY_REFRESH_DEBOUNCE_SECONDS = 1.5
+_AWAY_ALARM_STATES = frozenset(
+    {
+        AlarmControlPanelState.ARMED_AWAY.value,
+        AlarmControlPanelState.ARMED_VACATION.value,
+    }
+)
 
 
 async def async_unregister_fusion_presets(
@@ -203,16 +242,35 @@ class HvacButlerCoordinator:
         self.butler_schedules: dict[str, str] = {}
         self._registered_fusion_climates: list[str] = []
 
-        # Listeners, occupancy tracker, cooldowns, and observer callbacks
+        # Listeners, rules engine state, throttles, and observer callbacks
+        self._unloaded: bool = False
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._unsub_listeners: list[Callable[[], None]] = []
-        self._deferred_cancels: dict[str, Callable[[], None]] = {}
+        self._rule_unsub: list[Callable[[], None]] = []
         self._last_intraday_by_space: dict[str, datetime] = {}
-        self._brief_promoted_by_space: dict[str, bool] = {}
+        self._last_comfort_boost_by_space: dict[str, datetime] = {}
         self._entity_listeners: list[Callable[[], None]] = []
         self._calendar_boundary_cancel: Callable[[], None] | None = None
-        self.occupancy_tracker = OccupancyTracker(
-            hass, self._handle_occupancy_transition
+        self._registry_refresh_cancel: Callable[[], None] | None = None
+        self._coalesce_eval_cancel: Callable[[], None] | None = None
+        self._coalesce_pending_trigger: str = ""
+        self.rules_store = RulesStore(
+            hass, on_rules_changed=self.refresh_rule_subscriptions
         )
+        self._area_entity_map: dict[str, dict[str, list[str]]] = {}
+        self._watched_entity_ids: set[str] = set()
+        self._numeric_thresholds: dict[str, set[tuple[str, float]]] = {}
+        self._threshold_entered_utc: dict[tuple[str, str, float], datetime] = {}
+        self._entity_transitions: dict[str, deque[tuple[str, str, datetime]]] = {}
+        self._last_valid_state: dict[str, str] = {}
+        self._entity_unavailable_since_utc: dict[str, datetime] = {}
+        self._last_certainties: dict[str, SpaceCertainty] = {}
+        self._last_ai_snapshot: LastAISnapshot | None = None
+        self._pending_failed_escalation: dict[str, Any] | None = None
+        self._space_current_mode: dict[str, ScheduleMode] = {}
+        self._space_mode_day: dict[str, date] = {}
+        self._rules_eval_lock = asyncio.Lock()
+        self._schedule_write_lock = asyncio.Lock()
         self.journal = HvacButlerJournal(hass)
         self.calendar_store = ButlerCalendarStore(hass)
         self.notebook_store = ButlerNotebookStore(hass)
@@ -290,41 +348,81 @@ class HvacButlerCoordinator:
         """Public helper for entity platforms to broadcast coordinator state updates."""
         self._notify_entities()
 
-    def reschedule_calendar_boundary(self) -> None:
-        """Schedule a single point-in-time trigger for the next timed calendar event boundary."""
+    def _spawn_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
+        """Spawn a tracked background task unless the coordinator is unloaded."""
+        if self._unloaded:
+            coro.close()
+            return None
+        task = self.hass.async_create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    def _get_space_mode(self, space_id: str, today: date) -> ScheduleMode:
+        """Return tracked ScheduleMode for `space_id`, resetting to PLANNED on midnight rollover."""
+        saved_day = self._space_mode_day.get(space_id)
+        if saved_day is not None and saved_day != today:
+            self._space_current_mode[space_id] = ScheduleMode.PLANNED
+            self._space_mode_day[space_id] = today
+        return self._space_current_mode.get(space_id, ScheduleMode.PLANNED)
+
+    def _set_space_mode(self, space_id: str, mode: ScheduleMode, today: date) -> None:
+        self._space_current_mode[space_id] = mode
+        self._space_mode_day[space_id] = today
+
+    def _get_valid_latest_plan_spaces(self, now_utc: datetime) -> dict[str, Any]:
+        """Return latest nightly plan's spaces dict only if within active planning horizon."""
+        latest_plan = self.journal.get_latest_plan()
+        if not isinstance(latest_plan, dict):
+            return {}
+        raw_ts = latest_plan.get("timestamp")
+        if isinstance(raw_ts, str) and raw_ts:
+            parsed_ts = dt_util.parse_datetime(raw_ts)
+            if (
+                parsed_ts is not None
+                and (now_utc - dt_util.as_utc(parsed_ts)) > _PLAN_MAX_AGE
+            ):
+                return {}
+        spaces = latest_plan.get("spaces")
+        return spaces if isinstance(spaces, dict) else {}
+
+    def reschedule_calendar_boundary(self, *, after: datetime | None = None) -> None:
+        """Schedule a single point-in-time trigger for the next calendar event boundary."""
         if self._calendar_boundary_cancel is not None:
             self._calendar_boundary_cancel()
             self._calendar_boundary_cancel = None
 
-        nxt = self.calendar_store.get_next_boundary(dt_util.now())
+        nxt = self.calendar_store.get_next_boundaries(after or dt_util.utcnow())
         if nxt is None:
             return
-        boundary_dt, phase, ev = nxt
+        boundary_utc, boundary_items = nxt
 
         @callback
         def _on_boundary(
-            _now: datetime, _ev: ButlerCalendarEvent = ev, _phase: str = phase
+            _now: datetime,
+            _bdt_utc: datetime = boundary_utc,
+            _items: list[tuple[str, ButlerCalendarEvent]] = boundary_items,
         ) -> None:
             self._calendar_boundary_cancel = None
-            trigger = {
-                "type": "calendar_event",
-                "phase": _phase,
-                "summary": _ev.summary,
-                "event_uid": _ev.uid,
-            }
-            target_spaces = list(_ev.spaces) if _ev.spaces else None
-            self.hass.async_create_task(
-                self.async_run_intraday_revision(
-                    trigger_event=trigger,
+            eval_utc = max(dt_util.utcnow(), _bdt_utc)
+            eval_local = dt_util.as_local(eval_utc)
+            if any(not ev.spaces for _ph, ev in _items):
+                target_spaces: list[str] | None = None
+            else:
+                target_spaces = sorted({sid for _ph, ev in _items for sid in ev.spaces})
+            label = ",".join(f"{ph}:{ev.uid}" for ph, ev in _items)
+            self._spawn_task(
+                self.async_evaluate_rules(
+                    trigger_event=f"calendar_boundary:{label}",
                     target_space_ids=target_spaces,
-                    bypass_cooldown=True,
+                    now_override=eval_local,
                 )
             )
-            self.reschedule_calendar_boundary()
+            self.reschedule_calendar_boundary(after=eval_utc)
             self._notify_entities()
 
         self._calendar_boundary_cancel = async_track_point_in_time(
-            self.hass, _on_boundary, boundary_dt
+            self.hass, _on_boundary, boundary_utc
         )
 
     def _get_location_context(self) -> dict[str, Any]:
@@ -896,6 +994,7 @@ class HvacButlerCoordinator:
                     all_day=moved_ev.all_day,
                     spaces=list(b_ev.spaces),
                     playbook=b_ev.playbook,
+                    occupancy_effects=dict(b_ev.occupancy_effects),
                     source_calendar=moved_ev.calendar_entity_id,
                     source_event_key=moved_ev.event_key,
                     now=now_local,
@@ -1144,13 +1243,27 @@ class HvacButlerCoordinator:
         await self.calendar_store.async_load()
         await self.notebook_store.async_load()
         await self.external_calendars.async_load()
+        await self.rules_store.async_load()
         self.reschedule_calendar_boundary()
         # 1. Ensure native schedule.<space>_butler exists for each configured space
+        spaces_cfg_map: dict[str, dict[str, Any]] = {}
+        sensor_kinds: dict[str, str | None] = {}
         for space_conf in self.spaces:
             climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
             if not climate_eid:
                 continue
             space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
+            self._space_current_mode.setdefault(space_id, ScheduleMode.PLANNED)
+            sensors = [
+                str(s) for s in (space_conf.get(CONF_PRESENCE_SENSORS) or []) if s
+            ]
+            spaces_cfg_map[space_id] = {
+                "default_mode": space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
+                "presence_sensors": sensors,
+            }
+            for eid in sensors:
+                sensor_kinds[eid] = self._classify_sensor_kind(eid)
+
             explicit_sched = space_conf.get(CONF_BUTLER_SCHEDULE)
             butler_eid = explicit_sched or await async_ensure_butler_schedule(
                 self.hass, space_id, space_name
@@ -1173,7 +1286,22 @@ class HvacButlerCoordinator:
                     )
                     self._registered_fusion_climates.append(climate_eid)
 
-        # 2. Schedule nightly macro-planner at 21:00 local time
+        # 2. Pre-warm rule templates on executor & seed starter rules once on initial setup
+        await self.hass.async_add_executor_job(load_rule_templates)
+        alarm_eid = self.config.get(CONF_ALARM_ENTITY)
+        if not self.rules_store.seeded and spaces_cfg_map:
+            supported_alarm = (
+                get_supported_alarm_states(self.hass, alarm_eid) if alarm_eid else None
+            )
+            starter_occ, starter_act = build_starter_rules(
+                spaces_cfg_map,
+                alarm_entity=alarm_eid,
+                sensor_kinds=sensor_kinds,
+                alarm_supported_states=supported_alarm,
+            )
+            await self.rules_store.async_seed_starter_rules(starter_occ, starter_act)
+
+        # 3. Schedule nightly macro-planner at 21:00 local time
         self._unsub_listeners.append(
             async_track_time_change(
                 self.hass,
@@ -1184,48 +1312,34 @@ class HvacButlerCoordinator:
             )
         )
 
-        # 3. Subscribe to alarm transitions (if configured)
-        alarm_eid = self.config.get(CONF_ALARM_ENTITY)
-        if alarm_eid:
-            self._unsub_listeners.append(
-                async_track_state_change_event(
-                    self.hass, [alarm_eid], self._handle_alarm_change
-                )
+        # 4. Subscribe dynamically to all entities/areas referenced by active rules
+        self.refresh_rule_subscriptions()
+        self._unsub_listeners.append(
+            self.hass.bus.async_listen(
+                EVENT_AREA_REGISTRY_UPDATED, self._handle_registry_updated
             )
-
-        # 4. Subscribe to per-space presence sensors via deterministic 4-state tracker
-        presence_configs: list[SpacePresenceConfig] = []
-        for space_conf in self.spaces:
-            climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
-            if not climate_eid:
-                continue
-            space_id, _ = derive_space_id_and_name(self.hass, climate_eid)
-            sensors = [
-                str(s) for s in (space_conf.get(CONF_PRESENCE_SENSORS) or []) if s
-            ]
-            if sensors:
-                presence_configs.append(
-                    SpacePresenceConfig(
-                        space_id=space_id,
-                        sensors=sensors,
-                        default_mode=space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
-                        has_unoccupied_schedule=bool(
-                            space_conf.get(CONF_UNOCCUPIED_SCHEDULE)
-                        ),
-                    )
-                )
-
-        watched_sensors = self.occupancy_tracker.configure(presence_configs)
-        if watched_sensors:
-            self._unsub_listeners.append(
-                async_track_state_change_event(
-                    self.hass,
-                    watched_sensors,
-                    self._handle_presence_change,
-                )
+        )
+        self._unsub_listeners.append(
+            self.hass.bus.async_listen(
+                EVENT_DEVICE_REGISTRY_UPDATED, self._handle_registry_updated
             )
+        )
+        self._unsub_listeners.append(
+            self.hass.bus.async_listen(
+                EVENT_ENTITY_REGISTRY_UPDATED, self._handle_registry_updated
+            )
+        )
 
-        # 5. External calendar awareness: 5-min near-term scan + startup far-term scan
+        # 5. Schedule 5-minute periodic deterministic rules evaluation tick
+        self._unsub_listeners.append(
+            async_track_time_interval(
+                self.hass,
+                self._handle_rules_tick,
+                RULES_TICK_INTERVAL,
+            )
+        )
+
+        # 6. External calendar awareness: 5-min near-term scan + startup far-term scan
         if self.configured_calendars:
             self._unsub_listeners.append(
                 async_track_time_interval(
@@ -1249,17 +1363,16 @@ class HvacButlerCoordinator:
             )
 
     async def async_unload(self, *, unregister_presets: bool = False) -> None:
-        """Cancel all timers and state listeners; optionally unregister dynamic presets."""
+        """Cancel all timers, listeners, and background tasks; optionally unregister presets."""
+        self._unloaded = True
+
         for unsub in self._unsub_listeners:
             unsub()
         self._unsub_listeners.clear()
 
-        self.occupancy_tracker.clear()
-        self._brief_promoted_by_space.clear()
-
-        for cancel in self._deferred_cancels.values():
-            cancel()
-        self._deferred_cancels.clear()
+        for unsub in self._rule_unsub:
+            unsub()
+        self._rule_unsub.clear()
 
         if self._startup_scan_cancel is not None:
             self._startup_scan_cancel()
@@ -1269,11 +1382,110 @@ class HvacButlerCoordinator:
             self._calendar_boundary_cancel()
             self._calendar_boundary_cancel = None
 
+        if self._registry_refresh_cancel is not None:
+            self._registry_refresh_cancel()
+            self._registry_refresh_cancel = None
+
+        if self._coalesce_eval_cancel is not None:
+            self._coalesce_eval_cancel()
+            self._coalesce_eval_cancel = None
+
+        if self._background_tasks:
+            pending = list(self._background_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._background_tasks.clear()
+
         if unregister_presets and self._registered_fusion_climates:
             await async_unregister_fusion_presets(
                 self.hass, list(self._registered_fusion_climates)
             )
         self._registered_fusion_climates.clear()
+
+    def _classify_sensor_kind(self, entity_id: str) -> str | None:
+        """Classify a configured presence sensor into a starter rule kind, or None."""
+        domain = entity_id.split(".", 1)[0].lower() if "." in entity_id else ""
+        if domain in ("switch", "media_player"):
+            return "supplemental"
+        if domain != "binary_sensor":
+            return None
+        st = self.hass.states.get(entity_id)
+        dev_class = (
+            str(st.attributes.get("device_class") or "").lower()
+            if st is not None
+            else ""
+        )
+        if dev_class == "motion":
+            return "motion_pir"
+        if dev_class == "presence":
+            return "presence_mmwave"
+        return "occupancy_slow"
+
+    @callback
+    def refresh_rule_subscriptions(self) -> None:
+        """Re-resolve HA Area entities and re-subscribe to watched rule entities."""
+        for unsub in self._rule_unsub:
+            unsub()
+        self._rule_unsub.clear()
+
+        alarm_eid = self.config.get(CONF_ALARM_ENTITY)
+        occ_rules = self.rules_store.get_occupancy_rules()
+        act_rules = self.rules_store.get_action_rules()
+        self._area_entity_map, self._watched_entity_ids = (
+            build_area_entity_map_and_watched_ids(
+                self.hass, occ_rules, act_rules, alarm_entity=alarm_eid
+            )
+        )
+        self._numeric_thresholds = extract_numeric_thresholds(occ_rules, act_rules)
+        now_utc = dt_util.utcnow()
+        for eid, pairs in self._numeric_thresholds.items():
+            st = self.hass.states.get(eid)
+            if st is None:
+                continue
+            try:
+                num_val = float(st.state)
+            except (TypeError, ValueError):
+                continue
+            for op, thresh in pairs:
+                key = (eid, op, thresh)
+                satisfied = (num_val > thresh) if op == "above" else (num_val < thresh)
+                if satisfied:
+                    self._threshold_entered_utc.setdefault(
+                        key,
+                        dt_util.as_utc(st.last_changed)
+                        if st.last_changed is not None
+                        else now_utc,
+                    )
+                else:
+                    self._threshold_entered_utc.pop(key, None)
+
+        if self._watched_entity_ids and not self._unloaded:
+            self._rule_unsub.append(
+                async_track_state_change_event(
+                    self.hass,
+                    sorted(self._watched_entity_ids),
+                    self._handle_watched_state_change,
+                )
+            )
+
+    @callback
+    def _handle_registry_updated(self, _event: Event) -> None:
+        """Debounce HA area/device/entity registry updates before re-subscribing."""
+        if self._registry_refresh_cancel is not None:
+            self._registry_refresh_cancel()
+
+        @callback
+        def _do_refresh(_now: datetime) -> None:
+            self._registry_refresh_cancel = None
+            self.refresh_rule_subscriptions()
+
+        self._registry_refresh_cancel = async_call_later(
+            self.hass, _REGISTRY_REFRESH_DEBOUNCE_SECONDS, _do_refresh
+        )
+
+    async def _handle_rules_tick(self, _now: datetime) -> None:
+        await self.async_evaluate_rules(trigger_event="periodic_tick")
 
     async def _handle_near_calendar_scan(self, _now: datetime) -> None:
         await self.async_scan_external_calendars(days=2)
@@ -1286,37 +1498,816 @@ class HvacButlerCoordinator:
             )
 
     @callback
-    def _handle_alarm_change(self, event: Event) -> None:
-        old_state = event.data.get("old_state")
-        new_state = event.data.get("new_state")
-        if old_state is None or new_state is None:
+    def _schedule_rules_eval(
+        self, trigger_event: str, *, immediate: bool = False
+    ) -> None:
+        """Schedule deterministic rule evaluation (immediate for alarm, 5s coalesced for bursts)."""
+        if self._unloaded:
             return
-        new_val = str(new_state.state).lower()
-        old_val = str(old_state.state).lower()
-        if (
-            old_val in _INVALID_PRIOR_STATES
-            or new_val == old_val
-            or new_val not in _ALARM_TRIGGER_STATES
-        ):
-            return
-        # Turning off perimeter alarm while already home is not an arrival event
-        if old_val == "armed_home" and new_val == "disarmed":
+        if immediate:
+            if self._coalesce_eval_cancel is not None:
+                self._coalesce_eval_cancel()
+                self._coalesce_eval_cancel = None
+            self._spawn_task(self.async_evaluate_rules(trigger_event=trigger_event))
             return
 
-        trigger = {"type": "alarm_change", "from": old_val, "to": new_val}
-        self.hass.async_create_task(
-            self.async_run_intraday_revision(
-                trigger_event=trigger, bypass_cooldown=True
-            )
+        self._coalesce_pending_trigger = trigger_event
+        if self._coalesce_eval_cancel is not None:
+            self._coalesce_eval_cancel()
+
+        @callback
+        def _fire_coalesced(_now: datetime) -> None:
+            self._coalesce_eval_cancel = None
+            trig = self._coalesce_pending_trigger or "state_change"
+            self._coalesce_pending_trigger = ""
+            self._spawn_task(self.async_evaluate_rules(trigger_event=trig))
+
+        self._coalesce_eval_cancel = async_call_later(
+            self.hass,
+            STATE_CHANGE_COALESCE_PERIOD.total_seconds(),
+            _fire_coalesced,
         )
 
-    def _is_space_occupied(self, space_id: str) -> bool:
-        """Return True if ANY configured presence sensor for the space is currently active."""
-        return self.occupancy_tracker.is_space_active(space_id)
+    @callback
+    def _handle_watched_state_change(self, event: Event) -> None:
+        """Record state/threshold transitions (surviving 1h unavailable blips) and evaluate."""
+        entity_id = str(event.data.get("entity_id") or "").strip().lower()
+        old_state = event.data.get("old_state")
+        new_state = event.data.get("new_state")
+        if not entity_id or old_state is None or new_state is None:
+            return
+        old_val = str(old_state.state).lower()
+        new_val = str(new_state.state).lower()
+        if new_val == old_val:
+            return
+
+        now_utc = dt_util.utcnow()
+        alarm_eid = str(self.config.get(CONF_ALARM_ENTITY) or "").strip().lower()
+        is_alarm = bool(alarm_eid and entity_id == alarm_eid)
+
+        # Seed last_valid_state from old_val when valid
+        if old_val not in INVALID_ENTITY_STATES:
+            self._last_valid_state[entity_id] = old_val
+
+        # Entity dropped offline -> start 1h grace window while holding last_valid_state
+        if new_val in INVALID_ENTITY_STATES:
+            if old_val in INVALID_ENTITY_STATES:
+                return
+            self._entity_unavailable_since_utc.setdefault(entity_id, now_utc)
+            return
+
+        # Entity recovered from unavailable/unknown
+        effective_old = old_val
+        record_transition = True
+        if old_val in INVALID_ENTITY_STATES:
+            self._entity_unavailable_since_utc.pop(entity_id, None)
+            prev_valid = self._last_valid_state.get(entity_id)
+            if prev_valid is None:
+                self._last_valid_state[entity_id] = new_val
+                return
+            if prev_valid == new_val:
+                # Same state as before blip -> still re-evaluate rules in case grace expired,
+                # without recording a synthetic transition.
+                record_transition = False
+            else:
+                effective_old = prev_valid
+        else:
+            self._entity_unavailable_since_utc.pop(entity_id, None)
+
+        self._last_valid_state[entity_id] = new_val
+
+        # Numeric threshold-zone tracking: ignore non-crossing wattage/value jitter
+        if entity_id in self._numeric_thresholds:
+            try:
+                num_val = float(new_val)
+            except (TypeError, ValueError):
+                num_val = None
+            if num_val is not None:
+                crossed = False
+                for op, thresh in self._numeric_thresholds[entity_id]:
+                    key = (entity_id, op, thresh)
+                    was_in = key in self._threshold_entered_utc
+                    now_in = (num_val > thresh) if op == "above" else (num_val < thresh)
+                    if now_in and not was_in:
+                        self._threshold_entered_utc[key] = now_utc
+                        crossed = True
+                    elif not now_in and was_in:
+                        self._threshold_entered_utc.pop(key, None)
+                        crossed = True
+                if not crossed and record_transition:
+                    return
+
+        if record_transition:
+            hist = self._entity_transitions.setdefault(entity_id, deque(maxlen=20))
+            hist.append((effective_old, new_val, now_utc))
+            cutoff_utc = now_utc - _TRANSITION_RETENTION
+            while hist and hist[0][2] < cutoff_utc:
+                hist.popleft()
+
+        self._schedule_rules_eval(
+            f"state_change:{entity_id}:{effective_old}->{new_val}",
+            immediate=is_alarm,
+        )
+
+    def _get_sun_times(
+        self, now_local: datetime
+    ) -> tuple[datetime | None, datetime | None]:
+        """Return today's local (sunrise, sunset) datetimes via HA's astral helper."""
+        sr = get_astral_event_date(self.hass, SUN_EVENT_SUNRISE, now_local.date())
+        ss = get_astral_event_date(self.hass, SUN_EVENT_SUNSET, now_local.date())
+        return (
+            dt_util.as_local(sr) if sr is not None else None,
+            dt_util.as_local(ss) if ss is not None else None,
+        )
+
+    def _build_entity_snapshot(
+        self, entity_id: str, now_local: datetime
+    ) -> EntitySnapshot | None:
+        """Build an EntitySnapshot using UTC elapsed-time math and 1h unavailable grace."""
+        eid_low = entity_id.strip().lower()
+        st = self.hass.states.get(entity_id) or self.hass.states.get(eid_low)
+        if st is None:
+            return None
+        now_utc = dt_util.as_utc(now_local)
+        state_val = str(st.state)
+        state_low = state_val.lower()
+
+        # Hold last_valid_state across brief (<1h) unavailable/unknown blips
+        if state_low in INVALID_ENTITY_STATES:
+            prev_valid = self._last_valid_state.get(eid_low)
+            unavail_since = self._entity_unavailable_since_utc.get(eid_low)
+            if (
+                prev_valid is not None
+                and unavail_since is not None
+                and (now_utc - unavail_since) < UNAVAILABLE_GRACE_PERIOD
+            ):
+                state_val = prev_valid
+        else:
+            self._last_valid_state.setdefault(eid_low, state_low)
+
+        for_min = 0.0
+        if st.last_changed is not None:
+            for_min = max(
+                0.0, (now_utc - dt_util.as_utc(st.last_changed)).total_seconds() / 60.0
+            )
+
+        thresh_for: dict[tuple[str, float], float] = {}
+        for op, thresh in self._numeric_thresholds.get(eid_low, ()):
+            entered = self._threshold_entered_utc.get((eid_low, op, thresh))
+            if entered is not None:
+                thresh_for[(op, thresh)] = max(
+                    0.0, (now_utc - entered).total_seconds() / 60.0
+                )
+
+        hist = self._entity_transitions.get(eid_low)
+        if hist:
+            recent = tuple(
+                (o, n, max(0.0, (now_utc - ts).total_seconds() / 60.0))
+                for o, n, ts in hist
+                if (now_utc - ts) <= _TRANSITION_RETENTION
+            )
+            if recent:
+                last_from, last_to, last_ago = recent[-1]
+                return EntitySnapshot(
+                    entity_id=eid_low,
+                    state=state_val,
+                    for_minutes=for_min,
+                    last_changed_from=last_from,
+                    last_changed_to=last_to,
+                    changed_minutes_ago=last_ago,
+                    recent_transitions=recent,
+                    threshold_for_minutes=thresh_for,
+                )
+        return EntitySnapshot(
+            entity_id=eid_low,
+            state=state_val,
+            for_minutes=for_min,
+            threshold_for_minutes=thresh_for,
+        )
 
     def _get_space_sensor_states(self, space_id: str) -> dict[str, dict[str, Any]]:
-        """Return rich live presence sensor metadata {entity_id: {state, profile, for_minutes, ...}}."""
-        return self.occupancy_tracker.get_space_sensor_states(space_id)
+        """Return live state metadata for all configured and rule-referenced entities of a space."""
+        now_local = dt_util.now()
+        entity_ids: list[str] = []
+        seen: set[str] = set()
+
+        def _add(eid: str) -> None:
+            clean = eid.strip().lower()
+            if clean and clean not in seen:
+                seen.add(clean)
+                entity_ids.append(clean)
+
+        for space_conf in self.spaces:
+            climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
+            if not climate_eid:
+                continue
+            sid, _ = derive_space_id_and_name(self.hass, climate_eid)
+            if sid != space_id:
+                continue
+            for eid in space_conf.get(CONF_PRESENCE_SENSORS) or []:
+                _add(str(eid))
+
+        for rule in self.rules_store.get_occupancy_rules():
+            if not rule.enabled or rule.space_id not in (space_id, "$space", "*"):
+                continue
+            direct_eids, area_queries = extract_predicate_references(rule.when)
+            for eid in sorted(direct_eids):
+                _add(eid)
+            for area, dom, excl in sorted(area_queries):
+                excl_set = {e.lower() for e in excl}
+                for eid in self._area_entity_map.get(area, {}).get(dom, []):
+                    if eid.lower() not in excl_set:
+                        _add(eid)
+
+        out: dict[str, dict[str, Any]] = {}
+        for eid in entity_ids:
+            snap = self._build_entity_snapshot(eid, now_local)
+            if snap is not None:
+                out[eid] = {
+                    "state": snap.state,
+                    "for_minutes": round(snap.for_minutes, 1),
+                    "profile": self._classify_sensor_kind(eid) or "custom",
+                }
+        return out
+
+    def get_rules_diagnostics(self) -> dict[str, Any]:
+        """Return active rules, pending proposals, live certainties & AI snapshot for Diagnostics."""
+        occ_out: dict[str, Any] = {}
+        for sp in self.get_spaces_summary():
+            sid = sp["space_id"]
+            cert = self._last_certainties.get(sid)
+            occ_out[sid] = {
+                "certainty": cert.to_dict() if cert is not None else None,
+                "current_mode": self._space_current_mode.get(
+                    sid, ScheduleMode.PLANNED
+                ).value,
+                "sensors": self._get_space_sensor_states(sid),
+            }
+        return {
+            "occupancy": occ_out,
+            "occupancy_rules": [
+                r.to_dict() for r in self.rules_store.get_occupancy_rules()
+            ],
+            "action_rules": [r.to_dict() for r in self.rules_store.get_action_rules()],
+            "pending_proposals": [
+                p.to_dict() for p in self.rules_store.get_pending_proposals()
+            ],
+            "last_ai_snapshot": (
+                self._last_ai_snapshot.to_dict()
+                if self._last_ai_snapshot is not None
+                else None
+            ),
+        }
+
+    @staticmethod
+    def _apply_offset_to_blocks(
+        blocks: list[ScheduleBlock], offset_f: float
+    ) -> list[dict[str, Any]]:
+        """Shift heat_to/cool_to on non-off blocks by offset_f and return HA dicts."""
+        out: list[dict[str, Any]] = []
+        for blk in blocks:
+            d = blk.to_ha_dict()
+            if offset_f and blk.hvac_mode != "off":
+                if "heat_to" in d["data"]:
+                    d["data"]["heat_to"] = round(
+                        float(d["data"]["heat_to"]) + offset_f, 1
+                    )
+                if "cool_to" in d["data"]:
+                    d["data"]["cool_to"] = round(
+                        float(d["data"]["cool_to"]) + offset_f, 1
+                    )
+            out.append(d)
+        return out
+
+    async def async_evaluate_rules(
+        self,
+        *,
+        trigger_event: str = "periodic_tick",
+        target_space_ids: list[str] | None = None,
+        now_override: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run Occupancy Combiner Engine -> Action Decision Engine -> bounded actions."""
+        if self._unloaded:
+            return {"certainties": {}, "decisions": {}, "escalated": False}
+
+        escalation_work: dict[str, Any] | None = None
+
+        async with self._rules_eval_lock:
+            now_local = dt_util.as_local(now_override or dt_util.now())
+            now_utc = dt_util.as_utc(now_local)
+            today_date = now_local.date()
+            current_day = DAYS_OF_WEEK[now_local.weekday()]
+            now_min = min(1439, now_local.hour * 60 + now_local.minute)
+
+            occ_rules = self.rules_store.get_occupancy_rules()
+            act_rules = self.rules_store.get_action_rules()
+            alarm_eid = self.config.get(CONF_ALARM_ENTITY)
+            if not self._watched_entity_ids and (occ_rules or act_rules or alarm_eid):
+                self._area_entity_map, self._watched_entity_ids = (
+                    build_area_entity_map_and_watched_ids(
+                        self.hass, occ_rules, act_rules, alarm_entity=alarm_eid
+                    )
+                )
+                self._numeric_thresholds = extract_numeric_thresholds(
+                    occ_rules, act_rules
+                )
+
+            sunrise, sunset = self._get_sun_times(now_local)
+            alarm_snap = (
+                self._build_entity_snapshot(alarm_eid, now_local) if alarm_eid else None
+            )
+            entities_map: dict[str, EntitySnapshot] = {}
+            for eid in self._watched_entity_ids:
+                snap = self._build_entity_snapshot(eid, now_local)
+                if snap is not None:
+                    entities_map[eid] = snap
+
+            weather_eid = self.config.get(CONF_WEATHER_ENTITY)
+            outdoor_temp: float | None = None
+            if weather_eid:
+                w_st = self.hass.states.get(weather_eid)
+                if w_st is not None and w_st.attributes.get("temperature") is not None:
+                    try:
+                        outdoor_temp = float(w_st.attributes["temperature"])
+                    except (ValueError, TypeError):
+                        pass
+
+            active_cal_snaps: list[CalendarEventSnapshot] = []
+            for ev in self.calendar_store.get_events_in_range(
+                now_utc, now_utc + timedelta(seconds=1)
+            ):
+                parsed_effects: dict[str, OccupancyEffect] = {}
+                for eff_sid, raw_eff in (ev.occupancy_effects or {}).items():
+                    if isinstance(raw_eff, dict):
+                        try:
+                            parsed_effects[str(eff_sid)] = OccupancyEffect.from_dict(
+                                raw_eff
+                            )
+                        except RuleSchemaError:
+                            continue
+                active_cal_snaps.append(
+                    CalendarEventSnapshot(
+                        event_id=ev.uid,
+                        summary=ev.summary,
+                        playbook=ev.playbook,
+                        spaces=list(ev.spaces),
+                        active=True,
+                        occupancy_effects=parsed_effects,
+                    )
+                )
+
+            latest_plan_spaces = self._get_valid_latest_plan_spaces(now_utc)
+
+            space_snaps: dict[str, SpaceThermalSnapshot] = {}
+            space_runtime: dict[str, dict[str, Any]] = {}
+            for space_conf in self.spaces:
+                climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
+                occ_eid = space_conf.get(CONF_OCCUPIED_SCHEDULE)
+                unocc_eid = space_conf.get(CONF_UNOCCUPIED_SCHEDULE) or ""
+                if not climate_eid or not occ_eid:
+                    continue
+                space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
+                if target_space_ids is not None and space_id not in target_space_ids:
+                    continue
+
+                curr_temp, preset, modes, is_locked = self._get_climate_info(
+                    climate_eid
+                )
+                default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
+                butler_eid = self.butler_schedules.get(space_id)
+
+                occ_week = await async_read_schedule(self.hass, occ_eid)
+                unocc_week = (
+                    await async_read_schedule(self.hass, unocc_eid)
+                    if unocc_eid
+                    else {day: [] for day in DAYS_OF_WEEK}
+                )
+                butler_week = (
+                    await async_read_schedule(self.hass, butler_eid)
+                    if butler_eid
+                    else {day: [] for day in DAYS_OF_WEEK}
+                )
+
+                butler_rem = slice_blocks_to_window(
+                    butler_week[current_day], now_min, 1440
+                )
+                occ_rem = slice_blocks_to_window(occ_week[current_day], now_min, 1440)
+                unocc_rem = (
+                    slice_blocks_to_window(unocc_week[current_day], now_min, 1440)
+                    if unocc_eid
+                    else []
+                )
+                planned_rem: list[ScheduleBlock] = []
+                plan_rec = latest_plan_spaces.get(space_id)
+                if isinstance(plan_rec, dict):
+                    raw_plan_day = (plan_rec.get("after_blocks") or {}).get(current_day)
+                    if isinstance(raw_plan_day, list) and raw_plan_day:
+                        try:
+                            cand_rem = slice_blocks_to_window(
+                                parse_ha_blocks(raw_plan_day), now_min, 1440
+                            )
+                            if (
+                                cand_rem
+                                and cand_rem[0].start_min == now_min
+                                and cand_rem[-1].end_min == 1440
+                            ):
+                                planned_rem = cand_rem
+                        except (ValueError, KeyError, TypeError):
+                            planned_rem = []
+
+                # Use the UNSLICED block containing now_min for stable schedule_block_key
+                unsliced_today = butler_week[current_day] or occ_week[current_day]
+                unsliced_blk = next(
+                    (b for b in unsliced_today if b.start_min <= now_min < b.end_min),
+                    None,
+                )
+                active_blk = (
+                    butler_rem[0] if butler_rem else (occ_rem[0] if occ_rem else None)
+                )
+                cur_mode = self._get_space_mode(space_id, today_date)
+                # For normally-unoccupied spaces on PLANNED, comfort target is occ_rem[0]
+                target_blk = (
+                    occ_rem[0]
+                    if (
+                        occ_rem
+                        and (
+                            cur_mode == ScheduleMode.UNOCCUPIED
+                            or (
+                                cur_mode == ScheduleMode.PLANNED
+                                and default_mode != MODE_OCCUPIED
+                            )
+                        )
+                    )
+                    else active_blk
+                )
+                block_key = (
+                    f"{unsliced_blk.start_min}-{unsliced_blk.end_min}"
+                    if unsliced_blk is not None
+                    else ""
+                )
+                space_snaps[space_id] = SpaceThermalSnapshot(
+                    space_id=space_id,
+                    current_temp_f=curr_temp,
+                    target_heat_f=target_blk.heat_to if target_blk else None,
+                    target_cool_f=target_blk.cool_to if target_blk else None,
+                    current_mode=cur_mode,
+                    default_mode=default_mode,
+                    has_unoccupied_schedule=bool(unocc_eid),
+                    schedule_block_key=block_key,
+                )
+                space_runtime[space_id] = {
+                    "name": space_name,
+                    "climate_eid": climate_eid,
+                    "butler_eid": butler_eid,
+                    "preset": preset,
+                    "modes": set(modes),
+                    "is_locked": is_locked,
+                    "default_mode": default_mode,
+                    "occ_rem": occ_rem,
+                    "unocc_rem": unocc_rem,
+                    "planned_rem": planned_rem,
+                    "butler_rem": butler_rem,
+                    "existing_butler_today": butler_week[current_day],
+                    "existing_butler_week": butler_week,
+                    "reference_today": [
+                        *occ_week[current_day],
+                        *unocc_week[current_day],
+                    ],
+                }
+
+            if not space_snaps:
+                return {"certainties": {}, "decisions": {}, "escalated": False}
+
+            ctx = EvaluationContext(
+                now=now_local,
+                sunrise=sunrise,
+                sunset=sunset,
+                alarm=alarm_snap,
+                outside_temp_f=outdoor_temp,
+                entities=entities_map,
+                area_entities=self._area_entity_map,
+                calendar_events=active_cal_snaps,
+                spaces=space_snaps,
+                trigger_event=trigger_event,
+            )
+            certainties = evaluate_occupancy(occ_rules, ctx)
+            self._last_certainties.update(certainties)
+            decisions = evaluate_actions(act_rules, ctx, certainties)
+
+            has_comfort_boost = self.hass.services.has_service(
+                "hvac_fusion", "comfort_boost"
+            )
+            guardrails = self.guardrails
+            escalate_spaces: list[str] = []
+            journal_spaces: dict[str, dict[str, Any]] = {}
+            triggered_rules: dict[str, str] = {}
+            any_change = False
+
+            for space_id, decision in decisions.items():
+                rt = space_runtime[space_id]
+                cert = certainties[space_id]
+                if decision.action == "no_op":
+                    continue
+                if decision.action == "escalate_ai":
+                    escalate_spaces.append(space_id)
+                    continue
+
+                blocks_changed = False
+                boost_applied = False
+                before_rem = rt["butler_rem"]
+                after_rem = before_rem
+                guardrail_notes: list[str] = []
+
+                if decision.action == "conform_schedule" and not rt["is_locked"]:
+                    if decision.schedule == "unoccupied" and rt["unocc_rem"]:
+                        target_blocks = rt["unocc_rem"]
+                    elif decision.schedule == "planned" and rt["planned_rem"]:
+                        target_blocks = rt["planned_rem"]
+                    elif decision.schedule == "planned":
+                        target_blocks = (
+                            rt["unocc_rem"]
+                            if (rt["default_mode"] != MODE_OCCUPIED and rt["unocc_rem"])
+                            else rt["occ_rem"]
+                        )
+                    else:
+                        target_blocks = rt["occ_rem"]
+
+                    if target_blocks:
+                        raw_updates = self._apply_offset_to_blocks(
+                            target_blocks, decision.offset_f
+                        )
+                        val_res = validate_and_clamp_blocks(
+                            raw_updates,
+                            target_blocks,
+                            now_min,
+                            1440,
+                            guardrails,
+                            outdoor_temp_f=outdoor_temp,
+                            supported_hvac_modes=rt["modes"],
+                            reference_blocks=rt["reference_today"],
+                        )
+                        after_rem = val_res.blocks
+                        if val_res.warnings:
+                            guardrail_notes.extend(val_res.warnings)
+                        blocks_changed = after_rem != before_rem
+                        write_ok = True
+                        if blocks_changed and rt["butler_eid"]:
+                            merged_today = merge_intraday_blocks(
+                                rt["existing_butler_today"],
+                                after_rem,
+                                split_min=now_min,
+                            )
+                            tomorrow_day = DAYS_OF_WEEK[(now_local.weekday() + 1) % 7]
+                            tomorrow_existing = rt["existing_butler_week"].get(
+                                tomorrow_day, []
+                            )
+                            week_payload = build_butler_week_payload(
+                                tonight_day=current_day,
+                                tonight_blocks=merged_today,
+                                tomorrow_day=tomorrow_day
+                                if tomorrow_existing
+                                else None,
+                                tomorrow_blocks=(
+                                    tomorrow_existing if tomorrow_existing else None
+                                ),
+                            )
+                            async with self._schedule_write_lock:
+                                wrote = await async_write_butler_schedule(
+                                    self.hass,
+                                    rt["butler_eid"],
+                                    f"{rt['name']} Butler",
+                                    week_payload,
+                                )
+                            write_ok = wrote is not False
+                            if not write_ok:
+                                blocks_changed = False
+                        if write_ok and decision.schedule and rt["butler_eid"]:
+                            self._set_space_mode(
+                                space_id, ScheduleMode(decision.schedule), today_date
+                            )
+
+                wants_boost = (
+                    decision.action == "comfort_boost" or decision.request_comfort_boost
+                )
+                if (
+                    wants_boost
+                    and not rt["is_locked"]
+                    and has_comfort_boost
+                    and rt["preset"] == BUTLER_PRESET_NAME
+                ):
+                    last_boost = self._last_comfort_boost_by_space.get(space_id)
+                    throttle_ok = (
+                        last_boost is None
+                        or (now_utc - dt_util.as_utc(last_boost))
+                        >= COMFORT_BOOST_THROTTLE_PERIOD
+                    )
+                    if throttle_ok:
+                        boost_applied = True
+                        self._last_comfort_boost_by_space[space_id] = now_utc
+                        await self.hass.services.async_call(
+                            "hvac_fusion",
+                            "comfort_boost",
+                            {"entity_id": rt["climate_eid"]},
+                            blocking=False,
+                        )
+
+                if blocks_changed or boost_applied:
+                    any_change = True
+                    outcome_str = (
+                        f"{rt['name']}: {decision.action}"
+                        + (f" ({decision.schedule})" if decision.schedule else "")
+                        + (
+                            " + comfort_boost"
+                            if boost_applied and decision.action != "comfort_boost"
+                            else ""
+                        )
+                    )
+                    if decision.matched_rule_id:
+                        triggered_rules[decision.matched_rule_id] = outcome_str
+                    for occ_rid in cert.matched_rules:
+                        if not occ_rid.startswith("calendar:"):
+                            triggered_rules[occ_rid] = (
+                                f"{rt['name']}: certainty {cert.occupied}/{cert.unoccupied}"
+                            )
+                    journal_spaces[space_id] = {
+                        "name": rt["name"],
+                        "changed": True,
+                        "summary": f"{decision.reason} (certainty {cert.occupied}/{cert.unoccupied})",
+                        "fallback": False,
+                        "locked": bool(rt["is_locked"]),
+                        "comfort_boost": {"applied": True} if boost_applied else None,
+                        "guardrail_notes": guardrail_notes,
+                        "matched_action_rule": {
+                            "id": decision.matched_rule_id,
+                            "name": decision.matched_rule_name,
+                        },
+                        "matched_occupancy_rules": list(cert.matched_rules),
+                        "before_blocks": {
+                            current_day: [b.to_ha_dict() for b in before_rem]
+                        },
+                        "after_blocks": {
+                            current_day: [b.to_ha_dict() for b in after_rem]
+                        },
+                    }
+
+            if any_change:
+                rule_trigger = {
+                    "type": "rule_evaluation",
+                    "label": "Rules",
+                    "detail": trigger_event,
+                }
+                self.intraday_headline = (
+                    f"Rules: {len(journal_spaces)} space(s) updated ({trigger_event})"
+                )
+                self.space_intraday_explanations.update(
+                    {sid: sp["summary"] for sid, sp in journal_spaces.items()}
+                )
+                self.intraday_explanation = " | ".join(
+                    f"{sp['name']}: {sp['summary']}" for sp in journal_spaces.values()
+                )
+                self.last_trigger = rule_trigger
+                self.last_intraday_run = now_local.isoformat()
+                self.status = "ok"
+                await self.rules_store.async_record_triggers(
+                    triggered_rules, now_local.isoformat()
+                )
+                await self.journal.async_append(
+                    {
+                        "timestamp": now_local.isoformat(),
+                        "kind": "intraday",
+                        "status": "ok",
+                        "deterministic_rule": True,
+                        "trigger": rule_trigger,
+                        "target_days": [current_day],
+                        "headline": self.intraday_headline,
+                        "spaces": journal_spaces,
+                    }
+                )
+                self._notify_entities()
+
+            # Prepare AI escalation outside _rules_eval_lock so slow LLM retries
+            # never block deterministic armed_away / lighting evaluations.
+            alarm_is_away = (
+                alarm_snap is not None
+                and alarm_snap.state.lower() in _AWAY_ALARM_STATES
+            )
+            pending_retry = self._pending_failed_escalation
+            if pending_retry is not None:
+                failed_at = pending_retry.get("timestamp")
+                if (
+                    alarm_is_away
+                    or not isinstance(failed_at, datetime)
+                    or (now_utc - dt_util.as_utc(failed_at)) > _FAILED_ESCALATION_TTL
+                ):
+                    self._pending_failed_escalation = None
+                    pending_retry = None
+                else:
+                    for psid in pending_retry.get("spaces", []):
+                        if psid in space_snaps and psid not in escalate_spaces:
+                            escalate_spaces.append(psid)
+
+            if escalate_spaces:
+                current_snap = build_ai_snapshot(ctx, certainties)
+                esc = should_escalate_ai(
+                    current_snap,
+                    self._last_ai_snapshot,
+                    target_space_ids=escalate_spaces,
+                )
+                if esc.should_escalate or pending_retry is not None:
+                    trig_payload: dict[str, Any] = {
+                        "type": "rule_escalation",
+                        "label": "Rule Escalation",
+                        "detail": trigger_event,
+                        "reasons": esc.reasons or ["retry_after_ai_outage"],
+                    }
+                    if pending_retry is not None:
+                        trig_payload["prior_failed_trigger"] = {
+                            "detail": pending_retry.get("detail"),
+                            "reasons": pending_retry.get("reasons"),
+                            "failed_at": pending_retry["timestamp"].isoformat(),
+                        }
+                    escalation_work = {
+                        "spaces": list(escalate_spaces),
+                        "trigger": trig_payload,
+                        "snapshot": current_snap,
+                        "reasons": list(esc.reasons),
+                        "pending_retry": pending_retry,
+                        "current_day": current_day,
+                        "now_min": now_min,
+                        "now_utc": now_utc,
+                    }
+
+        escalated = False
+        if escalation_work is not None and not self._unloaded:
+            escalated = True
+            esc_spaces: list[str] = escalation_work["spaces"]
+            ai_ok = await self.async_run_intraday_revision(
+                trigger_event=escalation_work["trigger"],
+                target_space_ids=esc_spaces,
+                bypass_cooldown=True,
+            )
+            current_snap = escalation_work["snapshot"]
+            if ai_ok is not False:
+                # Refresh schedule_block_key AFTER AI writes so the AI's own split block
+                # doesn't cause a spurious self-trigger 5 minutes later, while still
+                # catching when an AI-created custom block later transitions.
+                esc_day = escalation_work["current_day"]
+                esc_min = escalation_work["now_min"]
+                for sid in esc_spaces:
+                    butler_eid = self.butler_schedules.get(sid)
+                    if butler_eid and sid in current_snap.spaces:
+                        post_week = await async_read_schedule(self.hass, butler_eid)
+                        post_blk = next(
+                            (
+                                b
+                                for b in post_week.get(esc_day, [])
+                                if b.start_min <= esc_min < b.end_min
+                            ),
+                            None,
+                        )
+                        if post_blk is not None:
+                            current_snap.spaces[
+                                sid
+                            ].schedule_block_key = (
+                                f"{post_blk.start_min}-{post_blk.end_min}"
+                            )
+                self._pending_failed_escalation = None
+                if self._last_ai_snapshot is None:
+                    self._last_ai_snapshot = current_snap
+                else:
+                    merged_spaces = dict(self._last_ai_snapshot.spaces)
+                    for sid in esc_spaces:
+                        if sid in current_snap.spaces:
+                            merged_spaces[sid] = current_snap.spaces[sid]
+                    self._last_ai_snapshot = LastAISnapshot(
+                        alarm_state=current_snap.alarm_state,
+                        outside_temp_f=current_snap.outside_temp_f,
+                        spaces=merged_spaces,
+                    )
+            else:
+                prior = escalation_work["pending_retry"]
+                self._pending_failed_escalation = {
+                    "timestamp": (
+                        prior["timestamp"]
+                        if prior is not None
+                        else escalation_work["now_utc"]
+                    ),
+                    "spaces": list(esc_spaces),
+                    "detail": (
+                        prior.get("detail") if prior is not None else trigger_event
+                    ),
+                    "reasons": (
+                        prior.get("reasons")
+                        if prior is not None
+                        else escalation_work["reasons"]
+                    ),
+                }
+
+        return {
+            "certainties": certainties,
+            "decisions": decisions,
+            "escalated": escalated,
+        }
 
     async def async_run_manual_intraday(self, *, space_id: str | None = None) -> None:
         """Run an on-demand intraday evaluation (live state is passed separately in context)."""
@@ -1332,121 +2323,6 @@ class HvacButlerCoordinator:
             trigger_event=trigger,
             target_space_ids=target_ids,
             bypass_cooldown=True,
-        )
-
-    @callback
-    def _handle_presence_change(self, event: Event) -> None:
-        """Delegate raw presence sensor state changes to the deterministic OccupancyTracker."""
-        self.occupancy_tracker.handle_state_change(event)
-
-    @callback
-    def _handle_occupancy_transition(self, transition: OccupancyTransition) -> None:
-        """Gate and dispatch canonical 4-state occupancy transitions to the Intraday Reviser."""
-        s_id = transition.space_id
-
-        # 1. Single-schedule spaces (no unoccupied_schedule) do not use presence wakeups
-        if not transition.has_unoccupied_schedule:
-            return
-
-        # 2. Normally-occupied spaces use 1-stage arrival resume: suppress redundant
-        # suspected_occupied -> occupied wakeup ONLY if arrival already revised the schedule.
-        # If suspected_occupied made no schedule change, let occupied wake as a safety net.
-        if not transition.two_stage_arrival:
-            if (
-                transition.state == OccupancyState.SUSPECTED_OCCUPIED
-                and transition.previous_state
-                in (OccupancyState.UNOCCUPIED, OccupancyState.SUSPECTED_UNOCCUPIED)
-            ):
-                self._brief_promoted_by_space[s_id] = False
-            elif (
-                transition.previous_state == OccupancyState.SUSPECTED_OCCUPIED
-                and transition.state == OccupancyState.OCCUPIED
-            ):
-                if self._brief_promoted_by_space.get(s_id, False):
-                    return
-            elif transition.state == OccupancyState.UNOCCUPIED:
-                self._brief_promoted_by_space.pop(s_id, None)
-
-        # 3. Normally-unoccupied spaces: track whether the visit escalated or changed the
-        # schedule; if a brief visit clears without promotion, skip departure wakeups.
-        if transition.two_stage_arrival:
-            if (
-                transition.state == OccupancyState.SUSPECTED_OCCUPIED
-                and transition.previous_state == OccupancyState.UNOCCUPIED
-            ):
-                self._brief_promoted_by_space[s_id] = False
-            elif transition.state == OccupancyState.OCCUPIED:
-                self._brief_promoted_by_space[s_id] = True
-            elif transition.state in (
-                OccupancyState.SUSPECTED_UNOCCUPIED,
-                OccupancyState.UNOCCUPIED,
-            ):
-                if not self._brief_promoted_by_space.get(s_id, False):
-                    if transition.state == OccupancyState.UNOCCUPIED:
-                        self._brief_promoted_by_space.pop(s_id, None)
-                    return
-                if transition.state == OccupancyState.UNOCCUPIED:
-                    self._brief_promoted_by_space.pop(s_id, None)
-
-        # Cancel any stale deferred cooldown callback for this space
-        if prev_def := self._deferred_cancels.pop(s_id, None):
-            prev_def()
-
-        self._dispatch_occupancy_transition(transition)
-
-    @callback
-    def _dispatch_occupancy_transition(self, transition: OccupancyTransition) -> None:
-        """Dispatch an OccupancyTransition, applying cooldown deferral for departures."""
-        s_id = transition.space_id
-        # Arrival and escalation transitions bypass intraday cooldown immediately
-        bypass = transition.state in (
-            OccupancyState.SUSPECTED_OCCUPIED,
-            OccupancyState.OCCUPIED,
-        )
-
-        if not bypass:
-            last_ts = self._last_intraday_by_space.get(s_id)
-            if last_ts is not None:
-                elapsed = (dt_util.now() - last_ts).total_seconds()
-                remaining = INTRADAY_COOLDOWN_MINUTES * 60 - elapsed
-                if remaining > 0:
-                    if prev_d := self._deferred_cancels.pop(s_id, None):
-                        prev_d()
-
-                    @callback
-                    def _fire_after_cooldown(
-                        _now: datetime,
-                        _tr: OccupancyTransition = transition,
-                    ) -> None:
-                        self._deferred_cancels.pop(_tr.space_id, None)
-                        if (
-                            self.occupancy_tracker.get_occupancy_state(_tr.space_id)
-                            != _tr.state
-                        ):
-                            return
-                        self._dispatch_occupancy_transition(_tr)
-
-                    self._deferred_cancels[s_id] = async_call_later(
-                        self.hass, remaining + 1.0, _fire_after_cooldown
-                    )
-                    return
-
-        trigger = {
-            "type": "presence_change",
-            "space_id": s_id,
-            "sensor": transition.trigger_sensor,
-            "sensor_profile": transition.sensor_profile.value,
-            "from": transition.previous_state.value,
-            "to": transition.state.value,
-            "occupancy_state": transition.state.value,
-            "for_minutes": transition.for_minutes,
-        }
-        self.hass.async_create_task(
-            self.async_run_intraday_revision(
-                trigger_event=trigger,
-                target_space_ids=[s_id],
-                bypass_cooldown=bypass,
-            )
         )
 
     async def _async_get_weather_context(
@@ -1821,9 +2697,18 @@ class HvacButlerCoordinator:
                     tomorrow_day=tomorrow_day,
                     tomorrow_blocks=tomorrow_res.blocks,
                 )
-                await async_write_butler_schedule(
-                    self.hass, butler_eid, f"{meta['name']} Butler", week_payload
-                )
+                async with self._schedule_write_lock:
+                    if not self._unloaded:
+                        wrote = await async_write_butler_schedule(
+                            self.hass,
+                            butler_eid,
+                            f"{meta['name']} Butler",
+                            week_payload,
+                        )
+                        if wrote is not False:
+                            self._set_space_mode(
+                                space_id, ScheduleMode.PLANNED, now_local.date()
+                            )
 
             if used_fallback:
                 summaries[space_id] = "Fallback to baseline schedule."
@@ -1909,7 +2794,7 @@ class HvacButlerCoordinator:
         trigger_event: dict[str, Any],
         target_space_ids: list[str] | None = None,
         bypass_cooldown: bool = False,
-    ) -> None:
+    ) -> bool:
         """Run event-driven Intraday Plan-Revision for affected space(s)."""
         now_local = dt_util.now()
         current_day = DAYS_OF_WEEK[now_local.weekday()]
@@ -1927,16 +2812,12 @@ class HvacButlerCoordinator:
             alarm_st = self.hass.states.get(alarm_eid)
             if (
                 alarm_st is not None
-                and str(alarm_st.state).lower() not in _INVALID_PRIOR_STATES
+                and str(alarm_st.state).lower() not in INVALID_ENTITY_STATES
             ):
                 current_alarm_state = str(alarm_st.state).lower()
 
-        latest_plan = self.journal.get_latest_plan()
-        latest_plan_spaces = (
-            latest_plan.get("spaces")
-            if isinstance(latest_plan, dict)
-            and isinstance(latest_plan.get("spaces"), dict)
-            else {}
+        latest_plan_spaces = self._get_valid_latest_plan_spaces(
+            dt_util.as_utc(now_local)
         )
 
         space_contexts: list[SpaceIntradayContext] = []
@@ -1957,7 +2838,9 @@ class HvacButlerCoordinator:
                 last_ts = self._last_intraday_by_space.get(space_id)
                 if (
                     last_ts is not None
-                    and (now_local - last_ts).total_seconds()
+                    and (
+                        dt_util.as_utc(now_local) - dt_util.as_utc(last_ts)
+                    ).total_seconds()
                     < INTRADAY_COOLDOWN_MINUTES * 60
                 ):
                     _LOGGER.debug(
@@ -2000,7 +2883,21 @@ class HvacButlerCoordinator:
                     except (ValueError, KeyError, TypeError):
                         planned_rem = []
 
-            live_occ = self.occupancy_tracker.get_occupancy_state(space_id)
+            cert = self._last_certainties.get(space_id)
+            if cert is not None:
+                if cert.occupied >= 70 and cert.unoccupied <= 30:
+                    live_occ_str: str | None = "occupied"
+                elif cert.unoccupied >= 85 and cert.occupied <= 30:
+                    live_occ_str = "unoccupied"
+                elif cert.occupied >= 45 and cert.unoccupied <= 30:
+                    live_occ_str = "suspected_occupied"
+                elif cert.unoccupied >= 50 and cert.occupied <= 30:
+                    live_occ_str = "suspected_unoccupied"
+                else:
+                    live_occ_str = "ambiguous"
+            else:
+                live_occ_str = None
+
             trigger_type = trigger_event.get("type")
             if trigger_type == "presence_change":
                 occ_val = str(
@@ -2010,22 +2907,19 @@ class HvacButlerCoordinator:
                     or ""
                 ).lower()
                 wants_unocc = occ_val in (
-                    OccupancyState.UNOCCUPIED,
-                    OccupancyState.SUSPECTED_UNOCCUPIED,
+                    "unoccupied",
+                    "suspected_unoccupied",
                     "off",
-                ) or (
-                    occ_val == OccupancyState.SUSPECTED_OCCUPIED
-                    and default_mode != MODE_OCCUPIED
-                )
-            elif trigger_type == "manual_intraday":
+                ) or (occ_val == "suspected_occupied" and default_mode != MODE_OCCUPIED)
+            elif trigger_type in ("manual_intraday", "rule_escalation"):
                 if current_alarm_state == "armed_away":
                     wants_unocc = True
-                elif live_occ is not None:
-                    wants_unocc = live_occ in (
-                        OccupancyState.UNOCCUPIED,
-                        OccupancyState.SUSPECTED_UNOCCUPIED,
+                elif live_occ_str is not None:
+                    wants_unocc = live_occ_str in (
+                        "unoccupied",
+                        "suspected_unoccupied",
                     ) or (
-                        live_occ == OccupancyState.SUSPECTED_OCCUPIED
+                        live_occ_str == "suspected_occupied"
                         and default_mode != MODE_OCCUPIED
                     )
                 else:
@@ -2049,7 +2943,7 @@ class HvacButlerCoordinator:
                     supported_hvac_modes=modes,
                     space_notes=self.notebook_store.format_notes_for_scope(space_id),
                     presence_sensors=self._get_space_sensor_states(space_id),
-                    occupancy_state=live_occ.value if live_occ is not None else None,
+                    occupancy_state=live_occ_str,
                 )
             )
             space_meta[space_id] = {
@@ -2061,6 +2955,9 @@ class HvacButlerCoordinator:
                 "existing_butler_today": butler_week[current_day],
                 "existing_butler_week": butler_week,
                 "current_butler_remaining": butler_rem,
+                "occ_remaining": occ_rem,
+                "unocc_remaining": unocc_rem,
+                "planned_remaining": planned_rem,
                 "baseline_remaining": (
                     unocc_rem if (wants_unocc and unocc_rem) else occ_rem
                 ),
@@ -2068,7 +2965,7 @@ class HvacButlerCoordinator:
             }
 
         if not space_contexts:
-            return
+            return True
 
         self.status = "revising"
         self._notify_entities()
@@ -2187,12 +3084,6 @@ class HvacButlerCoordinator:
                 blocks_changed = after_remaining != before_remaining
                 if blocks_changed:
                     spaces_changed += 1
-                    if (
-                        raw_trigger_type == "presence_change"
-                        and trigger_event.get("occupancy_state")
-                        == OccupancyState.SUSPECTED_OCCUPIED
-                    ):
-                        self._brief_promoted_by_space[space_id] = True
                 merged_today = merge_intraday_blocks(
                     meta["existing_butler_today"], res.blocks, split_min=now_min
                 )
@@ -2211,9 +3102,38 @@ class HvacButlerCoordinator:
                         if tomorrow_existing
                         else None,
                     )
-                    await async_write_butler_schedule(
-                        self.hass, butler_eid, f"{meta['name']} Butler", week_payload
-                    )
+                    async with self._schedule_write_lock:
+                        if not self._unloaded:
+                            wrote = await async_write_butler_schedule(
+                                self.hass,
+                                butler_eid,
+                                f"{meta['name']} Butler",
+                                week_payload,
+                            )
+                            if wrote is False:
+                                blocks_changed = False
+                if blocks_changed:
+                    if (
+                        meta.get("unocc_remaining")
+                        and after_remaining == meta["unocc_remaining"]
+                    ):
+                        self._set_space_mode(
+                            space_id, ScheduleMode.UNOCCUPIED, now_local.date()
+                        )
+                    elif (
+                        meta.get("planned_remaining")
+                        and after_remaining == meta["planned_remaining"]
+                    ):
+                        self._set_space_mode(
+                            space_id, ScheduleMode.PLANNED, now_local.date()
+                        )
+                    elif (
+                        meta.get("occ_remaining")
+                        and after_remaining == meta["occ_remaining"]
+                    ):
+                        self._set_space_mode(
+                            space_id, ScheduleMode.OCCUPIED, now_local.date()
+                        )
 
             # 2. Progressive enhancement: dispatch hvac_fusion.comfort_boost only if space is on "Butler"
             boost = validate_comfort_boost(ai_entry.get("comfort_boost"))
@@ -2281,3 +3201,4 @@ class HvacButlerCoordinator:
             }
         )
         self._notify_entities()
+        return not ai_failed

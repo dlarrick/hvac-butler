@@ -33,14 +33,7 @@ async def async_get_config_entry_diagnostics(
         return payload
 
     spaces_summary = coordinator.get_spaces_summary()
-    occupancy_snapshot: dict[str, Any] = {}
-    for sp in spaces_summary:
-        s_id = sp["space_id"]
-        occ_state = coordinator.occupancy_tracker.get_occupancy_state(s_id)
-        occupancy_snapshot[s_id] = {
-            "occupancy_state": occ_state.value if occ_state is not None else None,
-            "sensors": coordinator.occupancy_tracker.get_space_sensor_states(s_id),
-        }
+    rules_diag = coordinator.get_rules_diagnostics()
 
     recent_entries = [
         {k: v for k, v in item.items() if k != "raw_response"}
@@ -59,7 +52,13 @@ async def async_get_config_entry_diagnostics(
         "guardrails": asdict(coordinator.guardrails),
         "spaces": spaces_summary,
     }
-    payload["occupancy"] = occupancy_snapshot
+    payload["occupancy"] = rules_diag["occupancy"]
+    payload["rules"] = {
+        "occupancy_rules": rules_diag["occupancy_rules"],
+        "action_rules": rules_diag["action_rules"],
+        "pending_proposals": rules_diag["pending_proposals"],
+        "last_ai_snapshot": rules_diag["last_ai_snapshot"],
+    }
     payload["notebook"] = [
         n.to_storage_dict() for n in coordinator.notebook_store.notes
     ]

@@ -711,3 +711,93 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_calendar_store_occupancy_effects_utc_until_and_simultaneous_boundaries(
+    hass: HomeAssistant,
+) -> None:
+    """Verify occupancy_effects round-trip, UTC RRULE UNTIL=...Z expansion, and UTC get_next_boundaries."""
+    tz = dt_util.DEFAULT_TIME_ZONE
+    base_day = (dt_util.now() + timedelta(days=1)).date()
+    now = datetime(base_day.year, base_day.month, base_day.day, 18, 0, 0, tzinfo=tz)
+    d0 = base_day
+    d1 = base_day + timedelta(days=7)
+    d2 = base_day + timedelta(days=14)
+
+    store = ButlerCalendarStore(hass)
+    await store.async_load()
+
+    # Compute UTC UNTIL 1 hour after the 3rd weekly occurrence at 20:00 local (timezone-independent)
+    until_utc = dt_util.as_utc(
+        datetime(d2.year, d2.month, d2.day, 21, 0, 0, tzinfo=tz)
+    ).strftime("%Y%m%dT%H%M%SZ")
+
+    counts, _ = await store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Movie Night",
+                "description": "Loft occupied; first floor stays unoccupied.",
+                "start": f"{d0.isoformat()}T20:00:00",
+                "end": f"{d0.isoformat()}T23:00:00",
+                "all_day": False,
+                "spaces": ["loft", "first_floor"],
+                "occupancy_effects": {
+                    "loft": {"min_occupied": 90},
+                    "first_floor": {"max_occupied": 25},
+                },
+            },
+            {
+                "action": "add",
+                "summary": "Weekly Standup",
+                "description": "Recurring with UTC UNTIL.",
+                "start": f"{d0.isoformat()}T20:00:00",
+                "end": f"{d0.isoformat()}T21:00:00",
+                "all_day": False,
+                "rrule": f"FREQ=WEEKLY;UNTIL={until_utc}",
+                "spaces": ["home_office"],
+            },
+        ],
+        now=now,
+        valid_space_ids={"loft", "first_floor", "home_office"},
+    )
+    assert counts == {"added": 2, "updated": 0, "deleted": 0}
+
+    # Both events start at 20:00 -> get_next_boundaries returns both in UTC
+    next_utc, boundaries = store.get_next_boundaries(now)
+    assert next_utc is not None
+    assert next_utc.tzinfo is not None and next_utc.utcoffset() == timedelta(0)
+    assert len(boundaries) == 2
+    assert {ev.summary for _, ev in boundaries} == {"Movie Night", "Weekly Standup"}
+
+    # UTC UNTIL=...Z expands cleanly over 3 weeks and stops before week 4
+    d_end = base_day + timedelta(days=25)
+    dec_events = store.get_events_in_range(
+        datetime(d0.year, d0.month, d0.day, 0, 0, tzinfo=tz),
+        datetime(d_end.year, d_end.month, d_end.day, 0, 0, tzinfo=tz),
+    )
+    standups = [e for e in dec_events if e.summary == "Weekly Standup"]
+    assert [e.start[:10] for e in standups] == [
+        d0.isoformat(),
+        d1.isoformat(),
+        d2.isoformat(),
+    ]
+
+    # Persistence round-trip preserves occupancy_effects
+    store2 = ButlerCalendarStore(hass)
+    await store2.async_load()
+    movie = next(e for e in store2.events if e.summary == "Movie Night")
+    assert movie.occupancy_effects == {
+        "loft": {"min_occupied": 90},
+        "first_floor": {"max_occupied": 25},
+    }
+    expanded_movies = movie.expand_occurrences(
+        datetime(d0.year, d0.month, d0.day, 0, 0, tzinfo=tz),
+        datetime(d0.year, d0.month, d0.day, 23, 59, tzinfo=tz),
+    )
+    assert len(expanded_movies) == 1
+    assert expanded_movies[0].occupancy_effects == {
+        "loft": {"min_occupied": 90},
+        "first_floor": {"max_occupied": 25},
+    }

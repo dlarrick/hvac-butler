@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 DOMAIN = "hvac_butler"
 DEFAULT_NAME = "HVAC Butler"
 
@@ -45,9 +47,11 @@ DEFAULT_MIN_COOL_TEMP = 68.0
 DEFAULT_MAX_COOL_TEMP = 85.0
 DEFAULT_MAX_AI_DELTA_F = 4.0
 
-PRESENCE_ON_DEBOUNCE_MINUTES = 3
-PRESENCE_OFF_DEBOUNCE_MINUTES = 15
 INTRADAY_COOLDOWN_MINUTES = 5
+RULES_TICK_INTERVAL = timedelta(minutes=5)
+COMFORT_BOOST_THROTTLE_PERIOD = timedelta(minutes=45)
+UNAVAILABLE_GRACE_PERIOD = timedelta(hours=1)
+STATE_CHANGE_COALESCE_PERIOD = timedelta(seconds=5)
 
 # External calendar scanning & proactive Q&A defaults
 BUTLER_CALENDAR_ENTITY_ID = "calendar.hvac_butler_notes"

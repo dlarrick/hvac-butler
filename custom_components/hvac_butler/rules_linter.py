@@ -7,7 +7,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from homeassistant.components.alarm_control_panel import AlarmControlPanelEntityFeature
+from homeassistant.components.alarm_control_panel import (
+    AlarmControlPanelEntityFeature,
+    AlarmControlPanelState,
+)
+from homeassistant.components.media_player import MediaPlayerState
+from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import entity_registry as er
@@ -26,14 +31,30 @@ from .rules_store import _find_area_entry, resolve_area_entities
 
 _LOGGER = logging.getLogger(__name__)
 
-_BASE_ALARM_STATES = frozenset({"disarmed", "pending", "arming", "triggered"})
+_BASE_ALARM_STATES = frozenset(
+    {
+        AlarmControlPanelState.DISARMED.value,
+        AlarmControlPanelState.PENDING.value,
+        AlarmControlPanelState.ARMING.value,
+        AlarmControlPanelState.TRIGGERED.value,
+    }
+)
+_BINARY_VALID_STATES = frozenset({STATE_ON, STATE_OFF})
 _DOMAIN_VALID_STATES: dict[str, frozenset[str]] = {
-    "light": frozenset({"on", "off"}),
-    "switch": frozenset({"on", "off"}),
-    "binary_sensor": frozenset({"on", "off"}),
-    "input_boolean": frozenset({"on", "off"}),
+    "light": _BINARY_VALID_STATES,
+    "switch": _BINARY_VALID_STATES,
+    "binary_sensor": _BINARY_VALID_STATES,
+    "input_boolean": _BINARY_VALID_STATES,
     "media_player": frozenset(
-        {"playing", "paused", "idle", "standby", "off", "on", "buffering"}
+        {
+            MediaPlayerState.PLAYING.value,
+            MediaPlayerState.PAUSED.value,
+            MediaPlayerState.IDLE.value,
+            "standby",
+            MediaPlayerState.OFF.value,
+            MediaPlayerState.ON.value,
+            MediaPlayerState.BUFFERING.value,
+        }
     ),
 }
 
@@ -73,23 +94,33 @@ def get_supported_alarm_states(
     states = set(_BASE_ALARM_STATES)
     state_obj = hass.states.get(alarm_entity)
     if state_obj is None:
-        states.update({"armed_home", "armed_away"})
+        states.update(
+            {
+                AlarmControlPanelState.ARMED_HOME.value,
+                AlarmControlPanelState.ARMED_AWAY.value,
+            }
+        )
         return states
 
     raw_feat = state_obj.attributes.get("supported_features")
     if isinstance(raw_feat, int) and raw_feat > 0:
         if raw_feat & AlarmControlPanelEntityFeature.ARM_HOME:
-            states.add("armed_home")
+            states.add(AlarmControlPanelState.ARMED_HOME.value)
         if raw_feat & AlarmControlPanelEntityFeature.ARM_AWAY:
-            states.add("armed_away")
+            states.add(AlarmControlPanelState.ARMED_AWAY.value)
         if raw_feat & AlarmControlPanelEntityFeature.ARM_NIGHT:
-            states.add("armed_night")
+            states.add(AlarmControlPanelState.ARMED_NIGHT.value)
         if raw_feat & AlarmControlPanelEntityFeature.ARM_CUSTOM_BYPASS:
-            states.add("armed_custom_bypass")
+            states.add(AlarmControlPanelState.ARMED_CUSTOM_BYPASS.value)
         if raw_feat & AlarmControlPanelEntityFeature.ARM_VACATION:
-            states.add("armed_vacation")
+            states.add(AlarmControlPanelState.ARMED_VACATION.value)
     else:
-        states.update({"armed_home", "armed_away"})
+        states.update(
+            {
+                AlarmControlPanelState.ARMED_HOME.value,
+                AlarmControlPanelState.ARMED_AWAY.value,
+            }
+        )
 
     cur = str(state_obj.state or "").lower()
     if cur and cur not in INVALID_ENTITY_STATES:
@@ -111,6 +142,64 @@ def _iter_leaves(pred: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             elif key == "not":
                 _walk(val)
         elif isinstance(val, dict):
+            leaves.append((key, val))
+
+    _walk(pred)
+    return leaves
+
+
+def _iter_conjunctive_clauses(pred: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return top-level conjunctive (`all`) child clauses."""
+    if not isinstance(pred, dict) or len(pred) != 1:
+        return []
+    key, val = next(iter(pred.items()))
+    if key == "all" and isinstance(val, list):
+        out: list[dict[str, Any]] = []
+        for child in val:
+            out.extend(_iter_conjunctive_clauses(child))
+        return out
+    return [pred]
+
+
+def _guards_away_states(pred: dict[str, Any], away_states: set[str]) -> bool:
+    """Return True if top-level conjunctive clauses exclude all configured away states."""
+    if not away_states:
+        return True
+    excluded: set[str] = set()
+    for clause in _iter_conjunctive_clauses(pred):
+        key, val = next(iter(clause.items()))
+        if key == "alarm" and isinstance(val, dict):
+            if "not_in" in val:
+                raw = val["not_in"]
+                items = [raw] if isinstance(raw, str) else list(raw or [])
+                excluded.update(str(x).lower() for x in items)
+            if "in" in val:
+                raw = val["in"]
+                items = [raw] if isinstance(raw, str) else list(raw or [])
+                allowed = {str(x).lower() for x in items}
+                if allowed.isdisjoint(away_states):
+                    return True
+        elif key == "not" and isinstance(val, dict) and "alarm" in val:
+            a_spec = val["alarm"]
+            if isinstance(a_spec, dict) and "in" in a_spec:
+                raw = a_spec["in"]
+                items = [raw] if isinstance(raw, str) else list(raw or [])
+                excluded.update(str(x).lower() for x in items)
+    return away_states.issubset(excluded)
+
+
+def _iter_conjunctive_leaves(pred: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Return only leaves that are guaranteed to hold conjunctively (top-level `all`)."""
+    leaves: list[tuple[str, dict[str, Any]]] = []
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, dict) or len(node) != 1:
+            return
+        key, val = next(iter(node.items()))
+        if key == "all" and isinstance(val, list):
+            for child in val:
+                _walk(child)
+        elif key not in VALID_COMBINATORS and isinstance(val, dict):
             leaves.append((key, val))
 
     _walk(pred)
@@ -198,16 +287,25 @@ def lint_rule(
     supported_alarm_states = get_supported_alarm_states(hass, alarm_entity)
 
     leaves = _iter_leaves(when_pred)
-    has_time_window = any(k == "time_window" for k, _ in leaves)
+    conjunctive_leaves = _iter_conjunctive_leaves(when_pred)
+    has_time_window = any(k == "time_window" for k, _ in conjunctive_leaves)
     has_short_edge_bound = any(
         k == "entity"
         and "within_minutes" in s
         and isinstance(s["within_minutes"], (int, float))
         and s["within_minutes"] <= 10
-        for k, s in leaves
+        for k, s in conjunctive_leaves
     )
     uses_light_signal = False
-    guards_armed_away = False
+    away_states = {
+        s
+        for s in (
+            AlarmControlPanelState.ARMED_AWAY.value,
+            AlarmControlPanelState.ARMED_VACATION.value,
+        )
+        if s in supported_alarm_states
+    }
+    guards_armed_away = _guards_away_states(when_pred, away_states)
 
     for leaf_type, spec in leaves:
         if leaf_type == "entity":
@@ -264,16 +362,6 @@ def lint_rule(
                             f"Alarm state '{st}' is not supported by '{alarm_entity}' "
                             f"(supported: {sorted(supported_alarm_states)})"
                         )
-                not_in = [
-                    str(s).lower()
-                    for s in (
-                        [spec["not_in"]]
-                        if isinstance(spec.get("not_in"), str)
-                        else (spec.get("not_in") or [])
-                    )
-                ]
-                if "armed_away" in not_in:
-                    guards_armed_away = True
         elif leaf_type in ("space_certainty", "space_thermal"):
             sid = str(spec.get("space_id") or "")
             if sid not in ("$space", "*") and sid not in configured_space_ids:
@@ -286,12 +374,17 @@ def lint_rule(
                 )
 
     if parsed_occ is not None:
-        raises_occupied = parsed_occ.effect.add_occupied > 0 or (
-            parsed_occ.effect.min_occupied is not None
-            and parsed_occ.effect.min_occupied > 0
+        eff = parsed_occ.effect
+        raises_occupied = eff.add_occupied > 0 or (
+            eff.min_occupied is not None and eff.min_occupied > 0
+        )
+        weakens_away = (
+            raises_occupied
+            or eff.add_unoccupied < 0
+            or (eff.max_unoccupied is not None and eff.max_unoccupied < 95)
         )
         if (
-            raises_occupied
+            weakens_away
             and alarm_entity
             and parsed_occ.priority >= 100
             and not guards_armed_away
@@ -306,6 +399,31 @@ def lint_rule(
             warnings.append(
                 "Light-based occupancy rule has no time_window bound; a forgotten "
                 "lamp could latch occupancy indefinitely"
+            )
+    elif parsed_act is not None and alarm_entity and parsed_act.priority >= 90:
+        # High-priority ActionRules (>=90) sit at or above starter_shift_unoccupied_high_certainty.
+        # Allow unoccupied shifts, no_op holds, contradiction escalation (occupied_gte>=60 &
+        # unoccupied_gte>=60), or rules that explicitly guard away states.
+        is_safe_away_action = (
+            parsed_act.then.action == "no_op"
+            or (
+                parsed_act.then.action == "conform_schedule"
+                and parsed_act.then.schedule == "unoccupied"
+            )
+            or (
+                parsed_act.then.action == "escalate_ai"
+                and any(
+                    k == "space_certainty"
+                    and int(s.get("occupied_gte", 0)) >= 60
+                    and int(s.get("unoccupied_gte", 0)) >= 60
+                    for k, s in conjunctive_leaves
+                )
+            )
+        )
+        if not is_safe_away_action and not guards_armed_away:
+            errors.append(
+                f"ActionRule priority {parsed_act.priority} >= 90 could override "
+                "armed_away vacancy handling; use priority < 90 or guard away alarm states"
             )
 
     return LintResult(valid=not errors, errors=errors, warnings=warnings)
@@ -422,15 +540,19 @@ async def async_adversarial_review_rule(
             suggested_fix=None,
         )
 
-    verdict = str(data.get("verdict") or "approve").strip().lower()
-    if verdict not in ("approve", "revise"):
-        verdict = "approve"
+    verdict = str(data.get("verdict") or "").strip().lower()
     raw_findings = data.get("findings")
     findings = (
         [str(f) for f in raw_findings if str(f).strip()]
         if isinstance(raw_findings, list)
         else []
     )
+    if verdict not in ("approve", "revise"):
+        findings.append(
+            f"Adversarial reviewer returned unrecognized verdict '{verdict}'; "
+            "defaulting safely to 'revise'."
+        )
+        verdict = "revise"
     suggested_fix = (
         data.get("suggested_fix")
         if isinstance(data.get("suggested_fix"), dict)
@@ -482,4 +604,19 @@ async def async_review_rule_proposal(
         alarm_entity=alarm_entity,
         lint_warnings=lint.warnings,
     )
+    if review.suggested_fix is not None:
+        fix_lint = lint_rule(
+            hass,
+            review.suggested_fix,
+            rule_kind,
+            configured_space_ids=configured_space_ids,
+            alarm_entity=alarm_entity,
+            guardrails=guardrails,
+        )
+        if not fix_lint.valid:
+            review.findings.append(
+                "Adversarial reviewer's suggested_fix failed deterministic lint and was discarded: "
+                + "; ".join(fix_lint.errors)
+            )
+            review.suggested_fix = None
     return TwoStageReviewResult(lint=lint, review=review)

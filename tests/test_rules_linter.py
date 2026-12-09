@@ -259,6 +259,71 @@ async def test_stage1_lint_catches_errors_and_warnings(hass: HomeAssistant) -> N
     assert res.valid
     assert any("time_window" in w for w in res.warnings)
 
+    # 6. Priority >= 100 zeroing out unoccupied (max_unoccupied=0) must be rejected
+    zero_away = {
+        "id": "zero_away",
+        "name": "Zero away",
+        "space_id": "first_floor",
+        "priority": 100,
+        "when": {"entity": {"id": "light.living_room_lamp", "in": ["on"]}},
+        "effect": {"max_unoccupied": 0},
+    }
+    res_zero = lint_rule(
+        hass,
+        zero_away,
+        RULE_KIND_OCCUPANCY,
+        configured_space_ids=spaces,
+        alarm_entity="alarm_control_panel.home",
+    )
+    assert not res_zero.valid
+    assert any("armed_away" in e for e in res_zero.errors)
+
+    # 7. Putting time_window inside an OR (`any`) branch must NOT silence the unbounded light warning
+    or_light = {
+        "id": "or_light",
+        "name": "OR light",
+        "space_id": "first_floor",
+        "priority": 50,
+        "when": {
+            "any": [
+                {"time_window": {"after": "18:00", "before": "23:00"}},
+                {"entity": {"id": "light.living_room_lamp", "in": ["on"]}},
+            ]
+        },
+        "effect": {"min_occupied": 85},
+    }
+    res_or = lint_rule(
+        hass,
+        or_light,
+        RULE_KIND_OCCUPANCY,
+        configured_space_ids=spaces,
+        alarm_entity="alarm_control_panel.home",
+    )
+    assert res_or.valid
+    assert any("time_window" in w for w in res_or.warnings)
+
+    # 8. High-priority ActionRule (>=90) overriding armed_away without guard is rejected
+    bad_action_prio = {
+        "id": "force_occ_high",
+        "name": "Force occupied at prio 95",
+        "priority": 95,
+        "when": {"space_certainty": {"space_id": "first_floor", "occupied_gte": 50}},
+        "then": {
+            "spaces": ["first_floor"],
+            "action": "conform_schedule",
+            "schedule": "occupied",
+        },
+    }
+    res_act_away = lint_rule(
+        hass,
+        bad_action_prio,
+        RULE_KIND_ACTION,
+        configured_space_ids=spaces,
+        alarm_entity="alarm_control_panel.home",
+    )
+    assert not res_act_away.valid
+    assert any("armed_away" in e for e in res_act_away.errors)
+
 
 async def test_stage2_adversarial_review_approve_revise_fallback_and_short_circuit(
     hass: HomeAssistant,
@@ -352,7 +417,20 @@ async def test_stage2_adversarial_review_approve_revise_fallback_and_short_circu
     assert res_fb.review.verdict == "skipped"
     assert any("unavailable" in f.lower() for f in res_fb.review.findings)
 
-    # 4. Stage 1 hard error short-circuits Stage 2 (no AI call made)
+    # 4. Unknown verdict fails safe to "revise" (never fails open to "approve")
+    should_fail = False
+    mock_response = {"data": {"verdict": "reject", "findings": []}}
+    res_unk = await async_review_rule_proposal(
+        hass,
+        ai_task_entity="ai_task.gemini",
+        rule_dict=valid_rule,
+        rule_kind=RULE_KIND_OCCUPANCY,
+        configured_space_ids=spaces,
+        alarm_entity="alarm_control_panel.home",
+    )
+    assert res_unk.review.verdict == "revise"
+
+    # 5. Stage 1 hard error short-circuits Stage 2 (no AI call made)
     should_fail = False
     calls_before = len(calls)
     bad_rule = dict(valid_rule, space_id="nonexistent_space")

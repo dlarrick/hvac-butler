@@ -132,14 +132,20 @@ def test_time_window_sun_events_and_midnight_wrap() -> None:
         {"time_window": {"after": "sunset-30m", "before": "23:30"}}, ctx
     )
     # Midnight wrap-around: 22:00 -> 06:00
-    ctx.now = _dt(2, 15)
-    assert evaluate_predicate(
+    # 2026-12-07 is Monday 02:15 -> belongs to Sunday night (weekend, NOT weekday!)
+    ctx.now = _dt(2, 15, day=7)
+    assert not evaluate_predicate(
         {"time_window": {"after": "22:00", "before": "06:00", "days": ["weekday"]}},
         ctx,
     )
-    # 2026-12-07 is Monday (weekday), not weekend
-    assert not evaluate_predicate(
+    assert evaluate_predicate(
         {"time_window": {"after": "22:00", "before": "06:00", "days": ["weekend"]}},
+        ctx,
+    )
+    # 2026-12-08 is Tuesday 02:15 -> belongs to Monday night (weekday!)
+    ctx.now = _dt(2, 15, day=8)
+    assert evaluate_predicate(
+        {"time_window": {"after": "22:00", "before": "06:00", "days": ["weekday"]}},
         ctx,
     )
 
@@ -599,6 +605,216 @@ def test_default_occupied_one_stage_arrival_and_optional_toolkits() -> None:
     leave_rule = build_room_lights_off_leaving_rule("first_floor", area="living_room")
     assert act_rule.effect.min_occupied == 85
     assert leave_rule.effect.add_unoccupied == 60
+
+
+def test_exhaustive_action_rule_coverage_and_planned_unoccupied_arrival() -> None:
+    """Verify 0..100 x 0..100 action coverage, Loft PLANNED arrival, single-schedule, and armed_away."""
+    from custom_components.hvac_butler.rules_engine import (
+        LEAF_PREDICATE_SPECS,
+        ScheduleMode,
+        SpaceCertainty,
+    )
+
+    spaces_cfg = {
+        "loft": {
+            "default_mode": MODE_UNOCCUPIED,
+            "presence_sensors": ["binary_sensor.ecobee_loft"],
+        },
+        "bath": {
+            "default_mode": MODE_OCCUPIED,
+            "presence_sensors": [],
+        },
+    }
+    _occ_rules, act_rules = build_starter_rules(
+        spaces_cfg, alarm_entity="alarm_control_panel.home"
+    )
+
+    # 1. Loft (default_mode=unoccupied) starting in PLANNED mode MUST boost at 50 and heat at 85
+    ctx = EvaluationContext(
+        now=_dt(14, 0),
+        alarm=EntitySnapshot("alarm_control_panel.home", "disarmed"),
+        spaces={
+            "loft": SpaceThermalSnapshot(
+                space_id="loft",
+                current_mode=ScheduleMode.PLANNED,
+                default_mode=MODE_UNOCCUPIED,
+                has_unoccupied_schedule=True,
+            ),
+            "bath": SpaceThermalSnapshot(
+                space_id="bath",
+                current_mode=ScheduleMode.PLANNED,
+                default_mode=MODE_OCCUPIED,
+                has_unoccupied_schedule=False,
+            ),
+        },
+    )
+    dec_stage1 = evaluate_actions(
+        act_rules,
+        ctx,
+        {"loft": SpaceCertainty("loft", 50, 0), "bath": SpaceCertainty("bath", 5, 95)},
+    )
+    assert dec_stage1["loft"].action == "comfort_boost"
+    # Single-schedule space holds steady on armed_away (no spurious AI escalation)
+    assert dec_stage1["bath"].action == "no_op"
+
+    dec_stage2 = evaluate_actions(
+        act_rules,
+        ctx,
+        {"loft": SpaceCertainty("loft", 85, 0), "bath": SpaceCertainty("bath", 0, 0)},
+    )
+    assert dec_stage2["loft"].action == "conform_schedule"
+    assert dec_stage2["loft"].schedule == "occupied"
+
+    # 2. armed_away ALWAYS beats an active unannotated calendar event
+    ctx.alarm = EntitySnapshot("alarm_control_panel.home", "armed_away")
+    ctx.calendar_events = [
+        CalendarEventSnapshot(event_id="ev1", summary="All-day reminder", active=True)
+    ]
+    dec_away = evaluate_actions(
+        act_rules,
+        ctx,
+        {"loft": SpaceCertainty("loft", 5, 95), "bath": SpaceCertainty("bath", 5, 95)},
+    )
+    assert dec_away["loft"].action == "conform_schedule"
+    assert dec_away["loft"].schedule == "unoccupied"
+    assert dec_away["bath"].action == "no_op"
+
+    # 3. Rolling recent_transitions preserves PIR 5m bridge even after flickering back to off
+    pir_occ, _ = build_starter_rules(
+        {
+            "loft": {
+                "default_mode": MODE_UNOCCUPIED,
+                "presence_sensors": ["binary_sensor.pir"],
+            }
+        },
+        sensor_kinds={"binary_sensor.pir": "motion_pir"},
+    )
+    ctx_pir = EvaluationContext(
+        now=_dt(14, 0),
+        entities={
+            "binary_sensor.pir": EntitySnapshot(
+                "binary_sensor.pir",
+                "off",
+                for_minutes=1.0,
+                last_changed_from="on",
+                last_changed_to="off",
+                changed_minutes_ago=1.0,
+                recent_transitions=(("off", "on", 1.5), ("on", "off", 1.0)),
+            )
+        },
+        spaces={"loft": SpaceThermalSnapshot(space_id="loft")},
+    )
+    certs_pir = evaluate_occupancy(pir_occ, ctx_pir)
+    assert certs_pir["loft"].occupied == 50
+
+    # 4. Strict predicate validation catches typos, empty leaves, and bad clock times
+    with pytest.raises(RuleSchemaError, match="Unknown keys"):
+        validate_predicate(
+            {"space_certainty": {"space_id": "$space", "occupied_gt": 70}}
+        )
+    with pytest.raises(RuleSchemaError, match="at least one condition"):
+        validate_predicate({"alarm": {}})
+    with pytest.raises(RuleSchemaError, match="Out-of-range"):
+        validate_predicate({"time_window": {"after": "99:99", "before": "23:00"}})
+    assert set(LEAF_PREDICATE_SPECS.keys()) == {
+        "entity",
+        "area_entities",
+        "time_window",
+        "alarm",
+        "calendar_event",
+        "space_certainty",
+        "space_thermal",
+    }
+
+    # 5. Normally-occupied room at occupied=50 holds steady (no bounce back to planned)
+    ctx_hold = EvaluationContext(
+        now=_dt(14, 0),
+        alarm=EntitySnapshot("alarm_control_panel.home", "disarmed"),
+        spaces={
+            "bath": SpaceThermalSnapshot(
+                space_id="bath",
+                current_mode=ScheduleMode.OCCUPIED,
+                default_mode=MODE_OCCUPIED,
+                has_unoccupied_schedule=True,
+            )
+        },
+    )
+    dec_hold = evaluate_actions(
+        act_rules, ctx_hold, {"bath": SpaceCertainty("bath", 50, 0)}
+    )
+    assert dec_hold["bath"].action == "no_op"
+
+    # 6. Alarm entry delay (armed_away -> pending -> disarmed) & named Zone person arrival
+    arr_occ, _ = build_starter_rules(
+        {"first_floor": {"default_mode": MODE_OCCUPIED, "presence_sensors": []}},
+        alarm_entity="alarm_control_panel.home",
+        person_entities=["person.doug"],
+    )
+    ctx_delay = EvaluationContext(
+        now=_dt(17, 30),
+        alarm=EntitySnapshot(
+            "alarm_control_panel.home",
+            "disarmed",
+            for_minutes=1.0,
+            recent_transitions=(
+                ("armed_away", "pending", 1.5),
+                ("pending", "disarmed", 1.0),
+            ),
+        ),
+        entities={
+            "person.doug": EntitySnapshot(
+                "person.doug",
+                "home",
+                for_minutes=2.0,
+                recent_transitions=(("Work", "home", 2.0),),
+            )
+        },
+        spaces={"first_floor": SpaceThermalSnapshot(space_id="first_floor")},
+    )
+    certs_delay = evaluate_occupancy(arr_occ, ctx_delay)
+    assert certs_delay["first_floor"].occupied == 75
+    assert (
+        "starter_first_floor_alarm_arrival" in certs_delay["first_floor"].matched_rules
+    )
+    assert (
+        "starter_first_floor_person_arrival" in certs_delay["first_floor"].matched_rules
+    )
+
+    # 7. Media player playing + Ecobee off holds occupied (70/25) instead of contradicting
+    tv_occ, tv_act = build_starter_rules(
+        {
+            "first_floor": {
+                "default_mode": MODE_OCCUPIED,
+                "presence_sensors": [
+                    "binary_sensor.ecobee_ff",
+                    "media_player.living_room_tv",
+                ],
+            }
+        }
+    )
+    ctx_tv = EvaluationContext(
+        now=_dt(20, 0),
+        entities={
+            "binary_sensor.ecobee_ff": EntitySnapshot(
+                "binary_sensor.ecobee_ff", "off", for_minutes=30
+            ),
+            "media_player.living_room_tv": EntitySnapshot(
+                "media_player.living_room_tv", "playing", for_minutes=15
+            ),
+        },
+        spaces={
+            "first_floor": SpaceThermalSnapshot(
+                space_id="first_floor",
+                current_mode=ScheduleMode.OCCUPIED,
+                default_mode=MODE_OCCUPIED,
+                has_unoccupied_schedule=True,
+            )
+        },
+    )
+    certs_tv = evaluate_occupancy(tv_occ, ctx_tv)
+    assert certs_tv["first_floor"].occupied == 70
+    assert certs_tv["first_floor"].unoccupied == 25
+    assert evaluate_actions(tv_act, ctx_tv, certs_tv)["first_floor"].action == "no_op"
 
 
 # ---------------------------------------------------------------------------

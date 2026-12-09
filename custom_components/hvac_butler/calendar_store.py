@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from dateutil.rrule import rrulestr
@@ -15,8 +16,46 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DAYS_OF_WEEK, DOMAIN
+from .rules_engine import OccupancyEffect, RuleSchemaError
 
 _LOGGER = logging.getLogger(__name__)
+_RRULE_UNTIL_UTC_RE = re.compile(r"(UNTIL=)(\d{8}T\d{6})Z\b", re.IGNORECASE)
+
+
+def _localize_rrule_until(rrule_str: str) -> str:
+    """Convert UTC `UNTIL=YYYYMMDDTHHMMSSZ` into naive local wall time for dateutil."""
+
+    def _repl(m: re.Match[str]) -> str:
+        utc_dt = datetime.strptime(m.group(2), "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
+        local_naive = dt_util.as_local(utc_dt).replace(tzinfo=None)
+        return f"{m.group(1)}{local_naive.strftime('%Y%m%dT%H%M%S')}"
+
+    return _RRULE_UNTIL_UTC_RE.sub(_repl, rrule_str)
+
+
+def _sanitize_occupancy_effects(
+    raw: Any, valid_space_ids: set[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Validate and normalize optional per-space occupancy_effects dicts."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for sid, eff_raw in raw.items():
+        space_key = str(sid).strip()
+        if not space_key or not isinstance(eff_raw, dict):
+            continue
+        if (
+            valid_space_ids is not None
+            and space_key not in ("$space", "*")
+            and space_key not in valid_space_ids
+        ):
+            continue
+        try:
+            out[space_key] = OccupancyEffect.from_dict(eff_raw).to_dict()
+        except RuleSchemaError:
+            continue
+    return out
+
 
 CALENDAR_STORAGE_VERSION = 1
 CALENDAR_STORAGE_KEY = f"{DOMAIN}.calendar_notes"
@@ -42,6 +81,7 @@ class ButlerCalendarEvent:
     source_event_key: str | None = None
     source_summary: str | None = None
     source_uid: str | None = None
+    occupancy_effects: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def start_dt(self) -> datetime:
         """Return timezone-aware local start datetime for range comparisons."""
@@ -75,22 +115,26 @@ class ButlerCalendarEvent:
         self, window_start: datetime, window_end: datetime
     ) -> list[ButlerCalendarEvent]:
         """Expand this event (single or recurring) into concrete occurrences overlapping [window_start, window_end)."""
-        w_start = dt_util.as_local(window_start)
-        w_end = dt_util.as_local(window_end)
+        w_start_utc = dt_util.as_utc(window_start)
+        w_end_utc = dt_util.as_utc(window_end)
+        w_start_local = dt_util.as_local(w_start_utc)
+        w_end_local = dt_util.as_local(w_end_utc)
         s_dt = self.start_dt()
         e_dt = self.end_dt()
+        s_utc = dt_util.as_utc(s_dt)
+        e_utc = dt_util.as_utc(e_dt)
 
         if not self.rrule:
-            if e_dt > w_start and s_dt < w_end:
+            if e_utc > w_start_utc and s_utc < w_end_utc:
                 return [self]
             return []
 
         tz = dt_util.DEFAULT_TIME_ZONE
         naive_start = s_dt.replace(tzinfo=None)
         try:
-            rule = rrulestr(self.rrule, dtstart=naive_start)
+            rule = rrulestr(_localize_rrule_until(self.rrule), dtstart=naive_start)
         except (ValueError, TypeError):
-            if e_dt > w_start and s_dt < w_end:
+            if e_utc > w_start_utc and s_utc < w_end_utc:
                 return [self]
             return []
 
@@ -98,10 +142,12 @@ class ButlerCalendarEvent:
             day_span = max(1, (e_dt.date() - s_dt.date()).days)
             duration = timedelta(days=day_span)
         else:
-            duration = max(timedelta(minutes=1), e_dt - s_dt)
+            duration = max(timedelta(minutes=1), e_utc - s_utc)
 
-        search_start = (w_start - duration).replace(tzinfo=None)
-        search_end = w_end.replace(tzinfo=None)
+        search_start = (w_start_local - duration - timedelta(hours=2)).replace(
+            tzinfo=None
+        )
+        search_end = (w_end_local + timedelta(hours=2)).replace(tzinfo=None)
         excluded = set(self.exdates)
         occurrences: list[ButlerCalendarEvent] = []
 
@@ -111,17 +157,23 @@ class ButlerCalendarEvent:
                 occ_end_date = occ_start_date + timedelta(days=day_span)
                 occ_start_str = occ_start_date.isoformat()
                 occ_end_str = occ_end_date.isoformat()
-                occ_start_dt = datetime.combine(occ_start_date, time.min, tzinfo=tz)
-                occ_end_dt = datetime.combine(occ_end_date, time.min, tzinfo=tz)
+                occ_start_utc = dt_util.as_utc(
+                    datetime.combine(occ_start_date, time.min, tzinfo=tz)
+                )
+                occ_end_utc = dt_util.as_utc(
+                    datetime.combine(occ_end_date, time.min, tzinfo=tz)
+                )
             else:
                 occ_start_dt = occ_naive.replace(tzinfo=tz)
-                occ_end_dt = occ_start_dt + duration
+                occ_start_utc = dt_util.as_utc(occ_start_dt)
+                occ_end_utc = occ_start_utc + duration
+                occ_end_dt = dt_util.as_local(occ_end_utc)
                 occ_start_str = occ_start_dt.isoformat()
                 occ_end_str = occ_end_dt.isoformat()
 
             if occ_start_str in excluded or occ_start_str[:10] in excluded:
                 continue
-            if occ_end_dt > w_start and occ_start_dt < w_end:
+            if occ_end_utc > w_start_utc and occ_start_utc < w_end_utc:
                 occurrences.append(
                     ButlerCalendarEvent(
                         uid=self.uid,
@@ -135,25 +187,35 @@ class ButlerCalendarEvent:
                         rrule=self.rrule,
                         exdates=list(self.exdates),
                         playbook=self.playbook,
+                        source_calendar=self.source_calendar,
+                        source_event_key=self.source_event_key,
+                        source_summary=self.source_summary,
+                        source_uid=self.source_uid,
+                        occupancy_effects=dict(self.occupancy_effects),
                     )
                 )
         return occurrences
 
     def has_occurrence_at_or_after(self, cutoff: datetime) -> bool:
         """Return True if this event (or any recurrence of it) ends at or after `cutoff`."""
-        cutoff_local = dt_util.as_local(cutoff)
+        cutoff_utc = dt_util.as_utc(cutoff)
         s_dt = self.start_dt()
         e_dt = self.end_dt()
+        s_utc = dt_util.as_utc(s_dt)
+        e_utc = dt_util.as_utc(e_dt)
         if not self.rrule:
-            return e_dt >= cutoff_local
+            return e_utc >= cutoff_utc
 
-        duration = max(timedelta(minutes=1), e_dt - s_dt)
+        duration = max(timedelta(minutes=1), e_utc - s_utc)
+        cutoff_local = dt_util.as_local(cutoff_utc - duration - timedelta(hours=2))
         try:
-            rule = rrulestr(self.rrule, dtstart=s_dt.replace(tzinfo=None))
-            nxt = rule.after((cutoff_local - duration).replace(tzinfo=None), inc=True)
+            rule = rrulestr(
+                _localize_rrule_until(self.rrule), dtstart=s_dt.replace(tzinfo=None)
+            )
+            nxt = rule.after(cutoff_local.replace(tzinfo=None), inc=True)
             return nxt is not None
         except (ValueError, TypeError):
-            return e_dt >= cutoff_local
+            return e_utc >= cutoff_utc
 
     def to_ha_calendar_event(self) -> CalendarEvent:
         """Convert to Home Assistant's native CalendarEvent object."""
@@ -301,8 +363,8 @@ def _normalize_event_times(
     else:
         e_dt = dt_util.as_local(e_dt)
 
-    if e_dt <= s_dt:
-        e_dt = s_dt + timedelta(hours=1)
+    if dt_util.as_utc(e_dt) <= dt_util.as_utc(s_dt):
+        e_dt = dt_util.as_local(dt_util.as_utc(s_dt) + timedelta(hours=1))
 
     return s_dt.isoformat(), e_dt.isoformat(), False
 
@@ -322,11 +384,11 @@ def _normalize_rrule(raw_rrule: Any, start_iso: str, all_day: bool) -> str | Non
         else:
             parsed = dt_util.parse_datetime(start_iso)
             dtstart = (
-                parsed.replace(tzinfo=None)
+                dt_util.as_local(parsed).replace(tzinfo=None)
                 if parsed is not None
                 else datetime.combine(date.fromisoformat(start_iso[:10]), time.min)
             )
-        rrulestr(cleaned, dtstart=dtstart)
+        rrulestr(_localize_rrule_until(cleaned), dtstart=dtstart)
     except (ValueError, TypeError) as err:
         _LOGGER.warning("Ignoring invalid RRULE %r: %s", raw_rrule, err)
         return None
@@ -412,6 +474,11 @@ class ButlerCalendarStore:
                                 if raw.get("source_uid")
                                 else None
                             ),
+                            occupancy_effects=(
+                                dict(raw["occupancy_effects"])
+                                if isinstance(raw.get("occupancy_effects"), dict)
+                                else {}
+                            ),
                         )
                     )
                 except (KeyError, ValueError, TypeError):
@@ -451,18 +518,19 @@ class ButlerCalendarStore:
                 result.extend(ev.expand_occurrences(start_dt, end_dt))
             except ValueError:
                 continue
-        result.sort(key=lambda e: (e.start_dt(), e.summary))
+        result.sort(key=lambda e: (dt_util.as_utc(e.start_dt()), e.summary))
         return result
 
     def get_upcoming_events(
         self, now: datetime, days: int = 30
     ) -> list[ButlerCalendarEvent]:
         """Return master events (1 per recurring series) active or upcoming within `days`."""
-        window_end = now + timedelta(days=days)
+        now_utc = dt_util.as_utc(now)
+        window_end = now_utc + timedelta(days=days)
         result: list[ButlerCalendarEvent] = []
         for ev in self._events:
             try:
-                if ev.expand_occurrences(now, window_end):
+                if ev.expand_occurrences(now_utc, window_end):
                     result.append(ev)
             except ValueError:
                 continue
@@ -470,12 +538,12 @@ class ButlerCalendarStore:
 
     def get_current_or_next_event(self, now: datetime) -> ButlerCalendarEvent | None:
         """Return the currently active occurrence, or the soonest upcoming occurrence."""
-        now_local = dt_util.as_local(now)
-        upcoming = self.get_events_in_range(now_local, now_local + timedelta(days=366))
+        now_utc = dt_util.as_utc(now)
+        upcoming = self.get_events_in_range(now_utc, now_utc + timedelta(days=366))
         if not upcoming:
             return None
-        # Prefer an active event over a future one
-        active = [ev for ev in upcoming if ev.start_dt() <= now_local]
+        # Prefer an active event over a future one (UTC comparison)
+        active = [ev for ev in upcoming if dt_util.as_utc(ev.start_dt()) <= now_utc]
         if active:
             return active[0]
         return upcoming[0]
@@ -486,24 +554,43 @@ class ButlerCalendarStore:
             ev.format_day_note() for ev in self.get_events_in_range(start_dt, end_dt)
         ]
 
-    def get_next_boundary(
+    def get_next_boundaries(
         self, now: datetime
-    ) -> tuple[datetime, str, ButlerCalendarEvent] | None:
-        """Return the earliest future (timestamp, 'start'|'end', event) for timed events."""
-        now_local = dt_util.as_local(now)
-        best: tuple[datetime, str, ButlerCalendarEvent] | None = None
-        for ev in self.get_events_in_range(now_local, now_local + timedelta(days=366)):
+    ) -> tuple[datetime, list[tuple[str, ButlerCalendarEvent]]] | None:
+        """Return the earliest future UTC timestamp and ALL (phase, event) boundaries at it."""
+        now_utc = dt_util.as_utc(now)
+        best_ts: datetime | None = None
+        events_at_best: list[tuple[str, ButlerCalendarEvent]] = []
+        for ev in self.get_events_in_range(now_utc, now_utc + timedelta(days=366)):
             if ev.all_day:
                 continue
             try:
-                s_dt = ev.start_dt()
-                e_dt = ev.end_dt()
+                s_utc = dt_util.as_utc(ev.start_dt())
+                e_utc = dt_util.as_utc(ev.end_dt())
             except ValueError:
                 continue
-            for ts, phase in ((s_dt, "start"), (e_dt, "end")):
-                if ts > now_local and (best is None or ts < best[0]):
-                    best = (ts, phase, ev)
-        return best
+            for ts_utc, phase in ((s_utc, "start"), (e_utc, "end")):
+                if ts_utc <= now_utc:
+                    continue
+                if best_ts is None or ts_utc < best_ts:
+                    best_ts = ts_utc
+                    events_at_best = [(phase, ev)]
+                elif ts_utc == best_ts:
+                    events_at_best.append((phase, ev))
+        if best_ts is None:
+            return None
+        return best_ts, events_at_best
+
+    def get_next_boundary(
+        self, now: datetime
+    ) -> tuple[datetime, str, ButlerCalendarEvent] | None:
+        """Return the earliest future (local_timestamp, 'start'|'end', event) for timed events."""
+        nxt = self.get_next_boundaries(now)
+        if nxt is None:
+            return None
+        ts_utc, items = nxt
+        phase, ev = items[0]
+        return dt_util.as_local(ts_utc), phase, ev
 
     def get_event(self, uid: str) -> ButlerCalendarEvent | None:
         """Return a master ButlerCalendarEvent by uid, or None if not found."""
@@ -558,6 +645,7 @@ class ButlerCalendarStore:
         all_day: bool,
         spaces: list[str] | None = None,
         playbook: str | None = None,
+        occupancy_effects: dict[str, dict[str, Any]] | None = None,
         source_calendar: str,
         source_event_key: str,
         valid_space_ids: set[str] | None = None,
@@ -580,6 +668,7 @@ class ButlerCalendarStore:
             and (valid_space_ids is None or s in valid_space_ids)
         ]
         clean_pb = str(playbook).strip() if playbook else None
+        clean_effects = _sanitize_occupancy_effects(occupancy_effects, valid_space_ids)
 
         target = self.get_event(existing_uid) if existing_uid else None
         if target is None:
@@ -596,6 +685,8 @@ class ButlerCalendarStore:
             target.all_day = norm_all_day
             target.spaces = clean_spaces
             target.playbook = clean_pb
+            if occupancy_effects is not None:
+                target.occupancy_effects = clean_effects
             target.source_calendar = source_calendar
             target.source_event_key = source_event_key
             ev = target
@@ -612,6 +703,7 @@ class ButlerCalendarStore:
                 playbook=clean_pb,
                 source_calendar=source_calendar,
                 source_event_key=source_event_key,
+                occupancy_effects=clean_effects,
             )
             self._events.append(ev)
 
@@ -702,6 +794,10 @@ class ButlerCalendarStore:
                 if isinstance(raw_pb, str) and raw_pb.strip()
                 else None
             )
+            has_occ_eff = "occupancy_effects" in raw
+            occ_effects = _sanitize_occupancy_effects(
+                raw.get("occupancy_effects"), valid_space_ids
+            )
 
             if action == "update":
                 uid = str(raw.get("uid", "")).strip()
@@ -715,6 +811,8 @@ class ButlerCalendarStore:
                     existing.spaces = spaces
                     existing.rrule = rrule
                     existing.playbook = playbook
+                    if has_occ_eff:
+                        existing.occupancy_effects = occ_effects
                     counts["updated"] += 1
                     affected.append(existing)
                     continue
@@ -730,6 +828,7 @@ class ButlerCalendarStore:
                 created_at=now_dt.isoformat(),
                 rrule=rrule,
                 playbook=playbook,
+                occupancy_effects=occ_effects,
             )
             self._events.append(new_ev)
             counts["added"] += 1

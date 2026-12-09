@@ -8,7 +8,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from homeassistant.const import CONF_NAME
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.core import (
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    State,
+    SupportsResponse,
+)
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.hvac_butler.const import (
@@ -516,14 +522,10 @@ async def test_sensors_restore_state_across_restart(hass: HomeAssistant) -> None
 async def test_startup_and_offline_alarm_presence_transitions_ignored(
     hass: HomeAssistant,
 ) -> None:
-    """Startup (None -> state) and offline (unavailable -> state) transitions must not trigger revisions."""
+    """Startup (None -> state) and offline (unavailable -> state) transitions must not trigger rule eval."""
     from homeassistant.core import Event, State
 
     from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
-    from custom_components.hvac_butler.presence import (
-        OccupancyState,
-        SpacePresenceConfig,
-    )
 
     coordinator = HvacButlerCoordinator(
         hass,
@@ -534,25 +536,15 @@ async def test_startup_and_offline_alarm_presence_transitions_ignored(
             CONF_SPACES: [],
         },
     )
-    coordinator.occupancy_tracker.configure(
-        [
-            SpacePresenceConfig(
-                space_id="living_room",
-                sensors=["binary_sensor.lr_motion"],
-                default_mode=MODE_OCCUPIED,
-                has_unoccupied_schedule=True,
-            )
-        ]
-    )
-    coordinator.async_run_intraday_revision = AsyncMock()
+    coordinator.async_evaluate_rules = AsyncMock()
 
-    # 1. Alarm: None -> disarmed, unavailable -> disarmed, armed_home -> disarmed -> all ignored
+    # 1. Alarm: None -> disarmed, unavailable -> disarmed, unknown -> disarmed (no prior valid state) -> ignored
     for old_s in (
         None,
         State("alarm_control_panel.home", "unavailable"),
         State("alarm_control_panel.home", "unknown"),
-        State("alarm_control_panel.home", "armed_home"),
     ):
+        coordinator._last_valid_state.clear()
         ev = Event(
             "state_changed",
             {
@@ -561,13 +553,11 @@ async def test_startup_and_offline_alarm_presence_transitions_ignored(
                 "new_state": State("alarm_control_panel.home", "disarmed"),
             },
         )
-        coordinator._handle_alarm_change(ev)
+        coordinator._handle_watched_state_change(ev)
 
-    await hass.async_block_till_done()
-    coordinator.async_run_intraday_revision.assert_not_called()
-
-    # 2. Presence: None -> on and unavailable -> on -> no debounce timers scheduled
+    # 2. Sensor: None -> on and unavailable -> on (with no prior valid state) -> ignored
     for old_s in (None, State("binary_sensor.lr_motion", "unavailable")):
+        coordinator._last_valid_state.clear()
         ev = Event(
             "state_changed",
             {
@@ -576,171 +566,347 @@ async def test_startup_and_offline_alarm_presence_transitions_ignored(
                 "new_state": State("binary_sensor.lr_motion", "on"),
             },
         )
-        coordinator._handle_presence_change(ev)
+        coordinator._handle_watched_state_change(ev)
 
-    assert (
-        coordinator.occupancy_tracker.get_occupancy_state("living_room")
-        == OccupancyState.UNOCCUPIED
-    )
-    assert coordinator.occupancy_tracker._spaces["living_room"].timer_cancel is None
-
-    # 3. Genuine armed_away -> disarmed DOES trigger intraday revision
-    real_ev = Event(
-        "state_changed",
-        {
-            "entity_id": "alarm_control_panel.home",
-            "old_state": State("alarm_control_panel.home", "armed_away"),
-            "new_state": State("alarm_control_panel.home", "disarmed"),
-        },
-    )
-    coordinator._handle_alarm_change(real_ev)
     await hass.async_block_till_done()
-    coordinator.async_run_intraday_revision.assert_called_once()
+    coordinator.async_evaluate_rules.assert_not_called()
+
+    # 3. Genuine armed_away -> unavailable -> disarmed recovers and triggers rule evaluation immediately
+    coordinator._handle_watched_state_change(
+        Event(
+            "state_changed",
+            {
+                "entity_id": "alarm_control_panel.home",
+                "old_state": State("alarm_control_panel.home", "armed_away"),
+                "new_state": State("alarm_control_panel.home", "unavailable"),
+            },
+        )
+    )
+    # Dropping offline starts the 1h grace window without flapping rules
+    await hass.async_block_till_done()
+    assert coordinator.async_evaluate_rules.await_count == 0
+    coordinator._handle_watched_state_change(
+        Event(
+            "state_changed",
+            {
+                "entity_id": "alarm_control_panel.home",
+                "old_state": State("alarm_control_panel.home", "unavailable"),
+                "new_state": State("alarm_control_panel.home", "disarmed"),
+            },
+        )
+    )
+    await hass.async_block_till_done()
+    assert coordinator.async_evaluate_rules.await_count == 1
+    assert coordinator._entity_transitions["alarm_control_panel.home"][-1][:2] == (
+        "armed_away",
+        "disarmed",
+    )
+
+    # 4. Recovery to same valid state (disarmed -> unavailable -> disarmed) ALSO re-evaluates rules
+    coordinator._handle_watched_state_change(
+        Event(
+            "state_changed",
+            {
+                "entity_id": "alarm_control_panel.home",
+                "old_state": State("alarm_control_panel.home", "disarmed"),
+                "new_state": State("alarm_control_panel.home", "unavailable"),
+            },
+        )
+    )
+    coordinator._handle_watched_state_change(
+        Event(
+            "state_changed",
+            {
+                "entity_id": "alarm_control_panel.home",
+                "old_state": State("alarm_control_panel.home", "unavailable"),
+                "new_state": State("alarm_control_panel.home", "disarmed"),
+            },
+        )
+    )
+    await hass.async_block_till_done()
+    assert coordinator.async_evaluate_rules.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
+async def test_coordinator_deterministic_rules_living_room_poc_and_cooldowns(
     hass: HomeAssistant,
 ) -> None:
-    """Multi-sensor spaces require ALL sensors off for vacancy; off->on arrival bypasses cooldown."""
+    """End-to-end PoC: Living Room HA Area light restores First Floor + comfort_boost at 0 LLM calls."""
+    from datetime import datetime, timedelta
     from unittest.mock import patch
 
-    from homeassistant.core import Event, State
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import entity_registry as er
+
+    from custom_components.hvac_butler.const import BUTLER_PRESET_NAME, MODE_UNOCCUPIED
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+    from custom_components.hvac_butler.rules_engine import (
+        OccupancyEffect,
+        OccupancyRule,
+        ScheduleMode,
+        build_room_activity_rule,
+        build_starter_rules,
+    )
+
+    area_reg = ar.async_get(hass)
+    ent_reg = er.async_get(hass)
+    living_area = area_reg.async_create("Living Room")
+    lamp_ent = ent_reg.async_get_or_create("light", "test_lights", "reading_lamp")
+    ent_reg.async_update_entity(lamp_ent.entity_id, area_id=living_area.id)
+
+    hass.states.async_set(
+        "climate.first_floor_space",
+        "heat_cool",
+        {
+            "space_id": "first_floor",
+            "friendly_name": "First Floor Space",
+            "current_temperature": 66.0,
+            "preset_mode": BUTLER_PRESET_NAME,
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+        },
+    )
+    hass.states.async_set(
+        "climate.loft_space",
+        "heat_cool",
+        {
+            "space_id": "loft",
+            "friendly_name": "Loft Space",
+            "current_temperature": 65.0,
+            "preset_mode": BUTLER_PRESET_NAME,
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+        },
+    )
+    hass.states.async_set("alarm_control_panel.home", "disarmed")
+    hass.states.async_set("binary_sensor.ecobee_ff", "off")
+    hass.states.async_set("binary_sensor.ecobee_loft", "on")
+    hass.states.async_set(lamp_ent.entity_id, "on")
+
+    # Backdate last_changed so for_minutes thresholds are satisfied (local TZ!)
     from homeassistant.util import dt as dt_util
 
-    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
-    from custom_components.hvac_butler.presence import (
-        OccupancyState,
-        SpacePresenceConfig,
+    now_eve = datetime(2026, 12, 7, 19, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+    hass.states.get("binary_sensor.ecobee_ff").last_changed = now_eve - timedelta(
+        minutes=60
     )
+    hass.states.get("binary_sensor.ecobee_loft").last_changed = now_eve - timedelta(
+        minutes=5
+    )
+    hass.states.get(lamp_ent.entity_id).last_changed = now_eve - timedelta(minutes=5)
+
+    occ_blocks = [
+        {
+            "from": "00:00:00",
+            "to": "24:00:00",
+            "data": {"hvac_mode": "heat_cool", "heat_to": 68.0, "cool_to": 75.0},
+        }
+    ]
+    unocc_blocks = [
+        {
+            "from": "00:00:00",
+            "to": "24:00:00",
+            "data": {"hvac_mode": "heat_cool", "heat_to": 62.0, "cool_to": 78.0},
+        }
+    ]
+    sched_store: dict[str, dict[str, Any]] = {
+        "schedule.ff_occ": {d: occ_blocks for d in DAYS_OF_WEEK},
+        "schedule.ff_unocc": {d: unocc_blocks for d in DAYS_OF_WEEK},
+        "schedule.ff_butler": {d: unocc_blocks for d in DAYS_OF_WEEK},
+        "schedule.loft_occ": {d: occ_blocks for d in DAYS_OF_WEEK},
+        "schedule.loft_unocc": {d: unocc_blocks for d in DAYS_OF_WEEK},
+        "schedule.loft_butler": {d: unocc_blocks for d in DAYS_OF_WEEK},
+    }
+
+    async def _fake_get_schedule(call: ServiceCall) -> dict[str, Any]:
+        eid = call.data["entity_id"]
+        return {eid: sched_store[eid]}
+
+    hass.services.async_register(
+        "schedule",
+        "get_schedule",
+        _fake_get_schedule,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    boost_calls: list[dict[str, Any]] = []
+
+    async def _fake_boost(call: ServiceCall) -> None:
+        boost_calls.append(dict(call.data))
+
+    hass.services.async_register("hvac_fusion", "comfort_boost", _fake_boost)
+
+    written_schedules: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fake_write_schedule(_hass, eid, _name, payload):
+        written_schedules.append((eid, payload))
+        sched_store[eid] = payload
 
     coordinator = HvacButlerCoordinator(
         hass,
-        "multi_presence",
+        "poc_rules",
         {
             CONF_NAME: "HVAC Butler",
+            CONF_ALARM_ENTITY: "alarm_control_panel.home",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.first_floor_space",
                     CONF_OCCUPIED_SCHEDULE: "schedule.ff_occ",
                     CONF_UNOCCUPIED_SCHEDULE: "schedule.ff_unocc",
                     CONF_DEFAULT_MODE: MODE_OCCUPIED,
-                    CONF_PRESENCE_SENSORS: [
-                        "binary_sensor.kitchen",
-                        "binary_sensor.dining",
-                    ],
-                }
+                    CONF_PRESENCE_SENSORS: ["binary_sensor.ecobee_ff"],
+                },
+                {
+                    CONF_CLIMATE_ENTITY: "climate.loft_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.loft_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.loft_unocc",
+                    CONF_DEFAULT_MODE: MODE_UNOCCUPIED,
+                    CONF_PRESENCE_SENSORS: ["binary_sensor.ecobee_loft"],
+                },
             ],
         },
     )
-    # Seed kitchen ON with device_class=motion (PIR) so space starts occupied/suspected
-    hass.states.async_set("binary_sensor.kitchen", "on", {"device_class": "motion"})
-    hass.states.async_set("binary_sensor.dining", "off", {"device_class": "motion"})
-    scheduled: list[tuple[float, Any]] = []
+    coordinator.butler_schedules = {
+        "first_floor": "schedule.ff_butler",
+        "loft": "schedule.loft_butler",
+    }
+    coordinator._space_current_mode = {
+        "first_floor": ScheduleMode.UNOCCUPIED,
+        "loft": ScheduleMode.UNOCCUPIED,
+    }
+    await coordinator.journal.async_load()
+    await coordinator.calendar_store.async_load()
+    await coordinator.notebook_store.async_load()
+    await coordinator.rules_store.async_load()
 
-    def _fake_call_later(_hass, delay, action):
-        scheduled.append((delay, action))
-        return lambda: None
-
+    starter_occ, starter_act = build_starter_rules(
+        {
+            "first_floor": {
+                "default_mode": MODE_OCCUPIED,
+                "presence_sensors": ["binary_sensor.ecobee_ff"],
+            },
+            "loft": {
+                "default_mode": MODE_UNOCCUPIED,
+                "presence_sensors": ["binary_sensor.ecobee_loft"],
+            },
+        },
+        alarm_entity="alarm_control_panel.home",
+    )
+    await coordinator.rules_store.async_seed_starter_rules(starter_occ, starter_act)
+    # Add the Living Room evening lights rule
+    await coordinator.rules_store.async_upsert_occupancy_rule(
+        build_room_activity_rule("first_floor", area=living_area.id)
+    )
     coordinator.async_run_intraday_revision = AsyncMock()
 
-    with patch(
-        "custom_components.hvac_butler.presence.async_call_later",
-        side_effect=_fake_call_later,
+    with (
+        patch(
+            "custom_components.hvac_butler.coordinator.async_write_butler_schedule",
+            side_effect=_fake_write_schedule,
+        ),
+        patch(
+            "custom_components.hvac_butler.coordinator.dt_util.now",
+            return_value=now_eve,
+        ),
+        patch.object(
+            coordinator,
+            "_get_sun_times",
+            return_value=(
+                now_eve.replace(hour=7, minute=15),
+                now_eve.replace(hour=16, minute=45),
+            ),
+        ),
     ):
-        coordinator.occupancy_tracker.configure(
-            [
-                SpacePresenceConfig(
-                    space_id="first_floor",
-                    sensors=["binary_sensor.kitchen", "binary_sensor.dining"],
-                    default_mode=MODE_OCCUPIED,
-                    has_unoccupied_schedule=True,
-                )
-            ]
+        res1 = await coordinator.async_evaluate_rules(
+            trigger_event=f"state_change:{lamp_ent.entity_id}:off->on"
         )
-        # Clear initial continued_occupied timer from startup seeding
-        scheduled.clear()
-        coordinator.occupancy_tracker._spaces[
-            "first_floor"
-        ].state = OccupancyState.OCCUPIED
-
-        # 1. Kitchen is ON, Dining turns OFF -> space is still occupied, so NO off timer scheduled
-        coordinator._handle_presence_change(
-            Event(
-                "state_changed",
-                {
-                    "entity_id": "binary_sensor.dining",
-                    "old_state": State(
-                        "binary_sensor.dining", "on", {"device_class": "motion"}
-                    ),
-                    "new_state": State(
-                        "binary_sensor.dining", "off", {"device_class": "motion"}
-                    ),
-                },
-            )
-        )
-        assert scheduled == []
-
-        # 2. Now Kitchen also turns OFF -> all sensors off -> 15m suspected_unoccupied timer scheduled
-        hass.states.async_set(
-            "binary_sensor.kitchen", "off", {"device_class": "motion"}
-        )
-        coordinator._handle_presence_change(
-            Event(
-                "state_changed",
-                {
-                    "entity_id": "binary_sensor.kitchen",
-                    "old_state": State(
-                        "binary_sensor.kitchen", "on", {"device_class": "motion"}
-                    ),
-                    "new_state": State(
-                        "binary_sensor.kitchen", "off", {"device_class": "motion"}
-                    ),
-                },
-            )
-        )
-        assert len(scheduled) == 1
-        assert scheduled[0][0] == 15 * 60
-
-        # Simulate prior off revision recently (within cooldown) and space now unoccupied
-        coordinator._last_intraday_by_space["first_floor"] = dt_util.now()
-        coordinator.occupancy_tracker._spaces[
-            "first_floor"
-        ].state = OccupancyState.UNOCCUPIED
-
-        # 3. Dining turns ON -> 3m arrival debounce fires and MUST bypass cooldown
-        scheduled.clear()
-        hass.states.async_set("binary_sensor.dining", "on", {"device_class": "motion"})
-        coordinator._handle_presence_change(
-            Event(
-                "state_changed",
-                {
-                    "entity_id": "binary_sensor.dining",
-                    "old_state": State(
-                        "binary_sensor.dining", "off", {"device_class": "motion"}
-                    ),
-                    "new_state": State(
-                        "binary_sensor.dining", "on", {"device_class": "motion"}
-                    ),
-                },
-            )
-        )
-        assert len(scheduled) == 1
-        assert scheduled[0][0] == 3 * 60
-
-        # Fire the debounced callback
-        scheduled[0][1](dt_util.now())
         await hass.async_block_till_done()
 
-        coordinator.async_run_intraday_revision.assert_awaited_once()
+        # First Floor restored to occupied + comfort_boost (66°F vs 68°F target) at 0 LLM calls!
+        assert res1["decisions"]["first_floor"].action == "conform_schedule"
+        assert res1["decisions"]["first_floor"].schedule == "occupied"
+        assert any(eid == "schedule.ff_butler" for eid, _ in written_schedules)
+        # Loft got Stage-1 comfort_boost (Ecobee on 5m -> occupied=50)
+        assert res1["decisions"]["loft"].action == "comfort_boost"
+        assert len(boost_calls) == 2
+        coordinator.async_run_intraday_revision.assert_not_called()
+
+        # 5-minute tick later: Loft comfort_boost MUST be suppressed by per-space cooldown
+        await coordinator.async_evaluate_rules(trigger_event="periodic_tick")
+        await hass.async_block_till_done()
+        assert len(boost_calls) == 2
+
+        # Contradiction escalation: add conflicting rule -> escalates ONCE, suppresses jitter
+        await coordinator.rules_store.async_upsert_occupancy_rule(
+            OccupancyRule(
+                id="contradiction_test",
+                name="Contradiction",
+                space_id="first_floor",
+                priority=90,
+                when={"alarm": {"in": ["disarmed"]}},
+                effect=OccupancyEffect(min_occupied=75, min_unoccupied=75),
+            )
+        )
+        res_esc1 = await coordinator.async_evaluate_rules(trigger_event="periodic_tick")
+        assert res_esc1["escalated"] is True
+        assert coordinator.async_run_intraday_revision.await_count == 1
+
+        # 5 minutes later (19:05) with 0.5°F jitter -> unsliced schedule_block_key stays
+        # "0-1440", so last_ai_snapshot suppresses repeat LLM call!
+        hass.states.async_set(
+            "climate.first_floor_space",
+            "heat_cool",
+            {
+                "space_id": "first_floor",
+                "friendly_name": "First Floor Space",
+                "current_temperature": 65.5,
+                "preset_mode": BUTLER_PRESET_NAME,
+                "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            },
+        )
+        res_esc2 = await coordinator.async_evaluate_rules(
+            trigger_event="periodic_tick",
+            now_override=now_eve + timedelta(minutes=5),
+        )
+        assert res_esc2["escalated"] is False
+        assert coordinator.async_run_intraday_revision.await_count == 1
+
+        # 2.0°F cumulative drift -> re-escalates! Simulate AI outage (returns False),
+        # then verify the next tick retries with prior_failed_trigger context.
+        coordinator.async_run_intraday_revision.return_value = False
+        hass.states.async_set(
+            "climate.first_floor_space",
+            "heat_cool",
+            {
+                "space_id": "first_floor",
+                "friendly_name": "First Floor Space",
+                "current_temperature": 64.0,
+                "preset_mode": BUTLER_PRESET_NAME,
+                "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            },
+        )
+        res_esc3 = await coordinator.async_evaluate_rules(
+            trigger_event="periodic_tick",
+            now_override=now_eve + timedelta(minutes=10),
+        )
+        assert res_esc3["escalated"] is True
+        assert coordinator._pending_failed_escalation is not None
+        assert coordinator.async_run_intraday_revision.await_count == 2
+
+        # Next tick: AI recovers (returns True) -> retries with prior_failed_trigger & clears pending
+        coordinator.async_run_intraday_revision.return_value = True
+        res_esc4 = await coordinator.async_evaluate_rules(
+            trigger_event="periodic_tick",
+            now_override=now_eve + timedelta(minutes=15),
+        )
+        assert res_esc4["escalated"] is True
+        assert coordinator._pending_failed_escalation is None
+        assert coordinator.async_run_intraday_revision.await_count == 3
         kwargs = coordinator.async_run_intraday_revision.call_args.kwargs
         assert kwargs["bypass_cooldown"] is True
-        assert kwargs["trigger_event"]["from"] == "unoccupied"
-        assert kwargs["trigger_event"]["to"] == "suspected_occupied"
-        assert kwargs["trigger_event"]["occupancy_state"] == "suspected_occupied"
+        assert kwargs["trigger_event"]["type"] == "rule_escalation"
+        assert "prior_failed_trigger" in kwargs["trigger_event"]
         assert kwargs["target_space_ids"] == ["first_floor"]
 
-    # 4. Manual intraday check bypasses cooldown and keeps trigger strictly about what woke Butler
+    # Manual intraday check bypasses cooldown and returns live sensor metadata
     coordinator.async_run_intraday_revision.reset_mock()
     await coordinator.async_run_manual_intraday(space_id="first_floor")
     coordinator.async_run_intraday_revision.assert_awaited_once()
@@ -749,9 +915,80 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
     assert m_kwargs["trigger_event"]["type"] == "manual_intraday"
     assert m_kwargs["target_space_ids"] == ["first_floor"]
     sensor_states = coordinator._get_space_sensor_states("first_floor")
-    assert sensor_states["binary_sensor.kitchen"]["state"] == "off"
-    assert sensor_states["binary_sensor.dining"]["state"] == "on"
-    assert "for_minutes" in sensor_states["binary_sensor.dining"]
+    assert sensor_states["binary_sensor.ecobee_ff"]["state"] == "off"
+    assert "for_minutes" in sensor_states["binary_sensor.ecobee_ff"]
+    # Discovered / rule-referenced HA Area lamp is also surfaced in sensor states
+    assert lamp_ent.entity_id in sensor_states
+    assert sensor_states[lamp_ent.entity_id]["state"] == "on"
+    # Unrecognized sensor domains return None instead of falsely becoming occupancy_slow
+    hass.states.async_set("sensor.geiger_counter", "0.12")
+    assert coordinator._classify_sensor_kind("sensor.geiger_counter") is None
+
+    # Midnight rollover resets tracked mode to PLANNED so armed_away re-applies on the next day
+    coordinator._set_space_mode("first_floor", ScheduleMode.UNOCCUPIED, now_eve.date())
+    next_day = now_eve.date() + timedelta(days=1)
+    assert coordinator._get_space_mode("first_floor", next_day) == ScheduleMode.PLANNED
+
+    # 1h unavailable grace window holds last_valid_state for <1h, then fails closed
+    hass.states.async_set("alarm_control_panel.home", "unavailable")
+    coordinator._last_valid_state["alarm_control_panel.home"] = "armed_away"
+    coordinator._entity_unavailable_since_utc["alarm_control_panel.home"] = (
+        dt_util.as_utc(now_eve) - timedelta(minutes=20)
+    )
+    snap_within = coordinator._build_entity_snapshot(
+        "alarm_control_panel.home", now_eve
+    )
+    assert snap_within is not None and snap_within.state == "armed_away"
+    coordinator._entity_unavailable_since_utc["alarm_control_panel.home"] = (
+        dt_util.as_utc(now_eve) - timedelta(minutes=65)
+    )
+    snap_expired = coordinator._build_entity_snapshot(
+        "alarm_control_panel.home", now_eve
+    )
+    assert snap_expired is not None and snap_expired.state == "unavailable"
+
+    # Numeric wattage jitter stays on active side of threshold without resetting duration or spamming evals
+    tv_rule = build_room_activity_rule(
+        "first_floor", entity_id="sensor.tv_power", above=40.0, after=None, before=None
+    )
+    await coordinator.rules_store.async_upsert_occupancy_rule(tv_rule)
+    coordinator._schedule_rules_eval = MagicMock()
+    hass.states.async_set("sensor.tv_power", "110.2")
+    coordinator._handle_watched_state_change(
+        Event(
+            "state_changed",
+            {
+                "entity_id": "sensor.tv_power",
+                "old_state": State("sensor.tv_power", "5.0"),
+                "new_state": State("sensor.tv_power", "110.2"),
+            },
+        )
+    )
+    assert coordinator._schedule_rules_eval.call_count == 1
+    assert ("sensor.tv_power", "above", 40.0) in coordinator._threshold_entered_utc
+    # Jitter 110.2 -> 111.8 (still above 40W) -> suppressed, does NOT re-trigger eval!
+    coordinator._handle_watched_state_change(
+        Event(
+            "state_changed",
+            {
+                "entity_id": "sensor.tv_power",
+                "old_state": State("sensor.tv_power", "110.2"),
+                "new_state": State("sensor.tv_power", "111.8"),
+            },
+        )
+    )
+    assert coordinator._schedule_rules_eval.call_count == 1
+
+    # DST fall-back hour elapsed-time math stays accurate (+30.0 min, never 0.0)
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    t_before = datetime(2026, 11, 1, 1, 50, tzinfo=ny, fold=0)
+    t_after = datetime(2026, 11, 1, 1, 20, tzinfo=ny, fold=1)
+    hass.states.async_set("binary_sensor.ecobee_ff", "off")
+    hass.states.get("binary_sensor.ecobee_ff").last_changed = t_before
+    dst_snap = coordinator._build_entity_snapshot("binary_sensor.ecobee_ff", t_after)
+    assert dst_snap is not None and round(dst_snap.for_minutes, 1) == 30.0
 
 
 @pytest.mark.asyncio

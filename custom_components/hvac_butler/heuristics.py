@@ -379,8 +379,8 @@ def build_heuristic_intraday_revision(
                     "(heuristic fallback)."
                 )
 
-        # 3. Presence transitions & manual checks (4-state occupancy aware)
-        elif trig_type == "presence_change" or trig_type == "manual_intraday":
+        # 3. Presence transitions, rule escalations & manual checks
+        elif trig_type in ("presence_change", "manual_intraday", "rule_escalation"):
             occ_state = (
                 str(
                     trig.get("occupancy_state")
@@ -391,7 +391,7 @@ def build_heuristic_intraday_revision(
                 if trig_type == "presence_change"
                 else str(space.occupancy_state or "").lower()
             )
-            if not occ_state and trig_type == "manual_intraday":
+            if not occ_state and trig_type in ("manual_intraday", "rule_escalation"):
                 if any_on:
                     occ_state = "occupied"
                 elif all_off:
