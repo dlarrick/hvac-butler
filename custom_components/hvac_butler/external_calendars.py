@@ -6,7 +6,7 @@ import hashlib
 import logging
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -84,14 +84,14 @@ def _normalize_external_times(raw_start: Any, raw_end: Any) -> tuple[str, str, b
 
     e_dt = dt_util.parse_datetime(e_str) if e_str else None
     if e_dt is None:
-        e_dt = s_dt + timedelta(hours=1)
+        e_dt = dt_util.as_local(dt_util.as_utc(s_dt) + timedelta(hours=1))
     elif e_dt.tzinfo is None:
         e_dt = e_dt.replace(tzinfo=tz)
     else:
         e_dt = dt_util.as_local(e_dt)
 
-    if e_dt <= s_dt:
-        e_dt = s_dt + timedelta(hours=1)
+    if dt_util.as_utc(e_dt) <= dt_util.as_utc(s_dt):
+        e_dt = dt_util.as_local(dt_util.as_utc(s_dt) + timedelta(hours=1))
     return s_dt.isoformat(), e_dt.isoformat(), False
 
 
@@ -168,6 +168,7 @@ class ExternalEventRecord:
     question_id: str | None = None
     question: str | None = None
     recurring: bool = False
+    source_uid: str = ""
     updated_at: str = ""
 
     def start_dt(self) -> datetime:
@@ -208,6 +209,17 @@ class ReconcileResult:
     user_deleted_keys: list[str]
     rrule_exdates: list[tuple[str, str]]
     rrule_time_overrides: list[tuple[str, str, FetchedExternalEvent]]
+    records_mutated: bool = False
+
+
+def _series_identity(
+    calendar_entity_id: str, source_uid: str, summary: str
+) -> tuple[str, str]:
+    """Return a stable per-calendar series key (preferring source_uid over summary)."""
+    clean_uid = source_uid.strip()
+    if clean_uid:
+        return (calendar_entity_id, f"uid:{clean_uid}")
+    return (calendar_entity_id, f"sum:{summary.strip().lower()}")
 
 
 async def async_fetch_external_events(
@@ -311,7 +323,7 @@ async def async_fetch_external_events(
                 )
             )
 
-    fetched.sort(key=lambda e: (e.start_dt(), e.summary))
+    fetched.sort(key=lambda e: (dt_util.as_utc(e.start_dt()), e.summary))
     return fetched, succeeded
 
 
@@ -411,6 +423,7 @@ class ExternalCalendarStore:
                             str(raw["question"]) if raw.get("question") else None
                         ),
                         recurring=bool(raw.get("recurring", False)),
+                        source_uid=str(raw.get("source_uid") or ""),
                         updated_at=str(raw.get("updated_at") or ""),
                     )
                     records[rec.event_key] = rec
@@ -418,15 +431,15 @@ class ExternalCalendarStore:
                     continue
 
         self._records = records
-        self._prune(dt_util.now())
+        self._prune(datetime.now(UTC))
         self._loaded = True
 
     def _prune(self, now: datetime) -> None:
-        cutoff = dt_util.as_local(now) - timedelta(days=EXTERNAL_RETENTION_DAYS)
+        cutoff_utc = dt_util.as_utc(now) - timedelta(days=EXTERNAL_RETENTION_DAYS)
         keep: dict[str, ExternalEventRecord] = {}
         for key, rec in self._records.items():
             try:
-                if rec.end_dt() >= cutoff:
+                if dt_util.as_utc(rec.end_dt()) >= cutoff_utc:
                     keep[key] = rec
             except ValueError:
                 continue
@@ -467,26 +480,28 @@ class ExternalCalendarStore:
 
     def get_pending_questions(self, now: datetime) -> list[ExternalEventRecord]:
         """Return active needs_clarification records sorted soonest-first."""
-        now_local = dt_util.as_local(now)
+        now_utc = dt_util.as_utc(now)
         pending: list[ExternalEventRecord] = []
         for rec in self._records.values():
             if rec.state != ExternalEventState.NEEDS_CLARIFICATION.value:
                 continue
             try:
-                if rec.end_dt() > now_local:
+                if dt_util.as_utc(rec.end_dt()) > now_utc:
                     pending.append(rec)
             except ValueError:
                 continue
-        pending.sort(key=lambda r: (r.start_dt(), r.summary))
+        pending.sort(key=lambda r: (dt_util.as_utc(r.start_dt()), r.summary))
         return pending
 
     def get_urgent_questions(
         self, now: datetime, *, hours: int = 48
     ) -> list[ExternalEventRecord]:
         """Return pending questions starting within `hours` from now."""
-        horizon = dt_util.as_local(now) + timedelta(hours=hours)
+        horizon_utc = dt_util.as_utc(now) + timedelta(hours=hours)
         return [
-            rec for rec in self.get_pending_questions(now) if rec.start_dt() <= horizon
+            rec
+            for rec in self.get_pending_questions(now)
+            if dt_util.as_utc(rec.start_dt()) <= horizon_utc
         ]
 
     def reconcile(
@@ -500,8 +515,8 @@ class ExternalCalendarStore:
         butler_rrule_events: list[Any] | None = None,
     ) -> ReconcileResult:
         """Compute deterministic diff between fetched events and tracked records."""
-        w_start = dt_util.as_local(window_start)
-        w_end = dt_util.as_local(window_end)
+        w_start = dt_util.as_utc(window_start)
+        w_end = dt_util.as_utc(window_end)
 
         # 1. Detect user-deleted Butler calendar events -> flip tracker to IGNORED
         user_deleted_keys: list[str] = []
@@ -522,11 +537,14 @@ class ExternalCalendarStore:
         rrule_exdates: list[tuple[str, str]] = []
         rrule_time_overrides: list[tuple[str, str, FetchedExternalEvent]] = []
         handled_by_rrule: set[str] = set()
+        records_mutated = False
 
-        # 1b. Reconcile source-linked recurring (rrule) Butler events against live occurrences
+        # 1b. Reconcile recurring (rrule) Butler events against live external occurrences
         for b_ev in butler_rrule_events or []:
+            if not getattr(b_ev, "rrule", None):
+                continue
             src_cal = getattr(b_ev, "source_calendar", None)
-            if not getattr(b_ev, "rrule", None) or src_cal not in succeeded_calendars:
+            if src_cal and src_cal not in succeeded_calendars:
                 continue
             src_uid = str(getattr(b_ev, "source_uid", "") or "").strip()
             src_sum = str(getattr(b_ev, "source_summary", "") or "").strip().lower()
@@ -540,43 +558,69 @@ class ExternalCalendarStore:
                 occ_date = occ.start[:10]
                 matched_ev: FetchedExternalEvent | None = None
                 for ev in fetched:
-                    if ev.calendar_entity_id != src_cal or ev.start[:10] != occ_date:
+                    if ev.start[:10] != occ_date:
+                        continue
+                    if src_cal:
+                        if ev.calendar_entity_id != src_cal:
+                            continue
+                    elif ev.calendar_entity_id not in succeeded_calendars:
                         continue
                     ev_sum = ev.summary.strip().lower()
-                    if (
-                        (src_uid and ev.source_uid == src_uid)
-                        or (src_sum and ev_sum == src_sum)
-                        or (not src_sum and ev_sum and ev_sum in b_sum)
-                    ):
+                    if src_cal:
+                        matches = (
+                            (bool(src_uid) and ev.source_uid == src_uid)
+                            or (bool(src_sum) and ev_sum == src_sum)
+                            or (not src_sum and bool(ev_sum) and ev_sum in b_sum)
+                        )
+                    else:
+                        # Unlinked manual rrule events require exact UID or exact title match
+                        matches = (
+                            (bool(src_uid) and ev.source_uid == src_uid)
+                            or (bool(src_sum) and ev_sum == src_sum)
+                            or (bool(ev_sum) and ev_sum == b_sum)
+                        )
+                    if matches:
                         matched_ev = ev
                         break
 
                 if matched_ev is None:
-                    # Single occurrence cancelled in source calendar -> exclude via exdates
-                    rrule_exdates.append((b_ev.uid, occ_date))
+                    # Only cancel occurrences via exdates for source-linked series
+                    if src_cal:
+                        rrule_exdates.append((b_ev.uid, occ_date))
                     continue
 
+                same_time = (
+                    matched_ev.start == occ.start
+                    and matched_ev.end == occ.end
+                    and matched_ev.all_day == occ.all_day
+                )
                 if matched_ev.event_key in self._records:
                     rec = self._records[matched_ev.event_key]
+                    if rec.state == ExternalEventState.NEEDS_CLARIFICATION.value:
+                        handled_by_rrule.add(matched_ev.event_key)
+                        records_mutated = True
+                        if same_time:
+                            self.upsert_record(
+                                matched_ev,
+                                state=ExternalEventState.IMPORTED,
+                                butler_event_uid=b_ev.uid,
+                            )
+                        else:
+                            rrule_time_overrides.append(
+                                (b_ev.uid, occ_date, matched_ev)
+                            )
+                        continue
                     if (
                         rec.butler_event_uid == b_ev.uid
                         and matched_ev.content_hash == rec.content_hash
-                        and (
-                            matched_ev.start != occ.start
-                            or matched_ev.end != occ.end
-                            or matched_ev.all_day != occ.all_day
-                        )
+                        and not same_time
                     ):
                         handled_by_rrule.add(matched_ev.event_key)
                         rrule_time_overrides.append((b_ev.uid, occ_date, matched_ev))
                     continue
 
                 handled_by_rrule.add(matched_ev.event_key)
-                same_time = (
-                    matched_ev.start == occ.start
-                    and matched_ev.end == occ.end
-                    and matched_ev.all_day == occ.all_day
-                )
+                records_mutated = True
                 if same_time:
                     self.upsert_record(
                         matched_ev,
@@ -586,8 +630,24 @@ class ExternalCalendarStore:
                 else:
                     rrule_time_overrides.append((b_ev.uid, occ_date, matched_ev))
 
+        # Pre-index already-ignored and currently-pending recurring series by (cal, uid|summary, content_hash)
+        ignored_series: set[tuple[str, str, str]] = set()
+        pending_series: set[tuple[str, str, str]] = set()
+        for existing_rec in self._records.values():
+            s_cal, s_key = _series_identity(
+                existing_rec.calendar_entity_id,
+                existing_rec.source_uid,
+                existing_rec.summary,
+            )
+            sig = (s_cal, s_key, existing_rec.content_hash)
+            if existing_rec.state == ExternalEventState.IGNORED.value:
+                ignored_series.add(sig)
+            elif existing_rec.state == ExternalEventState.NEEDS_CLARIFICATION.value:
+                pending_series.add(sig)
+
         needs_triage: list[tuple[FetchedExternalEvent, ExternalEventRecord | None]] = []
         time_updates: list[tuple[ExternalEventRecord, FetchedExternalEvent]] = []
+        queued_triage_series: set[tuple[str, str, str]] = set()
 
         # 2. Classify each fetched event against existing records
         for ev in fetched:
@@ -595,6 +655,22 @@ class ExternalCalendarStore:
                 continue
             rec = self._records.get(ev.event_key)
             if rec is None:
+                s_cal, s_key = _series_identity(
+                    ev.calendar_entity_id, ev.source_uid, ev.summary
+                )
+                sig = (s_cal, s_key, ev.content_hash)
+                if sig in ignored_series:
+                    # Future occurrence of an already-ignored series with identical content -> 0 AI calls
+                    self.upsert_record(ev, state=ExternalEventState.IGNORED)
+                    records_mutated = True
+                    continue
+                if ev.recurring and (
+                    sig in pending_series or sig in queued_triage_series
+                ):
+                    # Avoid spawning duplicate questions for sibling occurrences of the same series
+                    continue
+                if ev.recurring:
+                    queued_triage_series.add(sig)
                 needs_triage.append((ev, None))
                 continue
 
@@ -626,7 +702,10 @@ class ExternalCalendarStore:
             if key in fetched_by_key:
                 continue
             try:
-                if rec.end_dt() > w_start and rec.start_dt() < w_end:
+                if (
+                    dt_util.as_utc(rec.end_dt()) > w_start
+                    and dt_util.as_utc(rec.start_dt()) < w_end
+                ):
                     # Never delete an entire rrule master series for a single missing occurrence;
                     # step 1b already added that date to rrule_exdates.
                     if rec.butler_event_uid not in rrule_uids:
@@ -642,6 +721,7 @@ class ExternalCalendarStore:
             user_deleted_keys=user_deleted_keys,
             rrule_exdates=rrule_exdates,
             rrule_time_overrides=rrule_time_overrides,
+            records_mutated=records_mutated,
         )
 
     def upsert_record(
@@ -684,6 +764,7 @@ class ExternalCalendarStore:
             if (question and state == ExternalEventState.NEEDS_CLARIFICATION)
             else None,
             recurring=ev.recurring,
+            source_uid=ev.source_uid,
             updated_at=(now or dt_util.now()).isoformat(),
         )
         self._records[ev.event_key] = rec
@@ -697,15 +778,31 @@ class ExternalCalendarStore:
         butler_event_uid: str | None = None,
         now: datetime | None = None,
     ) -> ExternalEventRecord | None:
-        """Resolve a pending clarification question to IMPORTED or IGNORED."""
+        """Resolve a pending clarification question (and sibling recurring occurrences) to IMPORTED or IGNORED."""
         rec = self.get_by_question_id(question_id)
         if rec is None:
             return None
-        rec.state = resolution.value
-        rec.butler_event_uid = (
+        now_iso = (now or dt_util.now()).isoformat()
+        target_uid = (
             butler_event_uid if resolution == ExternalEventState.IMPORTED else None
         )
-        rec.question_id = None
-        rec.question = None
-        rec.updated_at = (now or dt_util.now()).isoformat()
+        target_series = _series_identity(
+            rec.calendar_entity_id, rec.source_uid, rec.summary
+        )
+
+        for candidate in self._records.values():
+            if candidate is rec or (
+                candidate.state == ExternalEventState.NEEDS_CLARIFICATION.value
+                and _series_identity(
+                    candidate.calendar_entity_id,
+                    candidate.source_uid,
+                    candidate.summary,
+                )
+                == target_series
+            ):
+                candidate.state = resolution.value
+                candidate.butler_event_uid = target_uid
+                candidate.question_id = None
+                candidate.question = None
+                candidate.updated_at = now_iso
         return rec

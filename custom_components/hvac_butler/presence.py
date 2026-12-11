@@ -16,21 +16,23 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from homeassistant.const import STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import async_call_later
-from homeassistant.util import dt as dt_util
 
 from .const import (
+    ACTIVE_PRESENCE_STATES,
+    INVALID_ENTITY_STATES,
     MODE_OCCUPIED,
     PRESENCE_OFF_DEBOUNCE_MINUTES,
     PRESENCE_ON_DEBOUNCE_MINUTES,
 )
 
-_INVALID_PRIOR_STATES = frozenset({"unknown", "unavailable", "none", ""})
 _SUPPLEMENTAL_DOMAINS = frozenset({"light", "switch", "media_player"})
 
 
@@ -136,7 +138,7 @@ def classify_sensor(
         if state is not None
         else ""
     )
-    if dev_class == "motion":
+    if dev_class == BinarySensorDeviceClass.MOTION:
         return SENSOR_PROFILES[SensorProfileKind.MOTION_PIR]
 
     # Conservative default for 'occupancy', 'presence', or unspecified binary_sensors:
@@ -148,7 +150,7 @@ def _is_entity_active(state: State | None) -> bool:
     """Return True if an entity state represents active presence/activity."""
     if state is None:
         return False
-    return str(state.state).lower() in ("on", "playing")
+    return str(state.state).lower() in ACTIVE_PRESENCE_STATES
 
 
 @dataclass(slots=True)
@@ -271,7 +273,7 @@ class OccupancyTracker:
         rt = self._spaces.get(space_id)
         if rt is None:
             return {}
-        now_utc = dt_util.utcnow()
+        now_utc = datetime.now(UTC)
         result: dict[str, dict[str, Any]] = {}
         for sensor_eid in rt.config.sensors:
             st = self._hass.states.get(sensor_eid)
@@ -280,7 +282,7 @@ class OccupancyTracker:
             )
             if st is None:
                 result[sensor_eid] = {
-                    "state": "unknown",
+                    "state": STATE_UNKNOWN,
                     "profile": profile.kind.value,
                 }
                 continue
@@ -312,7 +314,7 @@ class OccupancyTracker:
 
     def _seed_initial_states(self) -> None:
         """Seed each space's initial OccupancyState from live HA sensor states on setup."""
-        now_utc = dt_util.utcnow()
+        now_utc = datetime.now(UTC)
         for rt in self._spaces.values():
             active_eids: list[tuple[str, SensorProfile, datetime]] = []
             for eid in rt.config.sensors:
@@ -413,7 +415,7 @@ class OccupancyTracker:
 
         new_val = str(new_state.state).lower()
         old_val = str(old_state.state).lower()
-        if old_val in _INVALID_PRIOR_STATES or new_val == old_val:
+        if old_val in INVALID_ENTITY_STATES or new_val == old_val:
             return
 
         became_active = _is_entity_active(new_state)
@@ -421,7 +423,7 @@ class OccupancyTracker:
         if became_active == was_active:
             return
 
-        now_utc = dt_util.utcnow()
+        now_utc = datetime.now(UTC)
         for space_id in self._sensor_to_spaces.get(entity_id, []):
             rt = self._spaces.get(space_id)
             if rt is None:
@@ -632,7 +634,7 @@ class OccupancyTracker:
     ) -> None:
         rt.timer_cancel = None
         rt.pending_target = None
-        now_utc = dt_util.utcnow()
+        now_utc = datetime.now(UTC)
 
         # Re-verify presence is still active
         if not self.is_space_active(rt.config.space_id):
@@ -664,7 +666,7 @@ class OccupancyTracker:
     ) -> None:
         rt.timer_cancel = None
         rt.pending_target = None
-        now_utc = dt_util.utcnow()
+        now_utc = datetime.now(UTC)
 
         if rt.state != OccupancyState.SUSPECTED_OCCUPIED:
             return
@@ -690,7 +692,7 @@ class OccupancyTracker:
     ) -> None:
         rt.timer_cancel = None
         rt.pending_target = None
-        now_utc = dt_util.utcnow()
+        now_utc = datetime.now(UTC)
 
         if not self._all_vacancy_sensors_off(rt):
             return
@@ -722,7 +724,7 @@ class OccupancyTracker:
     ) -> None:
         rt.timer_cancel = None
         rt.pending_target = None
-        now_utc = dt_util.utcnow()
+        now_utc = datetime.now(UTC)
 
         if not self._all_vacancy_sensors_off(rt):
             return

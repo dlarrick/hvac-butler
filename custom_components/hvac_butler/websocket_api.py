@@ -9,7 +9,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DOMAIN
+from .const import DOMAIN, ButlerStatus
 from .coordinator import HvacButlerCoordinator
 
 _WS_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}.websocket_registered")
@@ -51,7 +51,7 @@ def ws_get_journal(
 
     dash_path = msg.get("dashboard_path")
     if isinstance(dash_path, str) and dash_path.startswith("/"):
-        hass.async_create_task(
+        coordinator._spawn_task(
             coordinator.external_calendars.async_set_dashboard_path(dash_path)
         )
 
@@ -97,14 +97,16 @@ def ws_run_plan(
         )
         return
 
-    if coordinator.status in ("planning", "revising"):
+    if coordinator.status in (ButlerStatus.PLANNING, ButlerStatus.REVISING):
         connection.send_result(
             msg["id"], {"started": False, "status": coordinator.status}
         )
         return
 
-    hass.async_create_task(coordinator.async_run_nightly_plan(manual=True))
-    connection.send_result(msg["id"], {"started": True, "status": "planning"})
+    coordinator._spawn_task(coordinator.async_run_nightly_plan(manual=True))
+    connection.send_result(
+        msg["id"], {"started": True, "status": ButlerStatus.PLANNING}
+    )
 
 
 @websocket_api.websocket_command(
@@ -127,15 +129,17 @@ def ws_run_intraday(
         )
         return
 
-    if coordinator.status in ("planning", "revising"):
+    if coordinator.status in (ButlerStatus.PLANNING, ButlerStatus.REVISING):
         connection.send_result(
             msg["id"], {"started": False, "status": coordinator.status}
         )
         return
 
     space_id = msg.get("space_id") or None
-    hass.async_create_task(coordinator.async_run_manual_intraday(space_id=space_id))
-    connection.send_result(msg["id"], {"started": True, "status": "revising"})
+    coordinator._spawn_task(coordinator.async_run_manual_intraday(space_id=space_id))
+    connection.send_result(
+        msg["id"], {"started": True, "status": ButlerStatus.REVISING}
+    )
 
 
 @websocket_api.websocket_command(

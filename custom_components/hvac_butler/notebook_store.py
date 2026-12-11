@@ -8,11 +8,28 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+from homeassistant.components.weather.const import (
+    ATTR_CONDITION_CLEAR_NIGHT,
+    ATTR_CONDITION_CLOUDY,
+    ATTR_CONDITION_EXCEPTIONAL,
+    ATTR_CONDITION_FOG,
+    ATTR_CONDITION_HAIL,
+    ATTR_CONDITION_LIGHTNING,
+    ATTR_CONDITION_LIGHTNING_RAINY,
+    ATTR_CONDITION_PARTLYCLOUDY,
+    ATTR_CONDITION_POURING,
+    ATTR_CONDITION_RAINY,
+    ATTR_CONDITION_SNOWY,
+    ATTR_CONDITION_SNOWY_RAINY,
+    ATTR_CONDITION_SUNNY,
+    ATTR_CONDITION_WINDY,
+    ATTR_CONDITION_WINDY_VARIANT,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import DOMAIN, CrudAction
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,44 +39,58 @@ HOUSE_SCOPE = "house"
 PLAYBOOK_SCOPE = "playbook"
 
 HA_WEATHER_CONDITIONS: tuple[str, ...] = (
-    "clear-night",
-    "cloudy",
-    "exceptional",
-    "fog",
-    "hail",
-    "lightning",
-    "lightning-rainy",
-    "partlycloudy",
-    "pouring",
-    "rainy",
-    "snowy",
-    "snowy-rainy",
-    "sunny",
-    "windy",
-    "windy-variant",
+    ATTR_CONDITION_CLEAR_NIGHT,
+    ATTR_CONDITION_CLOUDY,
+    ATTR_CONDITION_EXCEPTIONAL,
+    ATTR_CONDITION_FOG,
+    ATTR_CONDITION_HAIL,
+    ATTR_CONDITION_LIGHTNING,
+    ATTR_CONDITION_LIGHTNING_RAINY,
+    ATTR_CONDITION_PARTLYCLOUDY,
+    ATTR_CONDITION_POURING,
+    ATTR_CONDITION_RAINY,
+    ATTR_CONDITION_SNOWY,
+    ATTR_CONDITION_SNOWY_RAINY,
+    ATTR_CONDITION_SUNNY,
+    ATTR_CONDITION_WINDY,
+    ATTR_CONDITION_WINDY_VARIANT,
+)
+
+_PRECIP_CONDITIONS = frozenset(
+    {
+        ATTR_CONDITION_RAINY,
+        ATTR_CONDITION_POURING,
+        ATTR_CONDITION_SNOWY,
+        ATTR_CONDITION_SNOWY_RAINY,
+        ATTR_CONDITION_HAIL,
+        ATTR_CONDITION_LIGHTNING_RAINY,
+    }
 )
 
 _CONDITION_ALIASES: dict[str, frozenset[str]] = {
-    "precipitation": frozenset(
-        {"rainy", "pouring", "snowy", "snowy-rainy", "hail", "lightning-rainy"}
-    ),
-    "precip": frozenset(
-        {"rainy", "pouring", "snowy", "snowy-rainy", "hail", "lightning-rainy"}
-    ),
+    "precipitation": _PRECIP_CONDITIONS,
+    "precip": _PRECIP_CONDITIONS,
     "storm": frozenset(
         {
-            "lightning",
-            "lightning-rainy",
-            "pouring",
-            "hail",
-            "snowy",
-            "snowy-rainy",
-            "windy",
-            "windy-variant",
-            "exceptional",
+            ATTR_CONDITION_LIGHTNING,
+            ATTR_CONDITION_LIGHTNING_RAINY,
+            ATTR_CONDITION_POURING,
+            ATTR_CONDITION_HAIL,
+            ATTR_CONDITION_SNOWY,
+            ATTR_CONDITION_SNOWY_RAINY,
+            ATTR_CONDITION_WINDY,
+            ATTR_CONDITION_WINDY_VARIANT,
+            ATTR_CONDITION_EXCEPTIONAL,
         }
     ),
-    "blizzard": frozenset({"snowy", "snowy-rainy", "windy", "windy-variant"}),
+    "blizzard": frozenset(
+        {
+            ATTR_CONDITION_SNOWY,
+            ATTR_CONDITION_SNOWY_RAINY,
+            ATTR_CONDITION_WINDY,
+            ATTR_CONDITION_WINDY_VARIANT,
+        }
+    ),
 }
 
 
@@ -508,7 +539,7 @@ class ButlerNotebookStore:
                 continue
             action = str(raw.get("action") or "").strip().lower()
 
-            if action == "delete":
+            if action == CrudAction.DELETE:
                 uid = str(raw.get("uid") or "").strip()
                 if not uid:
                     continue
@@ -520,7 +551,7 @@ class ButlerNotebookStore:
                         break
                 continue
 
-            if action == "update":
+            if action == CrudAction.UPDATE:
                 uid = str(raw.get("uid") or "").strip()
                 text = str(raw.get("text") or "").strip()
                 if not uid or not text:
@@ -560,7 +591,7 @@ class ButlerNotebookStore:
                         break
                 continue
 
-            if action == "add":
+            if action == CrudAction.ADD:
                 text = str(raw.get("text") or "").strip()
                 if not text:
                     continue

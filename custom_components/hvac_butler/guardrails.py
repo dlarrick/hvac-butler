@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import itertools
+from dataclasses import dataclass
 from typing import Any
+
+from homeassistant.components.climate import HVACMode
 
 from .const import (
     DEFAULT_MAX_AI_DELTA_F,
@@ -83,9 +85,9 @@ def _coerce_supported_mode(
         outdoor_temp_f is None or outdoor_temp_f < HEATING_REGIME_OUTDOOR_THRESHOLD_F
     )
     preference = (
-        ("heat_cool", "heat", "cool", "off")
+        (HVACMode.HEAT_COOL, HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF)
         if is_heating_regime
-        else ("heat_cool", "cool", "heat", "off")
+        else (HVACMode.HEAT_COOL, HVACMode.COOL, HVACMode.HEAT, HVACMode.OFF)
     )
     for candidate in preference:
         if candidate in supported_hvac_modes:
@@ -102,12 +104,12 @@ def _compute_setpoint_envelope(
     heat_vals = [
         b.heat_to
         for b in reference_blocks
-        if b.hvac_mode != "off" and b.heat_to is not None
+        if b.hvac_mode != HVACMode.OFF and b.heat_to is not None
     ]
     cool_vals = [
         b.cool_to
         for b in reference_blocks
-        if b.hvac_mode != "off" and b.cool_to is not None
+        if b.hvac_mode != HVACMode.OFF and b.cool_to is not None
     ]
     heat_bounds = (
         (min(heat_vals) - max_ai_delta_f, max(heat_vals) + max_ai_delta_f)
@@ -136,11 +138,11 @@ def _enforce_block_bounds(
     mode = _coerce_supported_mode(
         block.hvac_mode, baseline_ref, supported_hvac_modes, outdoor_temp_f, warnings
     )
-    if mode == "off":
+    if mode == HVACMode.OFF:
         return ScheduleBlock(
             start_min=block.start_min,
             end_min=block.end_min,
-            hvac_mode="off",
+            hvac_mode=HVACMode.OFF,
             heat_to=None,
             cool_to=None,
         )
@@ -149,13 +151,13 @@ def _enforce_block_bounds(
     cool = block.cool_to
 
     # Fill missing setpoint from baseline if needed
-    if mode in ("heat_cool", "heat") and heat is None:
+    if mode in (HVACMode.HEAT_COOL, HVACMode.HEAT) and heat is None:
         heat = (
             baseline_ref.heat_to
             if baseline_ref and baseline_ref.heat_to is not None
             else config.min_heat_temp
         )
-    if mode in ("heat_cool", "cool") and cool is None:
+    if mode in (HVACMode.HEAT_COOL, HVACMode.COOL) and cool is None:
         cool = (
             baseline_ref.cool_to
             if baseline_ref and baseline_ref.cool_to is not None
@@ -163,9 +165,9 @@ def _enforce_block_bounds(
         )
 
     # Strip unused setpoint on single-mode entities
-    if mode == "heat":
+    if mode == HVACMode.HEAT:
         cool = None
-    elif mode == "cool":
+    elif mode == HVACMode.COOL:
         heat = None
 
     # 1. Clamp deviation vs space's configured schedule envelope within +/- max_ai_delta_f
@@ -201,7 +203,7 @@ def _enforce_block_bounds(
             cool = clamped_c
 
     # 3. Directed deadband enforcement for heat_cool
-    if mode == "heat_cool" and heat is not None and cool is not None:
+    if mode == HVACMode.HEAT_COOL and heat is not None and cool is not None:
         if cool - heat < config.min_deadband:
             is_heating_regime = (
                 outdoor_temp_f is None

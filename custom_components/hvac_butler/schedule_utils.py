@@ -5,9 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from homeassistant.components.climate import HVACMode
+
 from .const import DAYS_OF_WEEK
 
-VALID_HVAC_MODES = frozenset({"heat_cool", "heat", "cool", "off"})
+VALID_HVAC_MODES = frozenset(
+    {HVACMode.HEAT_COOL, HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF}
+)
 
 
 @dataclass(slots=True)
@@ -16,7 +20,7 @@ class ScheduleBlock:
 
     start_min: int
     end_min: int
-    hvac_mode: str = "heat_cool"
+    hvac_mode: str = HVACMode.HEAT_COOL
     heat_to: float | None = None
     cool_to: float | None = None
 
@@ -85,7 +89,7 @@ def parse_ha_blocks(raw_blocks: list[dict[str, Any]] | None) -> list[ScheduleBlo
         if not isinstance(data, dict):
             raise TypeError("Block 'data' must be a dict")
 
-        mode = str(data.get("hvac_mode", "heat_cool")).lower()
+        mode = str(data.get("hvac_mode", HVACMode.HEAT_COOL)).lower()
         if mode not in VALID_HVAC_MODES:
             raise ValueError(f"Unsupported hvac_mode: {mode!r}")
 

@@ -584,3 +584,269 @@ async def test_recurring_rrule_event_reconciliation_sync_cancel_and_move(
     assert coordinator.calendar_store.get_event("series_zhihui") is not None
 
     await coordinator.async_unload()
+
+
+@pytest.mark.asyncio
+async def test_recurring_external_calendar_series_ignore_rrule_import_dedup_and_question_linking(
+    hass: HomeAssistant,
+) -> None:
+    """Verify recurring series auto-ignore, rrule import, sibling dedup, unlinked rrule auto-resolve, and delete-safe question linking."""
+    from custom_components.hvac_butler.calendar_store import ButlerCalendarEvent
+
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    day1 = (now + timedelta(days=1)).replace(hour=10, minute=0)
+    day3 = (now + timedelta(days=3)).replace(hour=10, minute=0)
+    day5 = (now + timedelta(days=5)).replace(hour=10, minute=0)
+
+    hass.states.async_set("calendar.work", "off", {"friendly_name": "Work Calendar"})
+
+    source_events: list[dict[str, Any]] = [
+        # 2x/week recurring event with identical UID + content -> should deduplicate to 1 triage item!
+        {
+            "uid": "standup-uid",
+            "summary": "Virtual Standup",
+            "description": "Zoom call",
+            "start": day1.isoformat(),
+            "end": (day1 + timedelta(hours=1)).isoformat(),
+        },
+        {
+            "uid": "standup-uid",
+            "summary": "Virtual Standup",
+            "description": "Zoom call",
+            "start": day3.isoformat(),
+            "end": (day3 + timedelta(hours=1)).isoformat(),
+        },
+        # Weekly in-person class imported with rrule directly during triage
+        {
+            "uid": "yoga-uid",
+            "summary": "Yoga Class",
+            "description": "At downtown studio",
+            "start": (day1 + timedelta(hours=2)).isoformat(),
+            "end": (day1 + timedelta(hours=3)).isoformat(),
+        },
+        {
+            "uid": "yoga-uid",
+            "summary": "Yoga Class",
+            "description": "At downtown studio",
+            "start": (day1 + timedelta(days=7, hours=2)).isoformat(),
+            "end": (day1 + timedelta(days=7, hours=3)).isoformat(),
+        },
+    ]
+
+    async def _fake_get_events(call: ServiceCall) -> dict[str, Any]:
+        return {"calendar.work": {"events": list(source_events)}}
+
+    hass.services.async_register(
+        "calendar",
+        "get_events",
+        _fake_get_events,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    triage_batches: list[list[dict[str, Any]]] = []
+    ai_responses: list[dict[str, Any]] = []
+
+    async def _fake_ai_task(call: ServiceCall) -> dict[str, Any]:
+        ctx = json.loads(call.data["instructions"].rsplit("\nContext:\n", 1)[1])
+        triage_batches.append(ctx["events_to_triage"])
+        return {"data": json.dumps(ai_responses.pop(0))}
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_ai_task,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "recurring_fixes_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_CALENDARS: ["calendar.work"],
+            CONF_SPACES: [],
+        },
+    )
+    await coordinator.calendar_store.async_load()
+    await coordinator.notebook_store.async_load()
+    await coordinator.external_calendars.async_load()
+
+    standup_key1 = f"calendar.work::uid::standup-uid::{day1.isoformat()[:10]}"
+    yoga_key1 = f"calendar.work::uid::yoga-uid::{day1.isoformat()[:10]}"
+
+    # 1. Initial scan: 2 occurrences of Virtual Standup collapse to 1 triage item; ignore Standup & import Yoga with rrule
+    ai_responses.append(
+        {
+            "decisions": [
+                {"event_key": standup_key1, "decision": "ignore"},
+                {
+                    "event_key": yoga_key1,
+                    "decision": "import",
+                    "summary": "Yoga (Away)",
+                    "description": "Downtown studio",
+                    "rrule": "FREQ=WEEKLY",
+                    "spaces": {"*": {"min_unoccupied": 85}},
+                },
+            ]
+        }
+    )
+    stats1 = await coordinator.async_scan_external_calendars(days=7)
+    assert len(triage_batches) == 1
+    assert {e["summary"] for e in triage_batches[0]} == {
+        "Virtual Standup",
+        "Yoga Class",
+    }
+    assert len(triage_batches[0]) == 2  # Sibling standup deduplicated!
+    assert stats1["ignored"] == 1
+    assert stats1["imported"] == 1
+
+    yoga_ev = coordinator.calendar_store.events[0]
+    assert yoga_ev.rrule == "FREQ=WEEKLY"
+    assert yoga_ev.source_uid == "yoga-uid"
+    assert yoga_ev.source_summary == "Yoga Class"
+    assert yoga_ev.spaces == {"*": {"min_unoccupied": 85}}
+
+    # 2. Next scan adds a new future occurrence of ignored Virtual Standup -> auto-ignored with 0 AI calls!
+    source_events.append(
+        {
+            "uid": "standup-uid",
+            "summary": "Virtual Standup",
+            "description": "Zoom call",
+            "start": day5.isoformat(),
+            "end": (day5 + timedelta(hours=1)).isoformat(),
+        }
+    )
+    stats2 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats2["triaged"] == 0
+    assert len(triage_batches) == 1  # Still 0 new AI calls!
+    day5_key = f"calendar.work::uid::standup-uid::{day5.isoformat()[:10]}"
+    assert (
+        coordinator.external_calendars.get_record(day5_key).state  # type: ignore[union-attr]
+        == ExternalEventState.IGNORED.value
+    )
+
+    # 3. Call Butler commit with a DELETE before ADD still links question_id + stamps source_uid + resolves siblings
+    stale_ev = ButlerCalendarEvent(
+        uid="to_delete",
+        summary="Old Note",
+        description="Remove me",
+        start=day1.isoformat(),
+        end=(day1 + timedelta(hours=1)).isoformat(),
+    )
+    coordinator.calendar_store._events.append(stale_ev)
+
+    # Seed two pending questions for the same recurring series
+    from custom_components.hvac_butler.external_calendars import FetchedExternalEvent
+
+    for idx, d_start in enumerate((day1, day3)):
+        f_ev = FetchedExternalEvent(
+            event_key=f"calendar.work::uid::club-uid::{d_start.isoformat()[:10]}",
+            calendar_entity_id="calendar.work",
+            calendar_name="Work Calendar",
+            summary="Book Club",
+            description="Evening meetup",
+            location="",
+            start=(d_start + timedelta(hours=6)).isoformat(),
+            end=(d_start + timedelta(hours=8)).isoformat(),
+            all_day=False,
+            content_hash="abc123",
+            source_uid="club-uid",
+            recurring=True,
+        )
+        coordinator.external_calendars.upsert_record(
+            f_ev,
+            state=ExternalEventState.NEEDS_CLARIFICATION,
+            question=f"Is Book Club in person ({idx})?",
+            now=now,
+        )
+
+    pending_before = coordinator.external_calendars.get_pending_questions(now)
+    assert len(pending_before) == 2
+    first_qid = pending_before[0].question_id
+    assert first_qid is not None
+
+    commit_res = await coordinator.async_commit_briefing(
+        messages=[{"role": "user", "content": "Book Club is weekly away from home."}],
+        proposed_actions=[
+            {"action": "delete", "uid": "to_delete"},
+            {
+                "action": "add",
+                "summary": "Book Club (Away)",
+                "description": "Weekly meetup",
+                "start": (day1 + timedelta(hours=6)).isoformat(),
+                "end": (day1 + timedelta(hours=8)).isoformat(),
+                "all_day": False,
+                "rrule": "FREQ=WEEKLY",
+                "spaces": {"*": {"min_unoccupied": 85}},
+                "question_id": first_qid,
+            },
+        ],
+        proposed_question_resolutions=[
+            {"question_id": first_qid, "resolution": "imported"}
+        ],
+    )
+    assert commit_res["questions_resolved"] == 1
+    # Both sibling pending questions for club-uid were resolved!
+    assert coordinator.external_calendars.get_pending_questions(now) == []
+    club_ev = next(
+        e for e in coordinator.calendar_store.events if e.summary == "Book Club (Away)"
+    )
+    assert club_ev.source_calendar == "calendar.work"
+    assert club_ev.source_uid == "club-uid"
+    assert club_ev.source_summary == "Book Club"
+
+    # 4. Unlinked manual Butler rrule event auto-resolves a stale pending question with 0 AI calls
+    #    and never adds exdates when absent from external calendars
+    manual_start = (day3 + timedelta(hours=4)).replace(minute=0)
+    manual_ev = ButlerCalendarEvent(
+        uid="manual_rrule",
+        summary="Piano Lesson",
+        description="Home in living room",
+        start=manual_start.isoformat(),
+        end=(manual_start + timedelta(hours=1)).isoformat(),
+        all_day=False,
+        rrule="FREQ=WEEKLY",
+        spaces={"living_room": {"min_occupied": 90}},
+    )
+    coordinator.calendar_store._events.append(manual_ev)
+    source_events.append(
+        {
+            "uid": "piano-uid",
+            "summary": "Piano Lesson",
+            "description": "",
+            "start": manual_start.isoformat(),
+            "end": (manual_start + timedelta(hours=1)).isoformat(),
+        }
+    )
+    piano_key = f"calendar.work::uid::piano-uid::{manual_start.isoformat()[:10]}"
+    coordinator.external_calendars.upsert_record(
+        FetchedExternalEvent(
+            event_key=piano_key,
+            calendar_entity_id="calendar.work",
+            calendar_name="Work Calendar",
+            summary="Piano Lesson",
+            description="",
+            location="",
+            start=manual_start.isoformat(),
+            end=(manual_start + timedelta(hours=1)).isoformat(),
+            all_day=False,
+            content_hash="piano123",
+            source_uid="piano-uid",
+            recurring=True,
+        ),
+        state=ExternalEventState.NEEDS_CLARIFICATION,
+        question="Is Piano Lesson at home?",
+        now=now,
+    )
+    stats4 = await coordinator.async_scan_external_calendars(days=7)
+    assert stats4["triaged"] == 0
+    assert len(triage_batches) == 1  # Still 0 new AI calls!
+    assert coordinator.external_calendars.get_pending_questions(now) == []
+    assert (
+        coordinator.external_calendars.get_record(piano_key).state  # type: ignore[union-attr]
+        == ExternalEventState.IMPORTED.value
+    )
+    assert manual_ev.exdates == []
+
+    await coordinator.async_unload()

@@ -7,13 +7,13 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_NAME
+from homeassistant.const import CONF_NAME, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DEFAULT_NAME, DOMAIN
+from .const import DEFAULT_NAME, DOMAIN, ButlerStatus
 from .coordinator import HvacButlerCoordinator
 
 MAX_STATE_LENGTH = 250
@@ -66,8 +66,8 @@ class HvacButlerSensorBase(SensorEntity, RestoreEntity):
         await super().async_added_to_hass()
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state not in (
-            "unknown",
-            "unavailable",
+            STATE_UNKNOWN,
+            STATE_UNAVAILABLE,
             None,
         ):
             self._restore_from_last_state(last_state)
@@ -96,9 +96,9 @@ class HvacButlerStatusSensor(HvacButlerSensorBase):
         self._attr_name = "Status"
 
     def _restore_from_last_state(self, last_state: State) -> None:
-        if self.coordinator.status == "idle" and last_state.state not in (
-            "planning",
-            "revising",
+        if self.coordinator.status == ButlerStatus.IDLE and last_state.state not in (
+            ButlerStatus.PLANNING,
+            ButlerStatus.REVISING,
         ):
             self.coordinator.status = last_state.state
         attrs = last_state.attributes

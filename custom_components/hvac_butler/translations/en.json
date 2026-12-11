@@ -97,5 +97,11 @@
       "invalid_bounds": "Minimum temperature must be lower than maximum temperature.",
       "unoccupied_schedule_required": "An unoccupied schedule is required when Default Mode is Unoccupied."
     }
+  },
+  "issues": {
+    "ai_outage": {
+      "title": "HVAC Butler AI task unavailable",
+      "description": "HVAC Butler has been unable to reach its AI task for {hours} hours and is running in deterministic fallback mode. Last error: {error}. Check your AI integration's API key, billing, or network connectivity; this issue will clear automatically once an AI call succeeds."
+    }
   }
 }
