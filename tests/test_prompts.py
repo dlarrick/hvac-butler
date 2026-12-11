@@ -156,3 +156,33 @@ def test_build_intraday_prompt() -> None:
     assert "max_ai_delta_f" in prompt
     assert "setback recovery" in prompt
     assert "overshoot" in prompt
+
+
+def test_briefing_and_triage_prompts_include_first_class_spaces_occupancy() -> None:
+    """Briefing and external calendar triage prompts lead with unified per-space occupancy certainty map."""
+    from custom_components.hvac_butler.prompts import (
+        build_briefing_prompt,
+        build_calendar_triage_prompt,
+    )
+
+    brief = build_briefing_prompt(
+        now_iso="2026-12-09T19:00:00-05:00",
+        today_day="wednesday",
+        spaces=[{"space_id": "loft", "name": "Loft"}],
+        upcoming_events=[],
+        messages=[{"role": "user", "content": "Movie Night in the Loft at 8pm"}],
+    )
+    assert "min_occupied" in brief
+    assert "min_unoccupied" in brief
+    assert '"<space_id or *>"' in brief
+
+    triage = build_calendar_triage_prompt(
+        now_iso="2026-12-09T19:00:00-05:00",
+        today_day="wednesday",
+        events_to_triage=[{"event_key": "k1", "summary": "Movie Night"}],
+        spaces=[{"space_id": "loft", "name": "Loft"}],
+        standing_notes=[],
+        existing_butler_events=[],
+    )
+    assert "min_occupied" in triage
+    assert '"<space_id or *>"' in triage

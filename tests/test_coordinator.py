@@ -913,3 +913,389 @@ async def test_nightly_plan_at_2100_preserves_earlier_today_and_clears_yesterday
     assert len(stored["wednesday"]) == 1
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_ai_outage_repair_issue_lifecycle_and_stale_plan_guard(
+    hass: HomeAssistant,
+    freezer: Any,
+) -> None:
+    """Continuous AI failures >= 6h raise an HA Repair Issue and any AI success clears it; >30h plans are ignored."""
+    from datetime import UTC, datetime, timedelta
+
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.hvac_butler.const import AI_OUTAGE_ISSUE_ID
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={CONF_AI_TASK_ENTITY: "ai_task.test", CONF_SPACES: []},
+    )
+    entry.add_to_hass(hass)
+    coord = HvacButlerCoordinator(hass, entry.entry_id, dict(entry.data))
+    await coord.journal.async_load()
+
+    t0 = datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC)
+    issue_reg = ir.async_get(hass)
+
+    # 1. First failure starts outage timer, no issue yet
+    freezer.move_to(t0)
+    coord._record_ai_failure(RuntimeError("503 Service Unavailable"))
+    assert coord.get_ai_outage_status()["active"] is True
+    assert coord.get_ai_outage_status()["repair_issue_raised"] is False
+    assert issue_reg.async_get_issue(DOMAIN, AI_OUTAGE_ISSUE_ID) is None
+
+    # 2. Failure at +5h59m still below 6h threshold -> no issue
+    freezer.move_to(t0 + timedelta(hours=5, minutes=59))
+    coord._record_ai_failure(RuntimeError("401 Unauthorized"))
+    assert issue_reg.async_get_issue(DOMAIN, AI_OUTAGE_ISSUE_ID) is None
+
+    # 3. Failure at +6h05m crosses threshold -> Repair Issue raised
+    freezer.move_to(t0 + timedelta(hours=6, minutes=5))
+    coord._record_ai_failure(RuntimeError("401 Unauthorized\ndetails"))
+    issue = issue_reg.async_get_issue(DOMAIN, AI_OUTAGE_ISSUE_ID)
+    assert issue is not None
+    assert issue.translation_key == "ai_outage"
+    assert issue.translation_placeholders == {
+        "hours": "6",
+        "error": "401 Unauthorized",
+    }
+    assert coord.get_ai_outage_status()["repair_issue_raised"] is True
+
+    # 4. Subsequent AI success clears the Repair Issue and resets outage tracking
+    coord._record_ai_success()
+    assert issue_reg.async_get_issue(DOMAIN, AI_OUTAGE_ISSUE_ID) is None
+    assert coord.get_ai_outage_status() == {
+        "active": False,
+        "started_at_utc": None,
+        "repair_issue_raised": False,
+    }
+
+    # 4b. Pre-existing persistent issue from before restart is surfaced in diagnostics and cleared on first AI success
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        AI_OUTAGE_ISSUE_ID,
+        config_entry_id=entry.entry_id,
+        is_fixable=False,
+        is_persistent=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="ai_outage",
+        translation_placeholders={"hours": "8", "error": "timeout"},
+    )
+    coord_restarted = HvacButlerCoordinator(hass, entry.entry_id, dict(entry.data))
+    assert coord_restarted.get_ai_outage_status()["repair_issue_raised"] is True
+    coord_restarted._record_ai_success()
+    assert issue_reg.async_get_issue(DOMAIN, AI_OUTAGE_ISSUE_ID) is None
+    assert coord_restarted.get_ai_outage_status()["repair_issue_raised"] is False
+
+    # 5. Stale or unparseable cached nightly plans are rejected by _get_valid_latest_plan_spaces
+    now_utc = datetime.now(UTC)
+    await coord.journal.async_append(
+        {
+            "timestamp": "not-a-timestamp",
+            "kind": "plan",
+            "status": "ok",
+            "spaces": {"living_room": {"after_blocks": {"wednesday": []}}},
+        }
+    )
+    assert coord._get_valid_latest_plan_spaces(now_utc) == {}
+
+    await coord.journal.async_append(
+        {
+            "timestamp": (now_utc - timedelta(hours=31)).isoformat(),
+            "kind": "plan",
+            "status": "ok",
+            "spaces": {"living_room": {"after_blocks": {"wednesday": []}}},
+        }
+    )
+    assert coord._get_valid_latest_plan_spaces(now_utc) == {}
+
+    # Fresh plan (<=30h) is accepted
+    await coord.journal.async_append(
+        {
+            "timestamp": (now_utc - timedelta(hours=12)).isoformat(),
+            "kind": "plan",
+            "status": "ok",
+            "spaces": {"living_room": {"after_blocks": {"wednesday": []}}},
+        }
+    )
+    assert "living_room" in coord._get_valid_latest_plan_spaces(now_utc)
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_calendar_boundaries_and_unload_task_cleanup(
+    hass: HomeAssistant,
+) -> None:
+    """Simultaneous calendar boundaries dispatch all events together, and async_unload cancels background tasks."""
+    import asyncio
+    from datetime import datetime, timedelta
+    from unittest.mock import patch
+
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+
+    entry = MockConfigEntry(domain=DOMAIN, title="HVAC Butler", data={CONF_SPACES: []})
+    entry.add_to_hass(hass)
+    coord = HvacButlerCoordinator(hass, entry.entry_id, dict(entry.data))
+    await coord.calendar_store.async_load()
+
+    now_local = dt_util.now()
+    start_dt = (now_local + timedelta(hours=2)).replace(second=0, microsecond=0)
+    await coord.calendar_store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Loft Movie",
+                "description": "Watch movie",
+                "start": start_dt.isoformat(),
+                "end": (start_dt + timedelta(hours=2)).isoformat(),
+                "all_day": False,
+                "spaces": ["loft"],
+            },
+            {
+                "action": "add",
+                "summary": "Office Call",
+                "description": "Late call",
+                "start": start_dt.isoformat(),
+                "end": (start_dt + timedelta(hours=1)).isoformat(),
+                "all_day": False,
+                "spaces": ["office"],
+            },
+        ],
+        now=now_local,
+    )
+
+    captured_cb: dict[str, Any] = {}
+
+    def _fake_track_point(_hass: Any, action: Any, point: datetime) -> Any:
+        captured_cb["action"] = action
+        captured_cb["point"] = point
+        return lambda: None
+
+    intraday_calls: list[tuple[dict[str, Any], list[str] | None]] = []
+
+    async def _fake_intraday(
+        *,
+        trigger_event: dict[str, Any],
+        target_space_ids: list[str] | None = None,
+        bypass_cooldown: bool = False,
+    ) -> bool:
+        intraday_calls.append((trigger_event, target_space_ids))
+        return True
+
+    with (
+        patch(
+            "custom_components.hvac_butler.coordinator.async_track_point_in_time",
+            side_effect=_fake_track_point,
+        ),
+        patch.object(coord, "async_run_intraday_revision", side_effect=_fake_intraday),
+    ):
+        coord.reschedule_calendar_boundary(after=dt_util.as_utc(now_local))
+        assert captured_cb["point"] == dt_util.as_utc(start_dt)
+        # Fire the simultaneous boundary callback
+        captured_cb["action"](captured_cb["point"])
+        await hass.async_block_till_done()
+
+    assert len(intraday_calls) == 1
+    trig, target_spaces = intraday_calls[0]
+    assert trig["phase"] == "multiple"
+    assert len(trig["events"]) == 2
+    assert target_spaces == ["loft", "office"]
+
+    # Background task cancellation on async_unload
+    cancelled_flag = False
+
+    async def _long_running() -> None:
+        nonlocal cancelled_flag
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled_flag = True
+            raise
+
+    task = coord._spawn_task(_long_running())
+    assert task is not None
+    await asyncio.sleep(0)
+    await coord.async_unload()
+    assert cancelled_flag is True
+    assert not coord._background_tasks
+    # Spawning after unload returns None and cleanly closes coroutine
+    assert coord._spawn_task(_long_running()) is None
+    # Rescheduling calendar boundary after unload does NOT register a new listener
+    coord.reschedule_calendar_boundary()
+    assert coord._calendar_boundary_cancel is None
+
+
+@pytest.mark.asyncio
+async def test_nightly_write_failure_does_not_record_unwritten_blocks(
+    hass: HomeAssistant,
+) -> None:
+    """When async_write_butler_schedule returns False, nightly plan sets status='error' and records baseline blocks."""
+    from unittest.mock import AsyncMock, patch
+
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+    from custom_components.hvac_butler.schedule_utils import ScheduleBlock
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "",
+                    CONF_DEFAULT_MODE: "occupied",
+                }
+            ],
+        },
+    )
+    entry.add_to_hass(hass)
+    hass.states.async_set(
+        "climate.living_room_space",
+        "heat_cool",
+        {
+            "space_id": "living_room",
+            "friendly_name": "Living Room Space",
+            "current_temperature": 68.0,
+            "preset_mode": "Butler",
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+        },
+    )
+
+    coord = HvacButlerCoordinator(hass, entry.entry_id, dict(entry.data))
+    await coord.journal.async_load()
+    await coord.calendar_store.async_load()
+    await coord.notebook_store.async_load()
+    coord.butler_schedules["living_room"] = "schedule.living_room_butler"
+
+    base_blk = ScheduleBlock(0, 1440, "heat_cool", 68.0, 74.0)
+    full_week = {d: [base_blk] for d in DAYS_OF_WEEK}
+    ai_blocks = [
+        {
+            "from": "00:00:00",
+            "to": "24:00:00",
+            "data": {"hvac_mode": "heat_cool", "heat_to": 70.0, "cool_to": 76.0},
+        }
+    ]
+    ai_resp = {
+        "spaces": {
+            "living_room": {
+                "tonight_remaining": ai_blocks,
+                "tomorrow": ai_blocks,
+                "daily_plan_summary": "Warmed up 2 degrees.",
+            }
+        }
+    }
+
+    with (
+        patch(
+            "custom_components.hvac_butler.coordinator.async_read_schedule",
+            new=AsyncMock(return_value=full_week),
+        ),
+        patch(
+            "custom_components.hvac_butler.coordinator.async_write_butler_schedule",
+            new=AsyncMock(return_value=False),
+        ),
+        patch.object(coord, "_async_call_ai_task", new=AsyncMock(return_value=ai_resp)),
+    ):
+        await coord.async_run_nightly_plan(manual=True)
+
+    assert coord.status == "error"
+    latest = coord.journal.get_latest_plan()
+    assert latest is not None
+    sp = latest["spaces"]["living_room"]
+    assert sp["changed"] is False
+    assert "Schedule write failed" in sp["summary"]
+    assert any("Schedule write failed" in n for n in sp["guardrail_notes"])
+    # Recorded after_blocks must match baseline (68.0), NOT the unwritten AI blocks (70.0)
+    for day_blocks in sp["after_blocks"].values():
+        assert day_blocks[0]["data"]["heat_to"] == 68.0
+
+
+@pytest.mark.asyncio
+async def test_ai_task_escalates_json_format_reminder_on_parse_retries(
+    hass: HomeAssistant,
+) -> None:
+    """Malformed JSON retries append an escalating JSON-format reminder, while transport errors do not."""
+    from unittest.mock import patch
+
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={CONF_AI_TASK_ENTITY: "ai_task.test", CONF_SPACES: []},
+    )
+    entry.add_to_hass(hass)
+    coord = HvacButlerCoordinator(hass, entry.entry_id, dict(entry.data))
+
+    prompts_seen: list[str] = []
+    responses = [
+        {"data": "not valid json"},
+        {"data": "{broken: json"},
+        {"data": '{"ok": true}'},
+    ]
+
+    async def _fake_ai_service(call: Any) -> dict[str, Any]:
+        prompts_seen.append(str(call.data["instructions"]))
+        return responses[len(prompts_seen) - 1]
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_ai_service,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    with patch(
+        "custom_components.hvac_butler.coordinator.AI_RETRY_DELAYS_SECONDS",
+        (0.0, 0.0),
+    ):
+        res = await coord._async_call_ai_task("test_task", "Base prompt")
+
+    assert res == {"ok": True}
+    assert len(prompts_seen) == 3
+    assert prompts_seen[0] == "Base prompt"
+    assert "IMPORTANT:" in prompts_seen[1]
+    assert "CRITICAL:" in prompts_seen[2]
+
+    # Transport errors retry with the unchanged prompt (no JSON-format reminder added)
+    transport_prompts: list[str] = []
+
+    async def _fake_transport_flaky(call: Any) -> dict[str, Any]:
+        transport_prompts.append(str(call.data["instructions"]))
+        if len(transport_prompts) == 1:
+            raise RuntimeError("503 Service Unavailable")
+        return {"data": '{"recovered": true}'}
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_transport_flaky,
+        supports_response=SupportsResponse.ONLY,
+    )
+    with patch(
+        "custom_components.hvac_butler.coordinator.AI_RETRY_DELAYS_SECONDS",
+        (0.0, 0.0),
+    ):
+        res2 = await coord._async_call_ai_task("test_task", "Base prompt")
+
+    assert res2 == {"recovered": True}
+    assert transport_prompts == ["Base prompt", "Base prompt"]
+
+
+@pytest.mark.asyncio
+async def test_strings_and_en_translation_parity() -> None:
+    """strings.json and translations/en.json must remain 100% identical."""
+    from pathlib import Path
+
+    base = Path("custom_components/hvac_butler")
+    assert (base / "strings.json").read_text(encoding="utf-8") == (
+        base / "translations/en.json"
+    ).read_text(encoding="utf-8")

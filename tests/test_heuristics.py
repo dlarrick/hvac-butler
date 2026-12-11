@@ -232,6 +232,37 @@ def test_heuristic_intraday_alarm_and_presence_behaviors() -> None:
     )
     assert res_pres["spaces"]["living_room"]["schedule_updates"] is None
 
+    # 4. Alarm armed_vacation behaves like armed_away -> unoccupied
+    ctx_vac = IntradayPlanContext(
+        timestamp_iso="2026-11-27T10:00:00-05:00",
+        current_day="friday",
+        now_time="10:00:00",
+        trigger_event={
+            "type": "alarm_change",
+            "from": "disarmed",
+            "to": "armed_vacation",
+        },
+        current_weather={"temperature": 40.0},
+        current_alarm_state="armed_vacation",
+        spaces=[
+            SpaceIntradayContext(
+                space_id="living_room",
+                name="Living Room",
+                default_mode="occupied",
+                current_temp=68.0,
+                active_preset="Butler",
+                occupied_remaining=occ,
+                unoccupied_remaining=unocc,
+                current_butler_remaining=occ,
+            )
+        ],
+    )
+    res_vac = build_heuristic_intraday_revision(ctx_vac, cfg)
+    assert (
+        res_vac["spaces"]["living_room"]["schedule_updates"][0]["data"]["heat_to"]
+        == 58.0
+    )
+
 
 @pytest.mark.asyncio
 async def test_coordinator_degrades_to_heuristics_during_llm_outage(

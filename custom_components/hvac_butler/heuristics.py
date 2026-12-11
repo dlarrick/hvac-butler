@@ -9,23 +9,44 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from .const import MODE_OCCUPIED
+from homeassistant.components.climate import HVACMode
+from homeassistant.components.weather.const import (
+    ATTR_CONDITION_HAIL,
+    ATTR_CONDITION_LIGHTNING_RAINY,
+    ATTR_CONDITION_POURING,
+    ATTR_CONDITION_SNOWY,
+    ATTR_CONDITION_SNOWY_RAINY,
+    ATTR_CONDITION_WINDY,
+    ATTR_CONDITION_WINDY_VARIANT,
+)
+from homeassistant.const import STATE_OFF, STATE_ON
+
+from .const import (
+    ACTIVE_PRESENCE_STATES,
+    AWAY_ALARM_STATES,
+    HOME_ALARM_STATES,
+    MODE_OCCUPIED,
+    TriggerType,
+)
 from .guardrails import GuardrailConfig
+from .presence import OccupancyState
 from .prompts import IntradayPlanContext, NightlyPlanContext
 from .schedule_utils import ScheduleBlock
 
 _STORM_CONDITIONS = frozenset(
     {
-        "snowy",
-        "snowy-rainy",
-        "hail",
-        "lightning-rainy",
-        "pouring",
-        "windy",
-        "windy-variant",
+        ATTR_CONDITION_SNOWY,
+        ATTR_CONDITION_SNOWY_RAINY,
+        ATTR_CONDITION_HAIL,
+        ATTR_CONDITION_LIGHTNING_RAINY,
+        ATTR_CONDITION_POURING,
+        ATTR_CONDITION_WINDY,
+        ATTR_CONDITION_WINDY_VARIANT,
     }
 )
-_SEVERE_WINTRY_CONDITIONS = frozenset({"snowy", "snowy-rainy", "hail"})
+_SEVERE_WINTRY_CONDITIONS = frozenset(
+    {ATTR_CONDITION_SNOWY, ATTR_CONDITION_SNOWY_RAINY, ATTR_CONDITION_HAIL}
+)
 
 
 def _extract_weather_metrics(
@@ -142,7 +163,9 @@ def _apply_occupied_heat_offset(
 ) -> tuple[list[ScheduleBlock], bool]:
     """Add `+delta_f` to occupied (highest-tier) heating blocks without raising sleep setbacks."""
     heat_vals = [
-        b.heat_to for b in blocks if b.hvac_mode != "off" and b.heat_to is not None
+        b.heat_to
+        for b in blocks
+        if b.hvac_mode != HVACMode.OFF and b.heat_to is not None
     ]
     if not heat_vals:
         return [replace(b) for b in blocks], False
@@ -152,7 +175,7 @@ def _apply_occupied_heat_offset(
     for blk in blocks:
         copy = replace(blk)
         if (
-            copy.hvac_mode in ("heat_cool", "heat")
+            copy.hvac_mode in (HVACMode.HEAT_COOL, HVACMode.HEAT)
             and copy.heat_to is not None
             and copy.heat_to >= occupied_floor
         ):
@@ -226,8 +249,8 @@ def build_heuristic_nightly_plan(
             continue
 
         modes = set(space.supported_hvac_modes)
-        can_heat = bool(modes & {"heat", "heat_cool"})
-        can_cool = bool(modes & {"cool", "heat_cool"})
+        can_heat = bool(modes & {HVACMode.HEAT, HVACMode.HEAT_COOL})
+        can_cool = bool(modes & {HVACMode.COOL, HVACMode.HEAT_COOL})
 
         tonight_blocks = [replace(b) for b in tonight_base]
         tomorrow_blocks = [replace(b) for b in tomorrow_base]
@@ -296,7 +319,7 @@ def _needs_unoccupied_shift(
         default=None,
     )
     for blk in current_blocks:
-        if blk.hvac_mode == "off":
+        if blk.hvac_mode == HVACMode.OFF:
             continue
         if (
             blk.heat_to is not None
@@ -334,7 +357,7 @@ def build_heuristic_intraday_revision(
 
         has_sensors = bool(space.presence_sensors)
         any_on = any(
-            str(v.get("state", "")).lower() == "on"
+            str(v.get("state", "")).lower() in ACTIVE_PRESENCE_STATES
             for v in space.presence_sensors.values()
         )
         all_off = has_sensors and not any_on
@@ -342,9 +365,9 @@ def build_heuristic_intraday_revision(
         updates: list[dict[str, Any]] | None = None
         explanation = "Maintained current schedule (heuristic fallback)."
 
-        # 1. Alarm armed_away (transition or steady state) -> unoccupied
-        if alarm == "armed_away" or (
-            trig_type == "alarm_change" and trig_to == "armed_away"
+        # 1. Alarm armed_away / armed_vacation (transition or steady state) -> unoccupied
+        if alarm in AWAY_ALARM_STATES or (
+            trig_type == TriggerType.ALARM_CHANGE and trig_to in AWAY_ALARM_STATES
         ):
             if has_unocc and curr != unocc:
                 updates = [b.to_ha_dict() for b in unocc]
@@ -358,11 +381,11 @@ def build_heuristic_intraday_revision(
                     "(heuristic fallback)."
                 )
 
-        # 2. Alarm armed_away -> disarmed -> restore default_mode baseline
+        # 2. Alarm away -> disarmed / armed_home -> restore default_mode baseline
         elif (
-            trig_type == "alarm_change"
-            and trig_from == "armed_away"
-            and trig_to == "disarmed"
+            trig_type == TriggerType.ALARM_CHANGE
+            and trig_from in AWAY_ALARM_STATES
+            and trig_to in HOME_ALARM_STATES
         ):
             target = (
                 occ if (space.default_mode == MODE_OCCUPIED or not has_unocc) else unocc
@@ -380,7 +403,7 @@ def build_heuristic_intraday_revision(
                 )
 
         # 3. Presence transitions & manual checks (4-state occupancy aware)
-        elif trig_type == "presence_change" or trig_type == "manual_intraday":
+        elif trig_type in (TriggerType.PRESENCE_CHANGE, TriggerType.MANUAL_INTRADAY):
             occ_state = (
                 str(
                     trig.get("occupancy_state")
@@ -388,16 +411,16 @@ def build_heuristic_intraday_revision(
                     or trig.get("state")
                     or ""
                 ).lower()
-                if trig_type == "presence_change"
+                if trig_type == TriggerType.PRESENCE_CHANGE
                 else str(space.occupancy_state or "").lower()
             )
-            if not occ_state and trig_type == "manual_intraday":
+            if not occ_state and trig_type == TriggerType.MANUAL_INTRADAY:
                 if any_on:
-                    occ_state = "occupied"
+                    occ_state = OccupancyState.OCCUPIED
                 elif all_off:
-                    occ_state = "unoccupied"
+                    occ_state = OccupancyState.UNOCCUPIED
 
-            if occ_state == "suspected_occupied":
+            if occ_state == OccupancyState.SUSPECTED_OCCUPIED:
                 if space.default_mode == MODE_OCCUPIED:
                     if (has_unocc and curr == unocc) or not curr:
                         updates = [b.to_ha_dict() for b in occ]
@@ -415,7 +438,7 @@ def build_heuristic_intraday_revision(
                         "Suspected brief presence in normally-unoccupied space; "
                         "holding unoccupied schedule until sustained (heuristic fallback)."
                     )
-            elif occ_state in ("occupied", "on"):
+            elif occ_state in (OccupancyState.OCCUPIED, STATE_ON):
                 if (has_unocc and curr == unocc) or not curr:
                     updates = [b.to_ha_dict() for b in occ]
                     explanation = (
@@ -427,12 +450,12 @@ def build_heuristic_intraday_revision(
                         "Presence active; preserved current occupied/planned schedule "
                         "(heuristic fallback)."
                     )
-            elif occ_state == "suspected_unoccupied":
+            elif occ_state == OccupancyState.SUSPECTED_UNOCCUPIED:
                 explanation = (
                     "Initial vacancy detected; holding current schedule until "
                     "confirmed unoccupied (heuristic fallback)."
                 )
-            elif occ_state in ("unoccupied", "off"):
+            elif occ_state in (OccupancyState.UNOCCUPIED, STATE_OFF):
                 if has_unocc and _needs_unoccupied_shift(curr, unocc):
                     updates = [b.to_ha_dict() for b in unocc]
                     explanation = (

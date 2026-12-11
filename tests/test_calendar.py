@@ -711,3 +711,218 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_calendar_store_unified_spaces_utc_until_and_simultaneous_boundaries(
+    hass: HomeAssistant,
+) -> None:
+    """Verify OccupancyEffect validation, unified spaces map & UI display, UTC RRULE UNTIL=...Z, and UTC simultaneous boundaries."""
+    from custom_components.hvac_butler.calendar_store import OccupancyEffect
+
+    # OccupancyEffect validation edge cases
+    with pytest.raises(ValueError):
+        OccupancyEffect.from_dict({})
+    assert OccupancyEffect.from_dict({}, allow_empty=True).to_dict() == {}
+    with pytest.raises(TypeError):
+        OccupancyEffect.from_dict({"min_occupied": True})
+    with pytest.raises(TypeError):
+        OccupancyEffect.from_dict({"note": 123})
+    with pytest.raises(ValueError):
+        OccupancyEffect.from_dict({"min_occupied": 80, "max_occupied": 20})
+    with pytest.raises(ValueError):
+        OccupancyEffect.from_dict({"unknown_key": 10})
+    assert OccupancyEffect.from_dict(
+        {"min_occupied": 90, "add_unoccupied": -20, "note": "Extra cozy (+1°F)"}
+    ).to_dict() == {
+        "add_unoccupied": -20,
+        "min_occupied": 90,
+        "note": "Extra cozy (+1°F)",
+    }
+
+    tz = dt_util.DEFAULT_TIME_ZONE
+    base_day = (dt_util.now() + timedelta(days=1)).date()
+    now = datetime(base_day.year, base_day.month, base_day.day, 18, 0, 0, tzinfo=tz)
+    d0 = base_day
+    d1 = base_day + timedelta(days=7)
+    d2 = base_day + timedelta(days=14)
+
+    store = ButlerCalendarStore(hass)
+    await store.async_load()
+
+    # Compute UTC UNTIL 1 hour after the 3rd weekly occurrence at 20:00 local (timezone-independent)
+    until_utc = dt_util.as_utc(
+        datetime(d2.year, d2.month, d2.day, 21, 0, 0, tzinfo=tz)
+    ).strftime("%Y%m%dT%H%M%SZ")
+
+    counts, _ = await store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Movie Night",
+                "description": "Hosting friends",
+                "start": f"{d0.isoformat()}T20:00:00",
+                "end": f"{d0.isoformat()}T23:00:00",
+                "all_day": False,
+                "spaces": {
+                    "loft": {"min_occupied": 90, "note": "Extra cozy (+1°F)"},
+                    "first_floor": {"max_occupied": 25},
+                    "invalid_space": {"min_occupied": 50},
+                },
+            },
+            {
+                "action": "add",
+                "summary": "Weekly Standup",
+                "description": "Recurring with UTC UNTIL.",
+                "start": f"{d0.isoformat()}T20:00:00",
+                "end": f"{d0.isoformat()}T21:00:00",
+                "all_day": False,
+                "rrule": f"FREQ=WEEKLY;UNTIL={until_utc}",
+                "spaces": ["home_office"],  # Legacy list form still accepted cleanly
+            },
+            {
+                "action": "add",
+                "summary": "Out to Dinner",
+                "description": "Everyone away",
+                "start": f"{d0.isoformat()}T22:00:00",
+                "end": f"{d0.isoformat()}T23:30:00",
+                "all_day": False,
+                "spaces": {"*": {"min_unoccupied": 85}},
+            },
+        ],
+        now=now,
+        valid_space_ids={"loft", "first_floor", "home_office"},
+    )
+    assert counts == {"added": 3, "updated": 0, "deleted": 0}
+
+    # Both 20:00 events fire together -> get_next_boundaries returns both in UTC
+    nxt = store.get_next_boundaries(now)
+    assert nxt is not None
+    next_utc, boundaries = nxt
+    assert next_utc.tzinfo is not None and next_utc.utcoffset() == timedelta(0)
+    assert len(boundaries) == 2
+    assert {ev.summary for _, ev in boundaries} == {"Movie Night", "Weekly Standup"}
+
+    # UTC UNTIL=...Z expands cleanly over 3 weeks and stops before week 4
+    d_end = base_day + timedelta(days=25)
+    expanded_range = store.get_events_in_range(
+        datetime(d0.year, d0.month, d0.day, 0, 0, tzinfo=tz),
+        datetime(d_end.year, d_end.month, d_end.day, 0, 0, tzinfo=tz),
+    )
+    standups = [e for e in expanded_range if e.summary == "Weekly Standup"]
+    assert [e.start[:10] for e in standups] == [
+        d0.isoformat(),
+        d1.isoformat(),
+        d2.isoformat(),
+    ]
+
+    # Persistence round-trip preserves unified spaces map, affected_space_ids(), and HA Calendar UI display
+    store2 = ButlerCalendarStore(hass)
+    await store2.async_load()
+    movie = next(e for e in store2.events if e.summary == "Movie Night")
+    assert movie.spaces == {
+        "loft": {"min_occupied": 90, "note": "Extra cozy (+1°F)"},
+        "first_floor": {"max_occupied": 25},
+    }
+    assert movie.affected_space_ids() == ["first_floor", "loft"]
+    assert movie.to_prompt_dict()["spaces"] == movie.spaces
+    assert movie.to_planner_dict()["spaces"] == movie.spaces
+    ha_movie = movie.to_ha_calendar_event()
+    assert ha_movie.description is not None
+    assert "loft (occupied ≥ 90; Extra cozy (+1°F))" in ha_movie.description
+    assert "first_floor (occupied ≤ 25)" in ha_movie.description
+
+    dinner = next(e for e in store2.events if e.summary == "Out to Dinner")
+    assert dinner.affected_space_ids() is None  # "*" means whole house
+    ha_dinner = dinner.to_ha_calendar_event()
+    assert ha_dinner.description is not None
+    assert "whole house (unoccupied ≥ 85)" in ha_dinner.description
+
+    standup = next(e for e in store2.events if e.summary == "Weekly Standup")
+    assert standup.spaces == {"home_office": {}}
+    assert standup.affected_space_ids() == ["home_office"]
+
+    # Recurring event with source_* metadata preserves attribution & deep-copies spaces map
+    ext_ev = await store2.async_upsert_external_event(
+        existing_uid=None,
+        summary="External Movie Series",
+        description="Synced series",
+        start=f"{d0.isoformat()}T19:00:00",
+        end=f"{d0.isoformat()}T21:00:00",
+        all_day=False,
+        spaces={"loft": {"min_occupied": 85}},
+        source_calendar="calendar.family",
+        source_event_key="ext_key_1",
+        valid_space_ids={"loft", "first_floor"},
+        now=now,
+    )
+    assert ext_ev is not None
+    ext_ev.rrule = f"FREQ=WEEKLY;UNTIL={until_utc}"
+    ext_ev.source_summary = "Raw External Movie"
+    ext_ev.source_uid = "src-uid-123"
+    occ_list = ext_ev.expand_occurrences(
+        datetime(d0.year, d0.month, d0.day, 0, 0, tzinfo=tz),
+        datetime(d_end.year, d_end.month, d_end.day, 0, 0, tzinfo=tz),
+    )
+    assert len(occ_list) == 3
+    assert occ_list[0].source_calendar == "calendar.family"
+    assert occ_list[0].source_event_key == "ext_key_1"
+    assert occ_list[0].source_summary == "Raw External Movie"
+    assert occ_list[0].source_uid == "src-uid-123"
+    assert occ_list[0].spaces == {"loft": {"min_occupied": 85}}
+    occ_list[0].spaces["loft"]["min_occupied"] = 10
+    assert ext_ev.spaces["loft"]["min_occupied"] == 85
+
+
+@pytest.mark.asyncio
+async def test_dst_spring_forward_and_fall_back_calendar_math(
+    hass: HomeAssistant,
+) -> None:
+    """Verify Spring-Forward recurring expansion and Fall-Back external event normalization in America/New_York."""
+    from zoneinfo import ZoneInfo
+
+    from custom_components.hvac_butler.calendar_store import ButlerCalendarEvent
+    from custom_components.hvac_butler.external_calendars import (
+        _normalize_external_times,
+    )
+
+    ny = ZoneInfo("America/New_York")
+    orig_tz = dt_util.DEFAULT_TIME_ZONE
+    try:
+        dt_util.set_default_time_zone(ny)
+
+        # 1. Fall-Back night (2026-11-01): 01:30 EDT (-04:00) -> 01:15 EST (-05:00) is a valid 45m event
+        s_iso, e_iso, is_all_day = _normalize_external_times(
+            "2026-11-01T01:30:00-04:00",
+            "2026-11-01T01:15:00-05:00",
+        )
+        assert is_all_day is False
+        s_parsed = dt_util.parse_datetime(s_iso)
+        e_parsed = dt_util.parse_datetime(e_iso)
+        assert s_parsed is not None and e_parsed is not None
+        assert (dt_util.as_utc(e_parsed) - dt_util.as_utc(s_parsed)) == timedelta(
+            minutes=45
+        )
+
+        # 2. Spring-Forward night (2026-03-08): 02:30 wall-clock recurring occurrence stays 1h in UTC
+        ev = ButlerCalendarEvent(
+            uid="dst_spring",
+            summary="Early Shift",
+            description="Daily 02:30",
+            start="2026-03-07T02:30:00-05:00",
+            end="2026-03-07T03:30:00-05:00",
+            all_day=False,
+            rrule="FREQ=DAILY;COUNT=3",
+        )
+        occs = ev.expand_occurrences(
+            datetime(2026, 3, 7, 0, 0, tzinfo=ny),
+            datetime(2026, 3, 10, 0, 0, tzinfo=ny),
+        )
+        assert len(occs) == 3
+        spring_occ = occs[1]
+        assert spring_occ.start == spring_occ.start_dt().isoformat()
+        assert (
+            dt_util.as_utc(spring_occ.end_dt()) - dt_util.as_utc(spring_occ.start_dt())
+        ) == timedelta(hours=1)
+    finally:
+        dt_util.set_default_time_zone(orig_tz)

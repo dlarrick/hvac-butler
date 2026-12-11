@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.hvac_butler.const import (
@@ -71,7 +72,7 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
     )
     await coordinator.journal.async_append(
         {
-            "timestamp": "2026-12-02T12:00:00-05:00",
+            "timestamp": dt_util.now().isoformat(),
             "kind": "plan",
             "status": "ok",
             "trigger": {"type": "scheduled_plan", "label": "Plan"},
@@ -84,6 +85,11 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
     assert diag["runtime"]["loaded"] is True
+    assert diag["runtime"]["ai_outage"] == {
+        "active": False,
+        "started_at_utc": None,
+        "repair_issue_raised": False,
+    }
     assert diag["occupancy"]["first_floor"]["occupancy_state"] == "unoccupied"
     assert (
         diag["occupancy"]["first_floor"]["sensors"]["binary_sensor.kitchen"]["profile"]

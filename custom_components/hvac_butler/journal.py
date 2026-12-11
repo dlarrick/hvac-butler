@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import DOMAIN, JournalKind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ class HvacButlerJournal:
 
     def _prune(self) -> None:
         """Drop entries older than retention_days and cap total count."""
-        cutoff = dt_util.now() - timedelta(days=self._retention_days)
+        cutoff_utc = datetime.now(UTC) - timedelta(days=self._retention_days)
         kept: list[dict[str, Any]] = []
         for entry in self._entries:
             ts_raw = entry.get("timestamp")
@@ -73,8 +73,8 @@ class HvacButlerJournal:
                 parsed = dt_util.parse_datetime(ts_raw)
                 if parsed is not None:
                     if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=cutoff.tzinfo)
-                    if parsed < cutoff:
+                        parsed = parsed.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+                    if dt_util.as_utc(parsed) < cutoff_utc:
                         continue
             kept.append(entry)
         self._entries = kept[: self._max_entries]
@@ -116,7 +116,7 @@ class HvacButlerJournal:
 
         if days is not None:
             window_days = max(1, min(int(days), self._retention_days))
-            cutoff = dt_util.now() - timedelta(days=window_days)
+            cutoff_utc = datetime.now(UTC) - timedelta(days=window_days)
             windowed: list[dict[str, Any]] = []
             for entry in entries:
                 ts_raw = entry.get("timestamp")
@@ -124,8 +124,8 @@ class HvacButlerJournal:
                     parsed = dt_util.parse_datetime(ts_raw)
                     if parsed is not None:
                         if parsed.tzinfo is None:
-                            parsed = parsed.replace(tzinfo=cutoff.tzinfo)
-                        if parsed < cutoff:
+                            parsed = parsed.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+                        if dt_util.as_utc(parsed) < cutoff_utc:
                             continue
                 windowed.append(entry)
             entries = windowed
@@ -147,7 +147,7 @@ class HvacButlerJournal:
         """Return the most recent 'plan' keyframe entry in the retained journal."""
         self._prune()
         for entry in self._entries:
-            if entry.get("kind") != "plan":
+            if entry.get("kind") != JournalKind.PLAN:
                 continue
             if space_id and not (
                 isinstance(entry.get("spaces"), dict) and space_id in entry["spaces"]
@@ -175,7 +175,7 @@ class HvacButlerJournal:
         # skipping unchanged no-op intraday checks so they don't create an AI echo chamber.
         since_keyframe: list[dict[str, Any]] = []
         for entry in self._entries:
-            if entry.get("kind") == "plan":
+            if entry.get("kind") == JournalKind.PLAN:
                 since_keyframe.append(entry)
                 break
             raw_spaces = entry.get("spaces")
@@ -195,7 +195,7 @@ class HvacButlerJournal:
             since_keyframe = [
                 e
                 for e in since_keyframe
-                if e.get("kind") == "plan"
+                if e.get("kind") == JournalKind.PLAN
                 or (
                     isinstance(e.get("spaces"), dict)
                     and bool(target_set.intersection(e["spaces"].keys()))
@@ -204,7 +204,7 @@ class HvacButlerJournal:
 
         if len(since_keyframe) > max_entries:
             # Preserve the oldest entry if it's the Plan keyframe, plus the most recent entries
-            if since_keyframe[-1].get("kind") == "plan":
+            if since_keyframe[-1].get("kind") == JournalKind.PLAN:
                 since_keyframe = [
                     *since_keyframe[: max_entries - 1],
                     since_keyframe[-1],
@@ -233,7 +233,7 @@ class HvacButlerJournal:
                 "trigger": entry.get("trigger"),
                 "spaces": spaces_compact,
             }
-            if entry.get("kind") == "plan" and entry.get("weather_snapshot"):
+            if entry.get("kind") == JournalKind.PLAN and entry.get("weather_snapshot"):
                 record["weather_snapshot"] = entry["weather_snapshot"]
             compact.append(record)
         return compact

@@ -203,7 +203,7 @@ def get_nightly_instruction_prose(
     conversational Butler always knows the exact, up-to-date planner behavior.
     """
     day_notes_guideline = (
-        "\n- **Calendar Events (`calendar_events`):** Authoritative over default occupancy assumptions and routine weather restraint strictly within each event's explicit `start`–`end` window (`day`, `start`, `end`) and `spaces`, within Strict Guardrails."
+        '\n- **Calendar Events (`calendar_events`):** Authoritative over default occupancy assumptions and routine weather restraint strictly within each event\'s explicit `start`–`end` window (`day`, `start`, `end`) and `spaces` map. Each entry in `spaces` (`<space_id>` or `"*"` for whole-house) primarily specifies expected occupancy certainty adjustments (driving occupied vs. unoccupied baseline selection), with an optional per-space `note` or `playbook` for rare temperature/comfort overrides—all within Strict Guardrails.'
         if include_day_notes_guideline
         else ""
     )
@@ -232,7 +232,7 @@ def get_intraday_instruction_prose(
     conversational Butler always knows the exact, up-to-date intraday behavior.
     """
     day_notes_bullet = (
-        "\n- **Calendar Events (`calendar_events`):** Authoritative strictly for each event's explicit `start`–`end` window and `spaces`—including both explicit occupancy overrides and implied household context."
+        "\n- **Calendar Events (`calendar_events`):** Authoritative strictly for each event's explicit `start`–`end` window and `spaces` map—each room's occupancy certainty adjustments (`min_occupied`, `max_occupied`, `min_unoccupied`, `max_unoccupied`, `add_*`) are the primary occupancy guidance (deriving occupied vs. unoccupied schedule selection), while optional per-space `note` / `description` / `playbook` carry any outlier comfort or timing adjustments."
         if include_day_notes_bullet
         else ""
     )
@@ -525,7 +525,7 @@ def build_briefing_prompt(
     )
 
     questions_rule = (
-        '\n- **Pending Calendar Questions (`pending_calendar_questions`):** You have upcoming household calendar events awaiting clarification (listed soonest-first). If the homeowner came in for something else, address their request first and then gently nudge them to clarify the pending calendar events. When walking through multiple questions, prioritize soonest-first and group similar events together rather than interrogating one by one. For each question the homeowner explicitly addresses, emit an entry in `question_resolutions` (`"imported"` alongside a matching `calendar_actions` add/update, or `"ignored"` if no HVAC impact) and capture any reusable household pattern as a standing note or playbook so similar future events triage automatically. Never emit a resolution for questions the homeowner did not address—leave them out so they remain pending.'
+        '\n- **Pending Calendar Questions (`pending_calendar_questions`):** You have upcoming household calendar events awaiting clarification (listed soonest-first). If the homeowner came in for something else, address their request first and then gently nudge them to clarify the pending calendar events. When walking through multiple questions, prioritize soonest-first and group similar events together rather than interrogating one by one. For each question the homeowner explicitly addresses, emit an entry in `question_resolutions` (`"imported"` alongside a matching `calendar_actions` add/update carrying `"question_id"`, or `"ignored"` if no HVAC impact). Whenever an event is dated or repeating (`recurring: true` or user describes a recurring schedule), record it as a `calendar_actions` entry (using RFC 5545 `"rrule"` for repeating series, updating an existing `rrule` entry in `existing_calendar_events` if one already covers it)—do **not** record a recurring calendar event as a standing Butler Note instead of a calendar entry. Reserve `note_actions` strictly for general standing rules (such as who owns a calendar) or reusable playbooks. Never emit a resolution for questions the homeowner did not address—leave them out so they remain pending.'
         if pending_calendar_questions
         else ""
     )
@@ -575,7 +575,7 @@ Guidelines:
   - Whenever guidance only applies during a specific named event or situation—especially if it occurs on multiple dates or has cross-space side effects—store the full instructions once as a `scope: "playbook"` note with a clear `name`, and have each dated calendar entry reference it via `"playbook": "<name>"` with only date-specific details (if any) in `description`. Never pollute everyday `house` or `<space_id>` notes with event-only exceptions.
   - For weather-driven playbooks (e.g., `"Snowstorm"`, `"Heatwave"`), set `"triggers"` as a **conservative, location-aware coarse inclusion gate** (using `location_climate`—e.g. `temp_above_f`, `temp_below_f`, `conditions`, `wind_above_mph`; all specified keys must match, while `conditions` matches any listed Home Assistant weather condition slug: `clear-night`, `cloudy`, `exceptional`, `fog`, `hail`, `lightning`, `lightning-rainy`, `partlycloudy`, `pouring`, `rainy`, `snowy`, `snowy-rainy`, `sunny`, `windy`, `windy-variant`). Keep the gate conservative so the playbook is included whenever it *might* apply; the runtime planner will apply its own contextual judgment (e.g., multi-day heat buildup vs. a single warm day) before acting. Leave `"triggers": null` for calendar-only playbooks.
 - **Actionable notes to your future self:** Calendar `description`s, standing notes, and playbooks are read directly by your Nightly Planner and Intraday Reviser. Write crisp, concrete HVAC instructions referencing actual space names/sensor behavior.
-- **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day events—or when only a partial time is known—prefer `"all_day": true`, `"start": "YYYY-MM-DD"`, and `"end": "YYYY-MM-DD"` (exclusive next day) rather than inventing a fake start time. For timed events, set `"all_day": false` with full local ISO timestamps (timed events automatically wake the Intraday Reviser at start and end). Use RFC 5545 `"rrule"` for repeating weekly/monthly patterns; omit or `null` for one-off events. Populate `"spaces"` with matching `space_id` values or `[]` for whole-house.
+- **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day events—or when only a partial time is known—prefer `"all_day": true`, `"start": "YYYY-MM-DD"`, and `"end": "YYYY-MM-DD"` (exclusive next day) rather than inventing a fake start time. For timed events, set `"all_day": false` with full local ISO timestamps (timed events automatically wake the Intraday Reviser at start and end). Use RFC 5545 `"rrule"` for repeating weekly/monthly patterns; omit or `null` for one-off events. Populate `"spaces"` as a map keyed by `<space_id>` (or `"*"` for whole-house) whose primary content is each space's expected occupancy certainty adjustments (`min_occupied`, `max_occupied`, `min_unoccupied`, `max_unoccupied`, `add_occupied`, `add_unoccupied` on a 0–100 scale—driving occupied vs. unoccupied schedule selection), plus an optional per-space `"note"` only when that room also needs an outlier setpoint/comfort/timing tweak. Keep top-level `"description"` brief (what the occasion is).
 - **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` when modifying or removing existing items.{questions_rule}{finalize_rule}
 
 Output ONLY valid JSON matching this exact structure:
@@ -593,7 +593,7 @@ Output ONLY valid JSON matching this exact structure:
       "end": "YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS±HH:MM",
       "all_day": false,
       "rrule": "optional RFC 5545 RRULE string (e.g. FREQ=WEEKLY;BYDAY=TU,WE,TH) or null",
-      "spaces": ["space_id"],
+      "spaces": {{"<space_id or *>": {{"min_occupied": 90, "note": "optional outlier setpoint/comfort tweak"}}}},
       "question_id": "optional pending question_id when importing an external calendar event"
     }}
   ],
@@ -642,7 +642,7 @@ def build_calendar_triage_prompt(
 
 Your Goal:
 For each event in `events_to_triage`, decide whether it has meaningful HVAC/occupancy impact using `spaces`, `standing_notes` (including `scope: "playbook"` playbooks), and `existing_butler_events`:
-- **`"import"`**: The HVAC relevance is clear (including events matching a `playbook`, recurring/familiar patterns covered by `standing_notes`, clear virtual-at-home vs. in-person-away cues, or an updated description on a previously tracked event). Emit a concise curated `summary`, actionable `description` for your Nightly/Intraday planners, relevant `spaces` (`[]` for whole-house), and optional `playbook` name if a saved playbook applies.
+- **`"import"`**: The HVAC relevance is clear (including events matching a `playbook`, recurring/familiar patterns covered by `standing_notes`, clear virtual-at-home vs. in-person-away cues, or an updated description on a previously tracked event). Emit a concise curated `summary`, brief occasion `description`, optional `playbook` name if a saved playbook applies, optional RFC 5545 `rrule` when `recurring: true` and the recurrence cadence is clear (so future occurrences sync automatically without re-triaging), and a `spaces` map keyed by `<space_id>` (or `"*"` for whole-house) whose primary content is each space's expected occupancy certainty adjustments (`add_occupied`, `add_unoccupied`, `min_occupied`, `max_occupied`, `min_unoccupied`, `max_unoccupied` on a 0–100 scale) plus an optional per-space `"note"` for any outlier setpoint/comfort adjustment.
 - **`"ignore"`**: Clearly has no HVAC or occupancy impact (e.g., bill reminders, birthdays, trash day, holidays with no travel/guests) or is already fully covered by `existing_butler_events`.
 - **`"ask"`**: Potentially affects home/space occupancy or comfort, AND key household context is unknown (e.g., trip without knowing if a housesitter/pets stay home; restaurant reservation without knowing whether everyone leaves; appointment without virtual vs. in-person cue). Emit a single concise, polite 1–2 sentence `question` to ask the homeowner.
 
@@ -659,7 +659,8 @@ Output ONLY valid JSON matching this exact structure:
       "decision": "import" | "ignore" | "ask",
       "summary": "curated title (for import)",
       "description": "concise HVAC-relevant note for planners (for import)",
-      "spaces": ["space_id"],
+      "spaces": {{"<space_id or *>": {{"min_occupied": 90, "note": "optional outlier comfort tweak"}}}},
+      "rrule": "optional RFC 5545 RRULE string (e.g. FREQ=WEEKLY) when recurring: true, or null",
       "playbook": "optional matching playbook name or null (for import)",
       "question": "1-2 sentence clarifying question (for ask)"
     }}

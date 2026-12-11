@@ -53,6 +53,7 @@ async def async_get_config_entry_diagnostics(
         "last_nightly_run": coordinator.last_nightly_run,
         "last_intraday_run": coordinator.last_intraday_run,
         "last_error": coordinator.last_error,
+        "ai_outage": coordinator.get_ai_outage_status(),
         "last_trigger": coordinator.last_trigger,
         "butler_schedules": dict(coordinator.butler_schedules),
         "configured_calendars": coordinator.configured_calendars,

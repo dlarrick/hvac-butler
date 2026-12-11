@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -379,7 +379,7 @@ def test_supplemental_entity_indicates_presence_never_proves_vacancy(
 
 def test_startup_seeding_from_sensor_last_changed(hass: HomeAssistant) -> None:
     """OccupancyTracker seeds already-occupied spaces on startup from HA last_changed."""
-    now_utc = dt_util.utcnow()
+    now_utc = datetime.now(UTC)
     hass.states.async_set(
         "binary_sensor.guest_ecobee", "on", {"device_class": "occupancy"}
     )
