@@ -40,7 +40,6 @@ class HvacButlerRunNightlyPlanButton(ButtonEntity):
         self.coordinator = coordinator
         butler_name = coordinator.config.get(CONF_NAME, DEFAULT_NAME)
         self._attr_unique_id = f"{coordinator.entry_id}_run_nightly_plan"
-        self._attr_name = "Run nightly plan now"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, coordinator.entry_id)},
             name=butler_name,
@@ -65,7 +64,6 @@ class HvacButlerRunIntradayButton(ButtonEntity):
         self.coordinator = coordinator
         butler_name = coordinator.config.get(CONF_NAME, DEFAULT_NAME)
         self._attr_unique_id = f"{coordinator.entry_id}_run_intraday"
-        self._attr_name = "Run intraday check now"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, coordinator.entry_id)},
             name=butler_name,

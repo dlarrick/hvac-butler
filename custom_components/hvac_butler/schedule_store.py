@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from homeassistant.components.schedule.const import DOMAIN as SCHEDULE_DOMAIN
 from homeassistant.const import CONF_ICON, CONF_NAME
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -50,7 +51,7 @@ async def async_read_schedule(
 
     try:
         response = await hass.services.async_call(
-            "schedule",
+            SCHEDULE_DOMAIN,
             "get_schedule",
             {"entity_id": entity_id},
             blocking=True,
@@ -90,7 +91,7 @@ def _resolve_storage_id(
     if reg_entry and reg_entry.unique_id and reg_entry.unique_id in collection.data:
         return reg_entry.unique_id
 
-    slug = entity_id.removeprefix("schedule.")
+    slug = entity_id.removeprefix(f"{SCHEDULE_DOMAIN}.")
     if slug in collection.data:
         return slug
     return None
@@ -103,7 +104,7 @@ async def async_ensure_butler_schedule(
 ) -> str | None:
     """Ensure a native HA storage schedule exists for a space; return its entity_id."""
     expected_slug = slugify(f"{space_slug}_butler")
-    expected_entity_id = f"schedule.{expected_slug}"
+    expected_entity_id = f"{SCHEDULE_DOMAIN}.{expected_slug}"
 
     # 1. Check if entity already exists in entity registry or state machine
     ent_reg = er.async_get(hass)
@@ -123,7 +124,7 @@ async def async_ensure_butler_schedule(
 
     if expected_slug in collection.data:
         existing_eid = ent_reg.async_get_entity_id(
-            "schedule", "schedule", expected_slug
+            SCHEDULE_DOMAIN, SCHEDULE_DOMAIN, expected_slug
         )
         return existing_eid or expected_entity_id
 
@@ -147,8 +148,10 @@ async def async_ensure_butler_schedule(
         return None
 
     created_id = created.get("id", expected_slug)
-    resolved_eid = ent_reg.async_get_entity_id("schedule", "schedule", created_id)
-    return resolved_eid or f"schedule.{created_id}"
+    resolved_eid = ent_reg.async_get_entity_id(
+        SCHEDULE_DOMAIN, SCHEDULE_DOMAIN, created_id
+    )
+    return resolved_eid or f"{SCHEDULE_DOMAIN}.{created_id}"
 
 
 async def async_write_butler_schedule(

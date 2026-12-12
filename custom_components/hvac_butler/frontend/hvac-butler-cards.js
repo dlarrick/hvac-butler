@@ -701,6 +701,8 @@ function formatTriggerLabel(trigger) {
       return "Arm/Disarm";
     case "manual_intraday":
       return "Manual Check";
+    case "calendar_event":
+      return "Calendar";
     case "notebook_updated":
       return "Notebook";
     default:
@@ -730,8 +732,14 @@ function formatTriggerDetail(trigger) {
     const to = trigger.to || "?";
     return `Triggered by alarm ${from} → ${to}`;
   }
+  if (trigger.type === "calendar_event") {
+    const summary = trigger.summary ? `: ${trigger.summary}` : "";
+    const phase = trigger.phase ? ` (${trigger.phase})` : "";
+    return `Triggered by calendar event${phase}${summary}`;
+  }
   if (trigger.type === "notebook_updated") {
-    return "Triggered by standing Notebook guidance update";
+    const summary = trigger.summary ? `: ${trigger.summary}` : "";
+    return `Triggered by standing Notebook update${summary}`;
   }
   return `Triggered by ${trigger.type}`;
 }
@@ -750,6 +758,24 @@ function formatWeatherSummary(weather) {
     const high = tom.temp_high != null ? `${Math.round(tom.temp_high)}°F` : "?";
     const cond = tom.condition ? ` ${tom.condition}` : "";
     parts.push(`Tomorrow ${low}–${high}${cond}`);
+  } else if (weather.periods) {
+    const mins = [];
+    const maxs = [];
+    const conds = /* @__PURE__ */ new Set();
+    for (const p2 of Object.values(weather.periods)) {
+      if ((p2 == null ? void 0 : p2.temp_min) != null) mins.push(p2.temp_min);
+      if ((p2 == null ? void 0 : p2.temp_max) != null) maxs.push(p2.temp_max);
+      for (const c2 of (p2 == null ? void 0 : p2.conditions) || []) {
+        if (c2) conds.add(c2);
+      }
+    }
+    if (mins.length > 0 || maxs.length > 0) {
+      const low = mins.length > 0 ? `${Math.round(Math.min(...mins))}°` : "?";
+      const high = maxs.length > 0 ? `${Math.round(Math.max(...maxs))}°F` : "?";
+      const condList = Array.from(conds).slice(0, 2).join("/");
+      const cond = condList ? ` ${condList}` : "";
+      parts.push(`Forecast ${low}–${high}${cond}`);
+    }
   }
   return parts.join(" · ");
 }
@@ -1292,6 +1318,7 @@ let ButlerDetailModal = class extends i {
     const t2 = (_a2 = entry.trigger) == null ? void 0 : _a2.type;
     if (t2 === "presence_change") return "badge-trigger-presence";
     if (t2 === "alarm_change") return "badge-trigger-alarm";
+    if (t2 === "calendar_event" || t2 === "notebook_updated") return "badge-trigger-calendar";
     return "badge-trigger-plan";
   }
   _renderSpaceBadges(rec) {
@@ -1632,6 +1659,11 @@ ButlerDetailModal.styles = i$3`
     .badge-trigger-alarm {
       background: rgba(255, 152, 0, 0.18);
       color: #ffb74d;
+    }
+
+    .badge-trigger-calendar {
+      background: rgba(0, 188, 212, 0.18);
+      color: #4dd0e1;
     }
 
     .badge-adjusted {
@@ -2771,7 +2803,7 @@ let HvacButlerCard = class extends i {
               <div class="space-meta">
                 <span>
                   Active preset: <strong>${activeSpace.active_preset}</strong>
-                  ${activeSpace.active_preset !== "Butler" ? " (Shadow mode)" : ""}
+                  ${activeSpace.supports_butler_preset && activeSpace.active_preset !== "Butler" ? " (Shadow mode)" : ""}
                 </span>
               </div>
             ` : A}

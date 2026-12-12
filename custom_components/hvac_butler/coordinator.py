@@ -12,8 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
-from homeassistant.components.climate import HVACMode
-from homeassistant.const import STATE_OFF, STATE_UNAVAILABLE
+from homeassistant.const import STATE_OFF, STATE_UNAVAILABLE, Platform
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
@@ -26,11 +25,7 @@ from homeassistant.helpers.event import (
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
-from .calendar_store import (
-    ButlerCalendarEvent,
-    ButlerCalendarStore,
-    normalize_event_spaces,
-)
+from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
     AI_OUTAGE_ISSUE_ID,
     AI_OUTAGE_REPAIR_THRESHOLD,
@@ -54,6 +49,7 @@ from .const import (
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
     DAYS_OF_WEEK,
+    DEFAULT_HVAC_MODES,
     DEFAULT_MAX_AI_DELTA_F,
     DEFAULT_MAX_COOL_TEMP,
     DEFAULT_MAX_HEAT_TEMP,
@@ -64,6 +60,7 @@ from .const import (
     EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES,
     EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_URGENT_HOURS,
+    HA_WEATHER_CONDITIONS,
     INTRADAY_COOLDOWN_PERIOD,
     INVALID_ENTITY_STATES,
     MIN_DEADBAND_F,
@@ -71,15 +68,22 @@ from .const import (
     NIGHTLY_PLAN_HOUR,
     NIGHTLY_PLAN_MINUTE,
     PLAN_MAX_AGE,
+    BriefingEntityCategory,
     ButlerStatus,
     CalendarBoundaryPhase,
+    ChatRole,
+    CrudAction,
+    ExternalEventState,
+    ForecastType,
     JournalKind,
+    NotebookScope,
+    OccupancyState,
+    PersonPresenceStatus,
     TriageDecision,
     TriggerType,
 )
 from .external_calendars import (
     ExternalCalendarStore,
-    ExternalEventState,
     async_fetch_external_events,
     get_own_calendar_entity_ids,
     mark_recurring_events,
@@ -94,9 +98,8 @@ from .heuristics import (
     build_heuristic_nightly_plan,
 )
 from .journal import HvacButlerJournal
-from .notebook_store import HOUSE_SCOPE, PLAYBOOK_SCOPE, ButlerNotebookStore
+from .notebook_store import ButlerNotebookStore
 from .presence import (
-    OccupancyState,
     OccupancyTracker,
     OccupancyTransition,
     SpacePresenceConfig,
@@ -128,12 +131,6 @@ from .schedule_utils import (
 _LOGGER = logging.getLogger(__name__)
 
 AI_RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 15.0)
-_DEFAULT_HVAC_MODES: tuple[str, ...] = (
-    HVACMode.HEAT_COOL.value,
-    HVACMode.HEAT.value,
-    HVACMode.COOL.value,
-    HVACMode.OFF.value,
-)
 _JSON_RETRY_REMINDERS: tuple[str, ...] = (
     (
         "\n\nIMPORTANT: Your previous response could not be parsed as valid JSON. "
@@ -514,13 +511,15 @@ class HvacButlerCoordinator:
         spaces_info: list[dict[str, Any]] = []
         entities: list[dict[str, Any]] = []
 
-        def _append_entity(entity_id: str, category: str, scope: str) -> None:
+        def _append_entity(
+            entity_id: str, category: BriefingEntityCategory, scope: str
+        ) -> None:
             st = self.hass.states.get(entity_id)
             attrs = st.attributes if st is not None else {}
             entry: dict[str, Any] = {
                 "entity_id": entity_id,
                 "name": str(attrs.get("friendly_name") or entity_id),
-                "category": category,
+                "category": category.value,
                 "scope": scope,
                 "current_state": str(st.state) if st is not None else STATE_UNAVAILABLE,
             }
@@ -529,9 +528,12 @@ class HvacButlerCoordinator:
             unit = attrs.get("unit_of_measurement") or attrs.get("temperature_unit")
             if unit:
                 entry["unit"] = str(unit)
-            if category == "weather" and attrs.get("temperature") is not None:
+            if (
+                category == BriefingEntityCategory.WEATHER
+                and attrs.get("temperature") is not None
+            ):
                 entry["temperature"] = attrs["temperature"]
-            elif category == "climate":
+            elif category == BriefingEntityCategory.CLIMATE:
                 if attrs.get("current_temperature") is not None:
                     entry["current_temperature"] = attrs["current_temperature"]
                 if attrs.get("preset_mode") is not None:
@@ -540,14 +542,18 @@ class HvacButlerCoordinator:
 
         weather_eid = str(self.config.get(CONF_WEATHER_ENTITY) or "").strip()
         if weather_eid:
-            _append_entity(weather_eid, "weather", HOUSE_SCOPE)
+            _append_entity(
+                weather_eid, BriefingEntityCategory.WEATHER, NotebookScope.HOUSE
+            )
 
         alarm_eid = str(self.config.get(CONF_ALARM_ENTITY) or "").strip()
         if alarm_eid:
-            _append_entity(alarm_eid, "alarm", HOUSE_SCOPE)
+            _append_entity(alarm_eid, BriefingEntityCategory.ALARM, NotebookScope.HOUSE)
 
         for cal_eid in self.configured_calendars:
-            _append_entity(cal_eid, "calendar", HOUSE_SCOPE)
+            _append_entity(
+                cal_eid, BriefingEntityCategory.CALENDAR, NotebookScope.HOUSE
+            )
 
         for space_conf in self.spaces:
             climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
@@ -568,11 +574,11 @@ class HvacButlerCoordinator:
                     "active_preset": preset,
                 }
             )
-            _append_entity(climate_eid, "climate", space_id)
+            _append_entity(climate_eid, BriefingEntityCategory.CLIMATE, space_id)
             for sensor_eid in space_conf.get(CONF_PRESENCE_SENSORS) or []:
                 s_eid = str(sensor_eid or "").strip()
                 if s_eid:
-                    _append_entity(s_eid, "presence", space_id)
+                    _append_entity(s_eid, BriefingEntityCategory.PRESENCE, space_id)
 
         return spaces_info, entities
 
@@ -649,7 +655,9 @@ class HvacButlerCoordinator:
                 "summary": "Calendar updated",
             }
 
-        standing_affected = [n for n in affected_notes if n.scope != PLAYBOOK_SCOPE]
+        standing_affected = [
+            n for n in affected_notes if n.scope != NotebookScope.PLAYBOOK
+        ]
         return {
             "type": TriggerType.NOTEBOOK_UPDATED.value,
             "summary": (
@@ -748,7 +756,14 @@ class HvacButlerCoordinator:
             messages=messages,
             finalize=finalize,
         )
-        parsed = await self._async_call_ai_task("hvac_butler_briefing", prompt)
+        valid_space_ids = {s["space_id"] for s in spaces_info}
+        parsed = await self._async_call_ai_task(
+            "hvac_butler_briefing",
+            prompt,
+            validator=lambda res: self._validate_briefing_emission(
+                res, valid_space_ids
+            ),
+        )
         reply = str(parsed.get("reply") or "Noted.")
         ready = bool(parsed.get("ready_to_commit", False))
         actions = parsed.get("calendar_actions")
@@ -781,7 +796,7 @@ class HvacButlerCoordinator:
         q_resolutions = list(proposed_question_resolutions or [])
         summary_reply = ""
         has_user_msg = any(
-            str(m.get("role", "")).lower() == "user"
+            str(m.get("role", "")).lower() == ChatRole.USER
             and str(m.get("content", "")).strip()
             for m in messages
         )
@@ -878,7 +893,9 @@ class HvacButlerCoordinator:
         # changed, or if any calendar occurrence changed since yesterday's 21:00 plan
         # (or tomorrow at/after 21:00).
         triggered_reeval = False
-        standing_notes_changed = any(n.scope != PLAYBOOK_SCOPE for n in affected_notes)
+        standing_notes_changed = any(
+            n.scope != NotebookScope.PLAYBOOK for n in affected_notes
+        )
         after_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
         after_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
         today_calendar_changed = before_today_cal != after_today_cal
@@ -1039,7 +1056,8 @@ class HvacButlerCoordinator:
                     start=moved_ev.start,
                     end=moved_ev.end,
                     all_day=moved_ev.all_day,
-                    spaces={k: dict(v) for k, v in b_ev.spaces.items()},
+                    spaces=dict(b_ev.spaces),
+                    people=dict(b_ev.people),
                     playbook=b_ev.playbook,
                     source_calendar=moved_ev.calendar_entity_id,
                     source_event_key=moved_ev.event_key,
@@ -1122,9 +1140,14 @@ class HvacButlerCoordinator:
                     standing_notes=standing_notes,
                     existing_butler_events=existing_butler,
                 )
+                valid_space_ids = {s["space_id"] for s in spaces_info}
                 try:
                     parsed = await self._async_call_ai_task(
-                        "hvac_butler_calendar_triage", prompt
+                        "hvac_butler_calendar_triage",
+                        prompt,
+                        validator=lambda res: self._validate_triage_emission(
+                            res, valid_space_ids
+                        ),
                     )
                 except Exception as err:  # noqa: BLE001 - calendar triage must never crash loop
                     _LOGGER.warning("External calendar AI triage failed: %s", err)
@@ -1136,11 +1159,6 @@ class HvacButlerCoordinator:
                     and isinstance(parsed.get("decisions"), list)
                     else []
                 )
-                valid_space_ids = {
-                    derive_space_id_and_name(self.hass, str(sc[CONF_CLIMATE_ENTITY]))[0]
-                    for sc in self.spaces
-                    if sc.get(CONF_CLIMATE_ENTITY)
-                }
 
                 for dec in decisions:
                     if not isinstance(dec, dict):
@@ -1155,11 +1173,6 @@ class HvacButlerCoordinator:
                     if action == TriageDecision.IMPORT:
                         curated_summary = str(dec.get("summary") or ev.summary).strip()
                         curated_desc = str(dec.get("description") or "").strip()
-                        normalized_spaces = normalize_event_spaces(
-                            dec.get("spaces"),
-                            dec.get("occupancy_effects"),
-                            valid_space_ids=valid_space_ids,
-                        )
                         playbook = dec.get("playbook")
                         raw_rrule = dec.get("rrule")
                         upserted = (
@@ -1174,7 +1187,8 @@ class HvacButlerCoordinator:
                                 start=ev.start,
                                 end=ev.end,
                                 all_day=ev.all_day,
-                                spaces=normalized_spaces,
+                                spaces=dec.get("spaces"),
+                                people=dec.get("people"),
                                 playbook=str(playbook).strip() if playbook else None,
                                 rrule=str(raw_rrule).strip() if raw_rrule else None,
                                 source_calendar=ev.calendar_entity_id,
@@ -1273,6 +1287,10 @@ class HvacButlerCoordinator:
                 continue
             space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
             _curr_temp, preset, _modes, is_locked = self._get_climate_info(climate_eid)
+            st = self.hass.states.get(climate_eid)
+            preset_modes = (
+                st.attributes.get("preset_modes") if st is not None else None
+            ) or []
             result.append(
                 {
                     "space_id": space_id,
@@ -1281,6 +1299,7 @@ class HvacButlerCoordinator:
                     "butler_schedule": self.butler_schedules.get(space_id),
                     "default_mode": space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
                     "active_preset": preset,
+                    "supports_butler_preset": BUTLER_PRESET_NAME in preset_modes,
                     "locked": is_locked,
                 }
             )
@@ -1646,12 +1665,12 @@ class HvacButlerCoordinator:
                     pass
 
         forecast_entries: list[dict[str, Any]] = []
-        for forecast_type in ("hourly", "daily"):
+        for forecast_type in (ForecastType.HOURLY, ForecastType.DAILY):
             try:
                 resp = await self.hass.services.async_call(
-                    "weather",
+                    Platform.WEATHER,
                     "get_forecasts",
-                    {"entity_id": weather_eid, "type": forecast_type},
+                    {"entity_id": weather_eid, "type": forecast_type.value},
                     blocking=True,
                     return_response=True,
                 )
@@ -1682,10 +1701,143 @@ class HvacButlerCoordinator:
         )
         return summary, current_temp
 
+    @staticmethod
+    def _validate_briefing_emission(
+        parsed: dict[str, Any], valid_space_ids: set[str]
+    ) -> list[str]:
+        """Check deterministic closed-set fields in Call Butler AI output at emission time."""
+        errors: list[str] = []
+        valid_crud = {a.value for a in CrudAction}
+        valid_people = {s.value for s in PersonPresenceStatus}
+        valid_weather = set(HA_WEATHER_CONDITIONS)
+        valid_resolutions = {
+            ExternalEventState.IMPORTED.value,
+            ExternalEventState.IGNORED.value,
+        }
+
+        for idx, act in enumerate(parsed.get("calendar_actions") or []):
+            if not isinstance(act, dict):
+                continue
+            verb = str(act.get("action") or "").strip().lower()
+            if verb and verb not in valid_crud:
+                errors.append(
+                    f"calendar_actions[{idx}].action {verb!r} must be one of {sorted(valid_crud)}"
+                )
+            raw_spaces = act.get("spaces")
+            if valid_space_ids and isinstance(raw_spaces, dict):
+                bad_spaces = [
+                    k
+                    for k in raw_spaces
+                    if isinstance(k, str) and k.strip() not in valid_space_ids
+                ]
+                if bad_spaces:
+                    errors.append(
+                        f"calendar_actions[{idx}].spaces has unknown space_id(s) {bad_spaces} (allowed: {sorted(valid_space_ids)}, or {{}} for whole-house)"
+                    )
+            raw_people = act.get("people")
+            if isinstance(raw_people, dict):
+                for person, status in raw_people.items():
+                    st_val = str(status or "").strip().lower()
+                    if st_val not in valid_people:
+                        errors.append(
+                            f"calendar_actions[{idx}].people[{person!r}] status {status!r} must be one of {sorted(valid_people)}"
+                        )
+
+        for idx, act in enumerate(parsed.get("note_actions") or []):
+            if not isinstance(act, dict):
+                continue
+            verb = str(act.get("action") or "").strip().lower()
+            if verb and verb not in valid_crud:
+                errors.append(
+                    f"note_actions[{idx}].action {verb!r} must be one of {sorted(valid_crud)}"
+                )
+            raw_scope = act.get("scope")
+            if raw_scope is not None and str(raw_scope).strip():
+                scope_str = str(raw_scope).strip()
+                if (
+                    scope_str.lower()
+                    not in (NotebookScope.HOUSE, NotebookScope.PLAYBOOK)
+                    and valid_space_ids
+                    and scope_str not in valid_space_ids
+                ):
+                    errors.append(
+                        f"note_actions[{idx}].scope {scope_str!r} must be 'house', 'playbook', or one of {sorted(valid_space_ids)}"
+                    )
+            triggers = act.get("triggers")
+            if isinstance(triggers, dict) and isinstance(
+                triggers.get("conditions"), list
+            ):
+                bad_conds = [
+                    str(c).strip()
+                    for c in triggers["conditions"]
+                    if str(c or "").strip().lower() not in valid_weather
+                ]
+                if bad_conds:
+                    errors.append(
+                        f"note_actions[{idx}].triggers.conditions has invalid HA weather slug(s) {bad_conds} (allowed: {list(HA_WEATHER_CONDITIONS)})"
+                    )
+
+        for idx, res in enumerate(parsed.get("question_resolutions") or []):
+            if not isinstance(res, dict):
+                continue
+            r_val = str(res.get("resolution") or "").strip().lower()
+            if r_val and r_val not in valid_resolutions:
+                errors.append(
+                    f"question_resolutions[{idx}].resolution {r_val!r} must be one of {sorted(valid_resolutions)}"
+                )
+
+        return errors
+
+    @staticmethod
+    def _validate_triage_emission(
+        parsed: dict[str, Any], valid_space_ids: set[str]
+    ) -> list[str]:
+        """Check deterministic closed-set fields in External Calendar Triage output at emission time."""
+        errors: list[str] = []
+        valid_decisions = {d.value for d in TriageDecision}
+        valid_people = {s.value for s in PersonPresenceStatus}
+
+        for idx, dec in enumerate(parsed.get("decisions") or []):
+            if not isinstance(dec, dict):
+                continue
+            action = str(dec.get("decision") or "").strip().lower()
+            if action not in valid_decisions:
+                errors.append(
+                    f"decisions[{idx}].decision {action!r} must be one of {sorted(valid_decisions)}"
+                )
+                continue
+            if action != TriageDecision.IMPORT:
+                continue
+            raw_spaces = dec.get("spaces")
+            if valid_space_ids and isinstance(raw_spaces, dict):
+                bad_spaces = [
+                    k
+                    for k in raw_spaces
+                    if isinstance(k, str) and k.strip() not in valid_space_ids
+                ]
+                if bad_spaces:
+                    errors.append(
+                        f"decisions[{idx}].spaces has unknown space_id(s) {bad_spaces} (allowed: {sorted(valid_space_ids)}, or {{}} for whole-house)"
+                    )
+            raw_people = dec.get("people")
+            if isinstance(raw_people, dict):
+                for person, status in raw_people.items():
+                    st_val = str(status or "").strip().lower()
+                    if st_val not in valid_people:
+                        errors.append(
+                            f"decisions[{idx}].people[{person!r}] status {status!r} must be one of {sorted(valid_people)}"
+                        )
+
+        return errors
+
     async def _async_call_ai_task(
-        self, task_name: str, instructions: str
+        self,
+        task_name: str,
+        instructions: str,
+        *,
+        validator: Callable[[dict[str, Any]], list[str]] | None = None,
     ) -> dict[str, Any]:
-        """Call HA's ai_task.generate_data with non-blocking async backoff retries."""
+        """Call HA's ai_task.generate_data with non-blocking retries & optional emission validation."""
         ai_entity = self.config.get(CONF_AI_TASK_ENTITY)
         service_data: dict[str, Any] = {
             "task_name": task_name,
@@ -1696,10 +1848,17 @@ class HvacButlerCoordinator:
 
         last_err: Exception | None = None
         parse_failures = 0
+        validation_errors: list[str] = []
         total_attempts = 1 + len(AI_RETRY_DELAYS_SECONDS)
         for attempt in range(total_attempts):
             attempt_instructions = instructions
-            if parse_failures > 0:
+            if validation_errors:
+                bullets = "\n".join(f"- {e}" for e in validation_errors)
+                attempt_instructions = (
+                    f"{instructions}\n\nIMPORTANT: Your previous JSON had invalid field value(s):\n"
+                    f"{bullets}\nRe-emit the complete corrected JSON object using only allowed values."
+                )
+            elif parse_failures > 0:
                 reminder_idx = min(parse_failures - 1, len(_JSON_RETRY_REMINDERS) - 1)
                 attempt_instructions = (
                     f"{instructions}{_JSON_RETRY_REMINDERS[reminder_idx]}"
@@ -1707,7 +1866,7 @@ class HvacButlerCoordinator:
             attempt_data = {**service_data, "instructions": attempt_instructions}
             try:
                 resp = await self.hass.services.async_call(
-                    "ai_task",
+                    Platform.AI_TASK,
                     "generate_data",
                     attempt_data,
                     blocking=True,
@@ -1728,6 +1887,7 @@ class HvacButlerCoordinator:
                 except (json.JSONDecodeError, TypeError, ValueError) as err:
                     last_err = err
                     parse_failures += 1
+                    validation_errors = []
                     _LOGGER.warning(
                         "AI task '%s' attempt %d/%d returned malformed JSON: %s",
                         task_name,
@@ -1736,6 +1896,17 @@ class HvacButlerCoordinator:
                         err,
                     )
                 else:
+                    if validator is not None:
+                        validation_errors = validator(parsed)
+                        if validation_errors and attempt < total_attempts - 1:
+                            _LOGGER.warning(
+                                "AI task '%s' attempt %d/%d emitted invalid field value(s); retrying: %s",
+                                task_name,
+                                attempt + 1,
+                                total_attempts,
+                                "; ".join(validation_errors),
+                            )
+                            continue
                     self._record_ai_success()
                     return parsed
             if attempt < len(AI_RETRY_DELAYS_SECONDS):
@@ -1750,7 +1921,7 @@ class HvacButlerCoordinator:
         """Return (current_temp, active_preset, supported_hvac_modes, is_locked)."""
         state = self.hass.states.get(climate_eid)
         if state is None:
-            return None, None, list(_DEFAULT_HVAC_MODES), False
+            return None, None, list(DEFAULT_HVAC_MODES), False
 
         attrs = state.attributes
         curr_temp: float | None = None
@@ -1764,7 +1935,7 @@ class HvacButlerCoordinator:
         modes = (
             [str(m).lower() for m in raw_modes]
             if isinstance(raw_modes, (list, tuple)) and raw_modes
-            else list(_DEFAULT_HVAC_MODES)
+            else list(DEFAULT_HVAC_MODES)
         )
         is_locked = bool(attrs.get("schedule_editing", False))
         return curr_temp, str(preset) if preset is not None else None, modes, is_locked
@@ -1898,7 +2069,7 @@ class HvacButlerCoordinator:
             spaces=space_contexts,
             today_start_time=today_start_time,
             location_context=location_context,
-            house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
+            house_notes=self.notebook_store.format_notes_for_scope(NotebookScope.HOUSE),
             calendar_events=nightly_calendar_events,
             reference_playbooks=nightly_playbooks,
         )
@@ -2264,7 +2435,10 @@ class HvacButlerCoordinator:
                     )
                 else:
                     wants_unocc = default_mode != MODE_OCCUPIED
-            elif str(trigger_event.get("to") or "").lower() in AWAY_ALARM_STATES:
+            elif str(trigger_event.get("to") or "").lower() in AWAY_ALARM_STATES or (
+                trigger_type != TriggerType.ALARM_CHANGE
+                and current_alarm_state in AWAY_ALARM_STATES
+            ):
                 wants_unocc = True
             else:
                 # On disarmed / armed_home, each space reverts to its own default_mode
@@ -2349,7 +2523,7 @@ class HvacButlerCoordinator:
             spaces=space_contexts,
             current_alarm_state=current_alarm_state,
             recent_events=recent_events,
-            house_notes=self.notebook_store.format_notes_for_scope(HOUSE_SCOPE),
+            house_notes=self.notebook_store.format_notes_for_scope(NotebookScope.HOUSE),
             calendar_events=intraday_calendar_events,
             reference_playbooks=intraday_playbooks,
         )

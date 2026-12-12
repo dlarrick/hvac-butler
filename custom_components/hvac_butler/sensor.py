@@ -93,14 +93,18 @@ class HvacButlerStatusSensor(HvacButlerSensorBase):
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.entry_id}_status"
-        self._attr_name = "Status"
 
     def _restore_from_last_state(self, last_state: State) -> None:
-        if self.coordinator.status == ButlerStatus.IDLE and last_state.state not in (
-            ButlerStatus.PLANNING,
-            ButlerStatus.REVISING,
+        if (
+            self.coordinator.status == ButlerStatus.IDLE
+            and last_state.state in set(ButlerStatus)
+            and last_state.state
+            not in (
+                ButlerStatus.PLANNING,
+                ButlerStatus.REVISING,
+            )
         ):
-            self.coordinator.status = last_state.state
+            self.coordinator.status = ButlerStatus(last_state.state)
         attrs = last_state.attributes
         if self.coordinator.last_nightly_run is None and attrs.get("last_nightly_run"):
             self.coordinator.last_nightly_run = str(attrs["last_nightly_run"])
@@ -135,7 +139,6 @@ class HvacButlerDailyPlanSummarySensor(HvacButlerSensorBase):
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.entry_id}_daily_plan_summary"
-        self._attr_name = "Daily plan summary"
 
     def _restore_from_last_state(self, last_state: State) -> None:
         if self.coordinator.space_daily_summaries:
@@ -171,7 +174,6 @@ class HvacButlerIntradayExplanationSensor(HvacButlerSensorBase):
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.entry_id}_intraday_explanation"
-        self._attr_name = "Intraday explanation"
 
     def _restore_from_last_state(self, last_state: State) -> None:
         if self.coordinator.space_intraday_explanations:
@@ -213,7 +215,6 @@ class HvacButlerNotebookSensor(HvacButlerSensorBase):
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.entry_id}_notebook"
-        self._attr_name = "Notebook"
 
     @property
     def native_value(self) -> int:

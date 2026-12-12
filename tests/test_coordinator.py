@@ -16,16 +16,15 @@ from custom_components.hvac_butler.const import (
     CONF_ALARM_ENTITY,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
-    CONF_HOUSE_NOTES,
     CONF_OCCUPIED_SCHEDULE,
     CONF_PRESENCE_SENSORS,
-    CONF_SPACE_NOTES,
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
     DAYS_OF_WEEK,
     DOMAIN,
     MODE_OCCUPIED,
+    OccupancyState,
 )
 
 
@@ -197,7 +196,6 @@ async def test_nightly_plan_and_button_writes_native_schedule(
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "weather.home",
             CONF_ALARM_ENTITY: "",
-            CONF_HOUSE_NOTES: "Drafty Victorian",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.living_room_space",
@@ -205,7 +203,6 @@ async def test_nightly_plan_and_button_writes_native_schedule(
                     CONF_UNOCCUPIED_SCHEDULE: "schedule.lr_unoccupied",
                     CONF_DEFAULT_MODE: "occupied",
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "Woodstove in corner",
                 }
             ],
         },
@@ -349,7 +346,6 @@ async def test_intraday_shadow_mode_vs_active_butler_comfort_boost(
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "",
             CONF_ALARM_ENTITY: "alarm_control_panel.home",
-            CONF_HOUSE_NOTES: "",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.guest_room_space",
@@ -357,7 +353,6 @@ async def test_intraday_shadow_mode_vs_active_butler_comfort_boost(
                     CONF_UNOCCUPIED_SCHEDULE: "schedule.guest_unoccupied",
                     CONF_DEFAULT_MODE: "unoccupied",
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "",
                 }
             ],
         },
@@ -520,10 +515,7 @@ async def test_startup_and_offline_alarm_presence_transitions_ignored(
     from homeassistant.core import Event, State
 
     from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
-    from custom_components.hvac_butler.presence import (
-        OccupancyState,
-        SpacePresenceConfig,
-    )
+    from custom_components.hvac_butler.presence import SpacePresenceConfig
 
     coordinator = HvacButlerCoordinator(
         hass,
@@ -609,10 +601,7 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
     from homeassistant.util import dt as dt_util
 
     from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
-    from custom_components.hvac_butler.presence import (
-        OccupancyState,
-        SpacePresenceConfig,
-    )
+    from custom_components.hvac_butler.presence import SpacePresenceConfig
 
     coordinator = HvacButlerCoordinator(
         hass,
@@ -862,7 +851,6 @@ async def test_nightly_plan_at_2100_preserves_earlier_today_and_clears_yesterday
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "",
             CONF_ALARM_ENTITY: "",
-            CONF_HOUSE_NOTES: "",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.living_room_space",
@@ -870,7 +858,6 @@ async def test_nightly_plan_at_2100_preserves_earlier_today_and_clears_yesterday
                     CONF_UNOCCUPIED_SCHEDULE: "",
                     CONF_DEFAULT_MODE: "occupied",
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "",
                 }
             ],
         },
@@ -1299,3 +1286,263 @@ async def test_strings_and_en_translation_parity() -> None:
     assert (base / "strings.json").read_text(encoding="utf-8") == (
         base / "translations/en.json"
     ).read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_spaces_summary_butler_preset_and_status_restore_validation(
+    hass: HomeAssistant,
+) -> None:
+    """Verify supports_butler_preset detection and ButlerStatus validation on sensor restore."""
+    from homeassistant.core import State
+
+    from custom_components.hvac_butler.const import ButlerStatus
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+    from custom_components.hvac_butler.sensor import HvacButlerStatusSensor
+
+    hass.states.async_set(
+        "climate.fusion_room",
+        "heat_cool",
+        {
+            "friendly_name": "Fusion Room",
+            "preset_mode": "Home",
+            "preset_modes": ["Home", "Butler"],
+        },
+    )
+    hass.states.async_set(
+        "climate.ecobee_room",
+        "heat_cool",
+        {
+            "friendly_name": "Ecobee Room",
+            "preset_mode": "Home",
+            "preset_modes": ["Home", "Away"],
+        },
+    )
+
+    coord = HvacButlerCoordinator(
+        hass,
+        "preset_and_restore_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_SPACES: [
+                {CONF_CLIMATE_ENTITY: "climate.fusion_room"},
+                {CONF_CLIMATE_ENTITY: "climate.ecobee_room"},
+            ],
+        },
+    )
+    summary = {s["space_id"]: s for s in coord.get_spaces_summary()}
+    assert summary["fusion_room"]["supports_butler_preset"] is True
+    assert summary["ecobee_room"]["supports_butler_preset"] is False
+
+    sensor = HvacButlerStatusSensor(coord)
+    # Invalid / corrupt restored state must not overwrite IDLE
+    sensor._restore_from_last_state(State("sensor.hvac_butler_status", "corrupt_state"))
+    assert coord.status == ButlerStatus.IDLE
+    # Transient in-progress state must not be restored
+    sensor._restore_from_last_state(State("sensor.hvac_butler_status", "planning"))
+    assert coord.status == ButlerStatus.IDLE
+    # Valid terminal status restores cleanly as ButlerStatus
+    sensor._restore_from_last_state(State("sensor.hvac_butler_status", "ok"))
+    assert coord.status == ButlerStatus.OK
+
+
+@pytest.mark.asyncio
+async def test_intraday_calendar_trigger_while_armed_away_falls_back_to_unoccupied(
+    hass: HomeAssistant,
+) -> None:
+    """When armed_away and a calendar trigger gets malformed AI blocks, structural fallback uses unoccupied baseline."""
+    from custom_components.hvac_butler.const import TriggerType
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+
+    collection = FakeScheduleStorageCollection()
+    _wire_fake_schedule_storage(hass, collection)
+
+    occ_blocks = [
+        {
+            "from": "00:00:00",
+            "to": "24:00:00",
+            "data": {"hvac_mode": "heat_cool", "heat_to": 70.0, "cool_to": 74.0},
+        }
+    ]
+    unocc_blocks = [
+        {
+            "from": "00:00:00",
+            "to": "24:00:00",
+            "data": {"hvac_mode": "heat_cool", "heat_to": 58.0, "cool_to": 82.0},
+        }
+    ]
+    for slug, blks in (
+        ("lr_occ", occ_blocks),
+        ("lr_unocc", unocc_blocks),
+        ("living_room_butler", occ_blocks),
+    ):
+        collection.data[slug] = {
+            "id": slug,
+            "name": slug,
+            **{d: list(blks) for d in DAYS_OF_WEEK},
+        }
+
+    async def _fake_get_schedule(call: ServiceCall) -> dict[str, Any]:
+        eid = str(call.data["entity_id"])
+        slug = eid.removeprefix("schedule.")
+        item = collection.data.get(slug, {})
+        return {eid: {d: item.get(d, []) for d in DAYS_OF_WEEK}}
+
+    hass.services.async_register(
+        "schedule",
+        "get_schedule",
+        _fake_get_schedule,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    hass.states.async_set("alarm_control_panel.home", "armed_away")
+    hass.states.async_set(
+        "climate.living_room_space",
+        "heat_cool",
+        {"current_temperature": 66.0, "preset_mode": "Butler"},
+    )
+
+    async def _bad_blocks_ai(call: ServiceCall) -> dict[str, Any]:
+        return {
+            "data": json.dumps(
+                {
+                    "spaces": {
+                        "living_room": {
+                            "schedule_updates": [{"from": "bad", "to": "bad"}],
+                            "comfort_boost": None,
+                            "intraday_explanation": "Broken proposal.",
+                        }
+                    }
+                }
+            )
+        }
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _bad_blocks_ai,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    coord = HvacButlerCoordinator(
+        hass,
+        "armed_away_cal_fallback",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_ALARM_ENTITY: "alarm_control_panel.home",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.lr_unocc",
+                    CONF_DEFAULT_MODE: MODE_OCCUPIED,
+                    CONF_PRESENCE_SENSORS: [],
+                }
+            ],
+        },
+    )
+    coord.butler_schedules["living_room"] = "schedule.living_room_butler"
+    await coord.journal.async_load()
+    await coord.calendar_store.async_load()
+    await coord.notebook_store.async_load()
+
+    await coord.async_run_intraday_revision(
+        trigger_event={
+            "type": TriggerType.CALENDAR_EVENT.value,
+            "phase": "start",
+            "summary": "Appointment",
+        },
+        bypass_cooldown=True,
+    )
+    entry = coord.journal.get_entries(limit=1)[0]
+    lr_rec = entry["spaces"]["living_room"]
+    assert lr_rec["fallback"] is True
+    after_day = next(iter(lr_rec["after_blocks"].values()))
+    assert after_day[-1]["data"]["heat_to"] == 58.0
+    await coord.async_unload()
+
+
+@pytest.mark.asyncio
+async def test_briefing_emission_time_validation_kicks_back_invalid_values(
+    hass: HomeAssistant,
+) -> None:
+    """Invalid deterministic closed-set fields (e.g., weather slug, scope) are kicked back to the AI for correction."""
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+
+    hass.states.async_set(
+        "climate.loft_space",
+        "heat_cool",
+        {"friendly_name": "Loft", "preset_mode": "Butler"},
+    )
+
+    prompts_seen: list[str] = []
+    responses = [
+        {
+            "reply": "Saved Snowstorm playbook.",
+            "ready_to_commit": True,
+            "calendar_actions": [],
+            "note_actions": [
+                {
+                    "action": "add",
+                    "scope": "playbook",
+                    "name": "Snowstorm",
+                    "triggers": {"conditions": ["blizzard"]},
+                    "text": "Pre-heat ahead of storm.",
+                }
+            ],
+            "question_resolutions": [],
+        },
+        {
+            "reply": "Saved Snowstorm playbook.",
+            "ready_to_commit": True,
+            "calendar_actions": [],
+            "note_actions": [
+                {
+                    "action": "add",
+                    "scope": "playbook",
+                    "name": "Snowstorm",
+                    "triggers": {"conditions": ["snowy", "snowy-rainy"]},
+                    "text": "Pre-heat ahead of storm.",
+                }
+            ],
+            "question_resolutions": [],
+        },
+    ]
+
+    async def _fake_ai(call: ServiceCall) -> dict[str, Any]:
+        prompts_seen.append(str(call.data["instructions"]))
+        return {"data": json.dumps(responses.pop(0))}
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_ai,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    coord = HvacButlerCoordinator(
+        hass,
+        "emission_validation_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.loft_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.loft_occ",
+                }
+            ],
+        },
+    )
+    await coord.calendar_store.async_load()
+    await coord.notebook_store.async_load()
+    await coord.external_calendars.async_load()
+
+    res = await coord.async_brief_butler(
+        [{"role": "user", "content": "Add a Snowstorm playbook for blizzards."}]
+    )
+    assert len(prompts_seen) == 2
+    assert "blizzard" in prompts_seen[1]
+    assert "invalid HA weather slug" in prompts_seen[1]
+    assert res["note_actions"][0]["triggers"]["conditions"] == ["snowy", "snowy-rainy"]
+    await coord.async_unload()

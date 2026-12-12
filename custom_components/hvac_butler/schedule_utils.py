@@ -7,11 +7,7 @@ from typing import Any
 
 from homeassistant.components.climate import HVACMode
 
-from .const import DAYS_OF_WEEK
-
-VALID_HVAC_MODES = frozenset(
-    {HVACMode.HEAT_COOL, HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF}
-)
+from .const import DAYS_OF_WEEK, VALID_HVAC_MODES
 
 
 @dataclass(slots=True)

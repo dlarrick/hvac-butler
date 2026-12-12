@@ -1,6 +1,6 @@
 {
   "name": "hvac-butler-cards",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Home Assistant Lovelace dashboard card for HVAC Butler activity journal and planning",
   "main": "dist/hvac-butler-cards.js",
   "type": "module",

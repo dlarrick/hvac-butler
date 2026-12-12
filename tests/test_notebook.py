@@ -26,12 +26,9 @@ from custom_components.hvac_butler.const import (
     CONF_WEATHER_ENTITY,
     DAYS_OF_WEEK,
     DOMAIN,
+    NotebookScope,
 )
-from custom_components.hvac_butler.notebook_store import (
-    HOUSE_SCOPE,
-    PLAYBOOK_SCOPE,
-    ButlerNotebookStore,
-)
+from custom_components.hvac_butler.notebook_store import ButlerNotebookStore
 
 
 @pytest.mark.asyncio
@@ -71,7 +68,7 @@ async def test_notebook_store_crud_scope_validation_and_markdown(
     assert len(affected) == 2
     assert len(store.notes) == 2
 
-    house_text = store.format_notes_for_scope(HOUSE_SCOPE)
+    house_text = store.format_notes_for_scope(NotebookScope.HOUSE)
     assert "Prefer saving energy" in house_text
     tv_text = store.format_notes_for_scope("tv_room")
     assert "7–10 PM on weeknights" in tv_text
@@ -397,7 +394,7 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
         proposed_note_actions=[
             {
                 "action": "add",
-                "scope": PLAYBOOK_SCOPE,
+                "scope": NotebookScope.PLAYBOOK,
                 "name": "Bad Movie Night",
                 "text": "Pre-warm TV Room by 15:30.",
             }
@@ -423,13 +420,13 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
         [
             {
                 "action": "add",
-                "scope": PLAYBOOK_SCOPE,
+                "scope": NotebookScope.PLAYBOOK,
                 "name": "Bad Movie Night",
                 "text": "Pre-warm Loft by 15:30; slight setback at 16:45. Ignore transient First Floor motion.",
             },
             {
                 "action": "add",
-                "scope": PLAYBOOK_SCOPE,
+                "scope": NotebookScope.PLAYBOOK,
                 "name": "Snowstorm",
                 "triggers": {
                     "conditions": ["snowy", "snowy-rainy", "rainy", "pouring", "hail"],
@@ -439,14 +436,14 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
             },
             {
                 "action": "add",
-                "scope": PLAYBOOK_SCOPE,
+                "scope": NotebookScope.PLAYBOOK,
                 "name": "Heatwave",
                 "triggers": {"temp_above_f": 88},
                 "text": "Pre-cool early in the morning to protect thermal mass reserve.",
             },
             {
                 "action": "add",
-                "scope": PLAYBOOK_SCOPE,
+                "scope": NotebookScope.PLAYBOOK,
                 "text": "Invalid playbook missing name should be skipped.",
             },
         ],
@@ -472,8 +469,8 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
         },
     }
     assert (
-        store.format_active_playbooks(active_events=[], weather_summary=mild_weather)
-        == []
+        store.get_reference_playbooks(active_events=[], weather_summary=mild_weather)
+        == {}
     )
 
     # Sunny cold day (30°F, clear) -> Snowstorm gate requires BOTH temp <= 36 AND precipitation
@@ -482,8 +479,8 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
         "tomorrow_daily": {"temp_low": 22.0, "temp_high": 34.0, "condition": "sunny"},
     }
     assert (
-        store.format_active_playbooks(active_events=[], weather_summary=sunny_cold)
-        == []
+        store.get_reference_playbooks(active_events=[], weather_summary=sunny_cold)
+        == {}
     )
 
     # Cold + rainy/snowy forecast -> Snowstorm conservative gate fires!
@@ -495,32 +492,43 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
             "condition": "snowy-rainy",
         },
     }
-    matched_wintry = store.format_active_playbooks(
+    matched_wintry = store.get_reference_playbooks(
         active_events=[], weather_summary=wintry_mix
     )
-    assert len(matched_wintry) == 1
-    assert "[Snowstorm]" in matched_wintry[0]
+    assert list(matched_wintry) == ["Snowstorm"]
 
-    # Forgiving condition matching: "snow" or "precipitation" also matches "snowy-rainy"
+    # Strict canonical HA weather slugs: non-HA alias ("precipitation") is dropped rather than matched
     await store.async_apply_actions(
         [
             {
                 "action": "add",
-                "scope": PLAYBOOK_SCOPE,
-                "name": "Loose Precip",
-                "triggers": {"conditions": ["precipitation"], "temp_below_f": 40},
-                "text": "Watch for wet cold drafts.",
-            }
+                "scope": NotebookScope.PLAYBOOK,
+                "name": "Bad Slug",
+                "triggers": {"conditions": ["precipitation"]},
+                "text": "Should have no conditions gate.",
+            },
+            # Legacy scope aliases ("global", "occasion") are rejected when valid_space_ids is given
+            {
+                "action": "add",
+                "scope": "global",
+                "text": "Should be rejected as unknown space scope.",
+            },
+            {
+                "action": "add",
+                "scope": "occasion",
+                "name": "Bad Scope Playbook",
+                "text": "Should be rejected as unknown space scope.",
+            },
         ],
         now=now,
+        valid_space_ids={"loft"},
     )
-    matched_loose = store.format_active_playbooks(
-        active_events=[], weather_summary=wintry_mix
+    bad_slug_note = next(n for n in store.notes if n.name == "Bad Slug")
+    assert bad_slug_note.triggers is None
+    assert not any(n.scope in ("global", "occasion") for n in store.notes)
+    await store.async_apply_actions(
+        [{"action": "delete", "uid": bad_slug_note.uid}], now=now
     )
-    assert any("[Loose Precip]" in p for p in matched_loose)
-    # Clean up extra playbook before persistence count check below
-    loose_uid = next(n.uid for n in store.notes if n.name == "Loose Precip")
-    await store.async_apply_actions([{"action": "delete", "uid": loose_uid}], now=now)
 
     # Calendar match via explicit `playbook` tag
     ev_explicit = ButlerCalendarEvent(
@@ -529,18 +537,13 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
         description="6 guests",
         start="2026-11-28T15:30:00-05:00",
         end="2026-11-28T22:00:00-05:00",
-        spaces=["loft"],
+        spaces={"loft": "Occupied for movie"},
         playbook="Bad Movie Night",
     )
-    matched_cal = store.format_active_playbooks(
+    matched_cal = store.get_reference_playbooks(
         active_events=[ev_explicit], weather_summary=mild_weather
     )
-    assert len(matched_cal) == 1
-    assert "[Bad Movie Night]" in matched_cal[0]
-    assert "Applies only during: Sat 2026-11-28" in matched_cal[0]
-    day_note = ev_explicit.format_day_note()
-    assert "Playbook: Bad Movie Night" in day_note
-    assert "Sat 2026-11-28" in day_note
+    assert list(matched_cal) == ["Bad Movie Night"]
 
     # Calendar match via case-insensitive summary substring (external calendar compatible!)
     ev_title = ButlerCalendarEvent(
@@ -550,11 +553,10 @@ async def test_playbooks_calendar_and_weather_gates_zero_waste(
         start="2026-12-05T16:00:00-05:00",
         end="2026-12-05T22:00:00-05:00",
     )
-    matched_title = store.format_active_playbooks(
+    matched_title = store.get_reference_playbooks(
         active_events=[ev_title], weather_summary=mild_weather
     )
-    assert len(matched_title) == 1
-    assert "[Bad Movie Night]" in matched_title[0]
+    assert list(matched_title) == ["Bad Movie Night"]
 
     # Persistence across reload preserves name & triggers
     store2 = ButlerNotebookStore(hass)

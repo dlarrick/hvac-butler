@@ -98,6 +98,35 @@
       "unoccupied_schedule_required": "An unoccupied schedule is required when Default Mode is Unoccupied."
     }
   },
+  "entity": {
+    "button": {
+      "run_nightly_plan": {
+        "name": "Run nightly plan now"
+      },
+      "run_intraday": {
+        "name": "Run intraday check now"
+      }
+    },
+    "calendar": {
+      "notes": {
+        "name": "Notes"
+      }
+    },
+    "sensor": {
+      "status": {
+        "name": "Status"
+      },
+      "daily_plan_summary": {
+        "name": "Daily plan summary"
+      },
+      "intraday_explanation": {
+        "name": "Intraday explanation"
+      },
+      "notebook": {
+        "name": "Notebook"
+      }
+    }
+  },
   "issues": {
     "ai_outage": {
       "title": "HVAC Butler AI task unavailable",

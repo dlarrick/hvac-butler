@@ -10,15 +10,6 @@ from dataclasses import replace
 from typing import Any
 
 from homeassistant.components.climate import HVACMode
-from homeassistant.components.weather.const import (
-    ATTR_CONDITION_HAIL,
-    ATTR_CONDITION_LIGHTNING_RAINY,
-    ATTR_CONDITION_POURING,
-    ATTR_CONDITION_SNOWY,
-    ATTR_CONDITION_SNOWY_RAINY,
-    ATTR_CONDITION_WINDY,
-    ATTR_CONDITION_WINDY_VARIANT,
-)
 from homeassistant.const import STATE_OFF, STATE_ON
 
 from .const import (
@@ -26,27 +17,15 @@ from .const import (
     AWAY_ALARM_STATES,
     HOME_ALARM_STATES,
     MODE_OCCUPIED,
+    SEVERE_WINTRY_CONDITIONS,
+    STORM_WEATHER_CONDITIONS,
+    ForecastPeriod,
+    OccupancyState,
     TriggerType,
 )
 from .guardrails import GuardrailConfig
-from .presence import OccupancyState
 from .prompts import IntradayPlanContext, NightlyPlanContext
 from .schedule_utils import ScheduleBlock
-
-_STORM_CONDITIONS = frozenset(
-    {
-        ATTR_CONDITION_SNOWY,
-        ATTR_CONDITION_SNOWY_RAINY,
-        ATTR_CONDITION_HAIL,
-        ATTR_CONDITION_LIGHTNING_RAINY,
-        ATTR_CONDITION_POURING,
-        ATTR_CONDITION_WINDY,
-        ATTR_CONDITION_WINDY_VARIANT,
-    }
-)
-_SEVERE_WINTRY_CONDITIONS = frozenset(
-    {ATTR_CONDITION_SNOWY, ATTR_CONDITION_SNOWY_RAINY, ATTR_CONDITION_HAIL}
-)
 
 
 def _extract_weather_metrics(
@@ -57,7 +36,7 @@ def _extract_weather_metrics(
     daily = weather_summary.get("tomorrow_daily") or {}
     current = weather_summary.get("current") or {}
 
-    overnight = periods.get("overnight") or {}
+    overnight = periods.get(ForecastPeriod.OVERNIGHT) or {}
     overnight_min: float | None = overnight.get("temp_min")
     if overnight_min is None and daily.get("temp_low") is not None:
         overnight_min = float(daily["temp_low"])
@@ -67,7 +46,11 @@ def _extract_weather_metrics(
     winds: list[float] = []
     conditions: set[str] = set()
 
-    for period_name in ("morning", "midday", "evening"):
+    for period_name in (
+        ForecastPeriod.MORNING,
+        ForecastPeriod.MIDDAY,
+        ForecastPeriod.EVENING,
+    ):
         p = periods.get(period_name) or {}
         if p.get("temp_min") is not None:
             day_mins.append(float(p["temp_min"]))
@@ -209,7 +192,7 @@ def build_heuristic_nightly_plan(
         and day_min <= 35.0
         and (
             (wind_max is not None and wind_max >= 20.0)
-            or bool(conditions & _STORM_CONDITIONS)
+            or bool(conditions & STORM_WEATHER_CONDITIONS)
         )
     )
     chill_delta_f = 0.0
@@ -217,7 +200,7 @@ def build_heuristic_nightly_plan(
         severe = (wind_max is not None and wind_max >= 28.0) or (
             day_min is not None
             and day_min <= 25.0
-            and bool(conditions & _SEVERE_WINTRY_CONDITIONS)
+            and bool(conditions & SEVERE_WINTRY_CONDITIONS)
         )
         chill_delta_f = min(guardrails.max_ai_delta_f, 2.0 if severe else 1.0)
 
@@ -226,7 +209,7 @@ def build_heuristic_nightly_plan(
         and curr_temp <= 35.0
         and (
             (curr_wind is not None and curr_wind >= 20.0)
-            or curr_cond in _STORM_CONDITIONS
+            or curr_cond in STORM_WEATHER_CONDITIONS
         )
     )
 

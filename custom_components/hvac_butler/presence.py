@@ -17,11 +17,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
-from homeassistant.const import STATE_UNKNOWN
+from homeassistant.const import STATE_UNKNOWN, Platform
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import async_call_later
 
@@ -31,27 +30,13 @@ from .const import (
     MODE_OCCUPIED,
     PRESENCE_OFF_DEBOUNCE_MINUTES,
     PRESENCE_ON_DEBOUNCE_MINUTES,
+    OccupancyState,
+    SensorProfileKind,
 )
 
-_SUPPLEMENTAL_DOMAINS = frozenset({"light", "switch", "media_player"})
-
-
-class OccupancyState(StrEnum):
-    """Canonical 4-state occupancy signal delivered to the policy layer."""
-
-    UNOCCUPIED = "unoccupied"
-    SUSPECTED_OCCUPIED = "suspected_occupied"
-    OCCUPIED = "occupied"
-    SUSPECTED_UNOCCUPIED = "suspected_unoccupied"
-
-
-class SensorProfileKind(StrEnum):
-    """Hardware sensor archetypes with distinct timing and evidence semantics."""
-
-    OCCUPANCY_SLOW = "occupancy_slow"
-    MOTION_PIR = "motion_pir"
-    PRESENCE_MMWAVE = "presence_mmwave"
-    SUPPLEMENTAL = "supplemental"
+_SUPPLEMENTAL_DOMAINS = frozenset(
+    {Platform.LIGHT, Platform.SWITCH, Platform.MEDIA_PLAYER}
+)
 
 
 @dataclass(frozen=True, slots=True)

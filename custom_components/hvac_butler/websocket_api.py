@@ -9,7 +9,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DOMAIN, ButlerStatus
+from .const import DOMAIN, ButlerStatus, ChatRole
 from .coordinator import HvacButlerCoordinator
 
 _WS_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}.websocket_registered")
@@ -148,7 +148,7 @@ def ws_run_intraday(
         vol.Required("messages"): [
             vol.Schema(
                 {
-                    vol.Required("role"): vol.In(["user", "assistant"]),
+                    vol.Required("role"): vol.In([r.value for r in ChatRole]),
                     vol.Required("content"): str,
                 }
             )
@@ -184,7 +184,7 @@ async def ws_brief_butler(
         vol.Required("messages"): [
             vol.Schema(
                 {
-                    vol.Required("role"): vol.In(["user", "assistant"]),
+                    vol.Required("role"): vol.In([r.value for r in ChatRole]),
                     vol.Required("content"): str,
                 }
             )
