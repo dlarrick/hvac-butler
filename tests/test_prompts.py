@@ -85,15 +85,26 @@ def test_build_nightly_prompt_with_and_without_day_notes() -> None:
     assert '"living_room"' in prompt
     assert '"location_climate"' in prompt
     assert '"America/New_York"' in prompt
-    assert '"day_notes"' not in prompt
+    assert '"calendar_events"' not in prompt
     assert "3-story Victorian" in prompt
     assert "South-facing windows, woodstove" in prompt
     assert "`default_mode` selects each space's active baseline" in prompt
+    assert (
+        "inclusive envelope defined by the space's `occupied_schedule` and `unoccupied_schedule`"
+        in prompt
+    )
 
-    # Future day-specific instructions slot activates cleanly when populated
-    ctx.day_notes = ["Guests arriving at 5 PM tomorrow"]
+    # Calendar events slot activates cleanly when populated
+    ctx.calendar_events = [
+        {
+            "day": "monday",
+            "start": "2026-11-23 17:00",
+            "end": "2026-11-23 22:00",
+            "summary": "Guests arriving at 5 PM tomorrow",
+        }
+    ]
     prompt_with_notes = build_nightly_prompt(ctx, GuardrailConfig())
-    assert '"day_notes"' in prompt_with_notes
+    assert '"calendar_events"' in prompt_with_notes
     assert "Guests arriving at 5 PM tomorrow" in prompt_with_notes
 
 
@@ -158,8 +169,8 @@ def test_build_intraday_prompt() -> None:
     assert "overshoot" in prompt
 
 
-def test_briefing_and_triage_prompts_include_first_class_spaces_occupancy() -> None:
-    """Briefing and external calendar triage prompts lead with unified per-space occupancy certainty map."""
+def test_briefing_and_triage_prompts_use_plain_english_spaces() -> None:
+    """Briefing and external calendar triage prompts use plain-English per-space guidance without numeric DSL."""
     from custom_components.hvac_butler.prompts import (
         build_briefing_prompt,
         build_calendar_triage_prompt,
@@ -172,9 +183,9 @@ def test_briefing_and_triage_prompts_include_first_class_spaces_occupancy() -> N
         upcoming_events=[],
         messages=[{"role": "user", "content": "Movie Night in the Loft at 8pm"}],
     )
-    assert "min_occupied" in brief
-    assert "min_unoccupied" in brief
-    assert '"<space_id or *>"' in brief
+    assert "min_occupied" not in brief
+    assert "min_unoccupied" not in brief
+    assert '"spaces": {"<space_id>":' in brief
 
     triage = build_calendar_triage_prompt(
         now_iso="2026-12-09T19:00:00-05:00",
@@ -184,5 +195,58 @@ def test_briefing_and_triage_prompts_include_first_class_spaces_occupancy() -> N
         standing_notes=[],
         existing_butler_events=[],
     )
-    assert "min_occupied" in triage
-    assert '"<space_id or *>"' in triage
+    assert "min_occupied" not in triage
+    assert '"spaces": {"<space_id>":' in triage
+
+
+def test_prompts_include_people_roster_guests_and_sensor_override_guidance() -> None:
+    """Nightly, intraday, briefing, and triage prompts cover people presence, roster/guests, and sensor override."""
+    from custom_components.hvac_butler.prompts import (
+        build_briefing_prompt,
+        build_calendar_triage_prompt,
+        get_intraday_instruction_prose,
+        get_nightly_instruction_prose,
+    )
+
+    nightly = get_nightly_instruction_prose(
+        GuardrailConfig(), include_calendar_events=True
+    )
+    assert "expectations, not guarantees" in nightly
+    assert "`people`" in nightly
+    assert "household roster" in nightly
+    assert "One person being away does not make the house unoccupied" in nightly
+
+    intraday = get_intraday_instruction_prose(include_calendar_events=True)
+    assert "expectations, not guarantees" in intraday
+    assert "`people`" in intraday
+    assert "trust the sensors" in intraday
+
+    brief = build_briefing_prompt(
+        now_iso="2026-12-09T19:00:00-05:00",
+        today_day="wednesday",
+        spaces=[{"space_id": "loft", "name": "Loft"}],
+        upcoming_events=[],
+        messages=[{"role": "user", "content": "Doug has a dentist appointment at 2pm"}],
+    )
+    assert '"people": {"<name>": "home" | "away"}' in brief
+    assert '"people": {"<guest>": "home"}' in brief
+    assert "standing household roster" in brief
+    assert "overnight or multi-day guests, housesitters" in brief
+    assert "spanning multiple days" in brief
+    assert "`snowy-rainy`" in brief
+
+    triage = build_calendar_triage_prompt(
+        now_iso="2026-12-09T19:00:00-05:00",
+        today_day="wednesday",
+        events_to_triage=[{"event_key": "k1", "summary": "Dentist"}],
+        spaces=[{"space_id": "loft", "name": "Loft"}],
+        standing_notes=[],
+        existing_butler_events=[],
+    )
+    assert '"people": {"<name>": "home" | "away"}' in triage
+    assert 'people: {"<owner>": "away"}' in triage
+    assert (
+        "Do not assume an event on one person's calendar empties the whole house"
+        in triage
+    )
+    assert "temporary visitors" in triage.lower()

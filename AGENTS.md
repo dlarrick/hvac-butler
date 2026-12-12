@@ -11,6 +11,12 @@ Start by reading [`PROJECT_STRUCTURE.md`](PROJECT_STRUCTURE.md) for repository l
 ## Home Assistant Integration Invariants
 - **Virtual Entity Polling Invariant:** All sensor/button entities must declare `_attr_should_poll = False`.
 - **Translation Synchronization Invariant:** `strings.json` and `translations/en.json` must remain 100% identical at all times.
+- **Standard UTC Clock:** Use Python's `datetime.now(UTC)` rather than `dt_util.utcnow()`.
+- **Enums Over Bare Classifier Strings:** Bare strings used as a category or classifier must be an enum—import from Home Assistant when available (e.g., `AlarmControlPanelState`, `HVACMode`, `MediaPlayerState`, `BinarySensorDeviceClass`, weather `ATTR_CONDITION_*`, `STATE_*`), or define once in `const.py` if internal-only.
+
+## AI-Consumed Data & Deterministic Boundaries
+- **Normalize Only What Deterministic Code Executes On:** Before adding canonicalization, alias/synonym tables, synthetic wildcards, or rigid parsers for a field, verify whether deterministic Python actually branches on its semantics (e.g., timestamps for timers, configured `space_id`s for wakeup routing, temperature/mode safety guardrails). If the consumer is another AI agent (notes, playbooks, person names, event descriptions), validate only basic structure/types so storage and UI remain safe—do **not** normalize natural language in code.
+- **Keep Learned Semantics in Plain English:** Prefer plain-language context for the AI over deterministic rule DSLs, ASTs, or exhaustive keyword lists.
 
 ## Prompt Engineering Philosophy
 - **Goals Over Prescriptions:** Lead prompts with clear goals and priority order; let the model reason over `Context` instead of prescribing scenario trees, numeric weather thresholds, or truth tables.

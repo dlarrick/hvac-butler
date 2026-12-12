@@ -16,6 +16,7 @@ from .const import (
     DEFAULT_MIN_HEAT_TEMP,
     HEATING_REGIME_OUTDOOR_THRESHOLD_F,
     MIN_DEADBAND_F,
+    ComfortBoostFeeling,
 )
 from .schedule_utils import ScheduleBlock, parse_ha_blocks, slice_blocks_to_window
 
@@ -334,7 +335,7 @@ def validate_comfort_boost(raw_boost: dict[str, Any] | None) -> dict[str, Any] |
     if not raw_boost or not isinstance(raw_boost, dict):
         return None
     feeling = str(raw_boost.get("feeling", "")).lower()
-    if feeling not in ("too_cold", "too_hot"):
+    if feeling not in (ComfortBoostFeeling.TOO_COLD, ComfortBoostFeeling.TOO_HOT):
         return None
     try:
         delta_f = float(raw_boost.get("delta_f", 2.0))

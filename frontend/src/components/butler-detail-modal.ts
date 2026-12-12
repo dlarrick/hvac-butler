@@ -182,6 +182,11 @@ export class ButlerDetailModal extends LitElement {
       color: #ffb74d;
     }
 
+    .badge-trigger-calendar {
+      background: rgba(0, 188, 212, 0.18);
+      color: #4dd0e1;
+    }
+
     .badge-adjusted {
       background: rgba(76, 175, 80, 0.18);
       color: #81c784;
@@ -352,6 +357,7 @@ export class ButlerDetailModal extends LitElement {
     const t = entry.trigger?.type;
     if (t === 'presence_change') return 'badge-trigger-presence';
     if (t === 'alarm_change') return 'badge-trigger-alarm';
+    if (t === 'calendar_event' || t === 'notebook_updated') return 'badge-trigger-calendar';
     return 'badge-trigger-plan';
   }
 

@@ -20,10 +20,8 @@ from custom_components.hvac_butler.const import (
     CONF_ALARM_ENTITY,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
-    CONF_HOUSE_NOTES,
     CONF_OCCUPIED_SCHEDULE,
     CONF_PRESENCE_SENSORS,
-    CONF_SPACE_NOTES,
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
@@ -73,19 +71,27 @@ async def test_calendar_store_crud_boundaries_and_persistence(
     assert counts == {"added": 2, "updated": 0, "deleted": 0}
     assert len(affected) == 2
 
-    # Format day notes for Thanksgiving window
-    notes = store.format_day_notes(
+    # Query events for Thanksgiving window
+    events_in_win = store.get_events_in_range(
         datetime(2026, 11, 26, 0, 0, tzinfo=tz),
         datetime(2026, 11, 27, 0, 0, tzinfo=tz),
     )
-    assert len(notes) == 2
-    assert any("Thanksgiving Hosting" in n and "first_floor" in n for n in notes)
-    assert any("M-I-L in Guest Room" in n and "guest_bedroom" in n for n in notes)
+    assert len(events_in_win) == 2
+    assert any(
+        e.summary == "Thanksgiving Hosting" and "first_floor" in e.spaces
+        for e in events_in_win
+    )
+    assert any(
+        e.summary == "M-I-L in Guest Room" and "guest_bedroom" in e.spaces
+        for e in events_in_win
+    )
 
     # Next timed boundary should skip all-day event and return timed start at 18:00 Thu
-    nxt = store.get_next_boundary(now)
+    nxt = store.get_next_boundaries(now)
     assert nxt is not None
-    boundary_dt, phase, ev = nxt
+    boundary_utc, items = nxt
+    boundary_dt = dt_util.as_local(boundary_utc)
+    phase, ev = items[0]
     assert phase == "start"
     assert ev.summary == "M-I-L in Guest Room"
     assert boundary_dt.hour == 18 and boundary_dt.day == 26
@@ -302,7 +308,6 @@ async def test_calendar_entity_brief_commit_and_day_notes_integration(
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "",
             CONF_ALARM_ENTITY: "",
-            CONF_HOUSE_NOTES: "",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.guest_bedroom_space",
@@ -310,7 +315,6 @@ async def test_calendar_entity_brief_commit_and_day_notes_integration(
                     CONF_UNOCCUPIED_SCHEDULE: "schedule.guest_unocc",
                     CONF_DEFAULT_MODE: "unoccupied",
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "",
                 }
             ],
         },
@@ -393,19 +397,19 @@ async def test_calendar_store_recurring_events_rrule_and_exdates(
     assert ev.rrule == "FREQ=WEEKLY;BYDAY=TU,WE,TH"
 
     # Monday has no occurrence; Tuesday Dec 1 has 08:00-17:30
-    mon_notes = store.format_day_notes(
+    mon_events = store.get_events_in_range(
         datetime(2026, 11, 30, 0, 0, tzinfo=tz),
         datetime(2026, 12, 1, 0, 0, tzinfo=tz),
     )
-    assert mon_notes == []
+    assert mon_events == []
 
-    tue_notes = store.format_day_notes(
+    tue_events = store.get_events_in_range(
         datetime(2026, 12, 1, 0, 0, tzinfo=tz),
         datetime(2026, 12, 2, 0, 0, tzinfo=tz),
     )
-    assert len(tue_notes) == 1
-    assert "2026-12-01 08:00–17:30" in tue_notes[0]
-    assert "Doug Office Commute" in tue_notes[0]
+    assert len(tue_events) == 1
+    assert "2026-12-01 08:00–17:30" in tue_events[0].format_window_label()
+    assert tue_events[0].summary == "Doug Office Commute"
 
     # Full week query returns 3 concrete occurrences (Tue, Wed, Thu)
     week_events = store.get_events_in_range(
@@ -429,9 +433,11 @@ async def test_calendar_store_recurring_events_rrule_and_exdates(
     assert upcoming[0].to_prompt_dict()["rrule"] == "FREQ=WEEKLY;BYDAY=TU,WE,TH"
 
     # Next timed boundary from Monday 07:00 is Tuesday Dec 1 08:00 start
-    nxt = store.get_next_boundary(now)
+    nxt = store.get_next_boundaries(now)
     assert nxt is not None
-    b_dt, phase, b_ev = nxt
+    b_utc, b_items = nxt
+    b_dt = dt_util.as_local(b_utc)
+    phase, b_ev = b_items[0]
     assert phase == "start"
     assert b_dt.date().isoformat() == "2026-12-01"
     assert b_dt.hour == 8
@@ -568,7 +574,6 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "",
             CONF_ALARM_ENTITY: "",
-            CONF_HOUSE_NOTES: "",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.first_floor_space",
@@ -576,7 +581,6 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
                     CONF_UNOCCUPIED_SCHEDULE: "schedule.first_unocc",
                     CONF_DEFAULT_MODE: "occupied",
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "",
                 }
             ],
         },
@@ -717,27 +721,24 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
 async def test_calendar_store_unified_spaces_utc_until_and_simultaneous_boundaries(
     hass: HomeAssistant,
 ) -> None:
-    """Verify OccupancyEffect validation, unified spaces map & UI display, UTC RRULE UNTIL=...Z, and UTC simultaneous boundaries."""
-    from custom_components.hvac_butler.calendar_store import OccupancyEffect
+    """Verify plain-English spaces map, legacy v0.2.0 migration, safe action handling, UTC RRULE UNTIL=...Z, and UTC simultaneous boundaries."""
+    from custom_components.hvac_butler.calendar_store import normalize_event_spaces
 
-    # OccupancyEffect validation edge cases
-    with pytest.raises(ValueError):
-        OccupancyEffect.from_dict({})
-    assert OccupancyEffect.from_dict({}, allow_empty=True).to_dict() == {}
-    with pytest.raises(TypeError):
-        OccupancyEffect.from_dict({"min_occupied": True})
-    with pytest.raises(TypeError):
-        OccupancyEffect.from_dict({"note": 123})
-    with pytest.raises(ValueError):
-        OccupancyEffect.from_dict({"min_occupied": 80, "max_occupied": 20})
-    with pytest.raises(ValueError):
-        OccupancyEffect.from_dict({"unknown_key": 10})
-    assert OccupancyEffect.from_dict(
-        {"min_occupied": 90, "add_unoccupied": -20, "note": "Extra cozy (+1°F)"}
-    ).to_dict() == {
-        "add_unoccupied": -20,
-        "min_occupied": 90,
-        "note": "Extra cozy (+1°F)",
+    # Plain-English spaces map (non-string values degrade safely to "" without crashing)
+    assert normalize_event_spaces(
+        {
+            "loft": "Hosting friends; +1°F cozy",
+            "first_floor": {"min_occupied": 85},
+            "invalid_space": "Ignored",
+            "*": "Dropped wildcard",
+        },
+        valid_space_ids={"loft", "first_floor", "home_office"},
+    ) == {
+        "loft": "Hosting friends; +1°F cozy",
+        "first_floor": "",
+    }
+    assert normalize_event_spaces(["home_office"], valid_space_ids={"home_office"}) == {
+        "home_office": ""
     }
 
     tz = dt_util.DEFAULT_TIME_ZONE
@@ -765,9 +766,9 @@ async def test_calendar_store_unified_spaces_utc_until_and_simultaneous_boundari
                 "end": f"{d0.isoformat()}T23:00:00",
                 "all_day": False,
                 "spaces": {
-                    "loft": {"min_occupied": 90, "note": "Extra cozy (+1°F)"},
-                    "first_floor": {"max_occupied": 25},
-                    "invalid_space": {"min_occupied": 50},
+                    "loft": "Expected occupied; Extra cozy (+1°F)",
+                    "first_floor": "Usually empty during movie",
+                    "invalid_space": "Ignored",
                 },
             },
             {
@@ -787,13 +788,28 @@ async def test_calendar_store_unified_spaces_utc_until_and_simultaneous_boundari
                 "start": f"{d0.isoformat()}T22:00:00",
                 "end": f"{d0.isoformat()}T23:30:00",
                 "all_day": False,
-                "spaces": {"*": {"min_unoccupied": 85}},
+                "spaces": {},
+            },
+            # Regression: unknown action and update with missing uid must NOT fall through to add!
+            {
+                "action": "noop",
+                "summary": "Should Not Be Created",
+                "start": f"{d0.isoformat()}T22:00:00",
+                "end": f"{d0.isoformat()}T23:00:00",
+            },
+            {
+                "action": "update",
+                "uid": "nonexistent_uid",
+                "summary": "Ghost Update",
+                "start": f"{d0.isoformat()}T22:00:00",
+                "end": f"{d0.isoformat()}T23:00:00",
             },
         ],
         now=now,
         valid_space_ids={"loft", "first_floor", "home_office"},
     )
     assert counts == {"added": 3, "updated": 0, "deleted": 0}
+    assert len(store.events) == 3
 
     # Both 20:00 events fire together -> get_next_boundaries returns both in UTC
     nxt = store.get_next_boundaries(now)
@@ -816,33 +832,31 @@ async def test_calendar_store_unified_spaces_utc_until_and_simultaneous_boundari
         d2.isoformat(),
     ]
 
-    # Persistence round-trip preserves unified spaces map, affected_space_ids(), and HA Calendar UI display
+    # Persistence round-trip preserves plain-English spaces map, affected_space_ids(), and HA Calendar UI display
     store2 = ButlerCalendarStore(hass)
     await store2.async_load()
     movie = next(e for e in store2.events if e.summary == "Movie Night")
     assert movie.spaces == {
-        "loft": {"min_occupied": 90, "note": "Extra cozy (+1°F)"},
-        "first_floor": {"max_occupied": 25},
+        "loft": "Expected occupied; Extra cozy (+1°F)",
+        "first_floor": "Usually empty during movie",
     }
     assert movie.affected_space_ids() == ["first_floor", "loft"]
     assert movie.to_prompt_dict()["spaces"] == movie.spaces
     assert movie.to_planner_dict()["spaces"] == movie.spaces
     ha_movie = movie.to_ha_calendar_event()
     assert ha_movie.description is not None
-    assert "loft (occupied ≥ 90; Extra cozy (+1°F))" in ha_movie.description
-    assert "first_floor (occupied ≤ 25)" in ha_movie.description
+    assert "loft (Expected occupied; Extra cozy (+1°F))" in ha_movie.description
+    assert "first_floor (Usually empty during movie)" in ha_movie.description
 
     dinner = next(e for e in store2.events if e.summary == "Out to Dinner")
-    assert dinner.affected_space_ids() is None  # "*" means whole house
-    ha_dinner = dinner.to_ha_calendar_event()
-    assert ha_dinner.description is not None
-    assert "whole house (unoccupied ≥ 85)" in ha_dinner.description
+    assert dinner.spaces == {}
+    assert dinner.affected_space_ids() is None
 
     standup = next(e for e in store2.events if e.summary == "Weekly Standup")
-    assert standup.spaces == {"home_office": {}}
+    assert standup.spaces == {"home_office": ""}
     assert standup.affected_space_ids() == ["home_office"]
 
-    # Recurring event with source_* metadata preserves attribution & deep-copies spaces map
+    # Recurring event with source_* metadata preserves attribution & copies spaces map
     ext_ev = await store2.async_upsert_external_event(
         existing_uid=None,
         summary="External Movie Series",
@@ -850,7 +864,7 @@ async def test_calendar_store_unified_spaces_utc_until_and_simultaneous_boundari
         start=f"{d0.isoformat()}T19:00:00",
         end=f"{d0.isoformat()}T21:00:00",
         all_day=False,
-        spaces={"loft": {"min_occupied": 85}},
+        spaces={"loft": "Occupied for movie"},
         source_calendar="calendar.family",
         source_event_key="ext_key_1",
         valid_space_ids={"loft", "first_floor"},
@@ -869,9 +883,9 @@ async def test_calendar_store_unified_spaces_utc_until_and_simultaneous_boundari
     assert occ_list[0].source_event_key == "ext_key_1"
     assert occ_list[0].source_summary == "Raw External Movie"
     assert occ_list[0].source_uid == "src-uid-123"
-    assert occ_list[0].spaces == {"loft": {"min_occupied": 85}}
-    occ_list[0].spaces["loft"]["min_occupied"] = 10
-    assert ext_ev.spaces["loft"]["min_occupied"] == 85
+    assert occ_list[0].spaces == {"loft": "Occupied for movie"}
+    occ_list[0].spaces["loft"] = "Mutated"
+    assert ext_ev.spaces["loft"] == "Occupied for movie"
 
 
 @pytest.mark.asyncio
@@ -926,3 +940,245 @@ async def test_dst_spring_forward_and_fall_back_calendar_math(
         ) == timedelta(hours=1)
     finally:
         dt_util.set_default_time_zone(orig_tz)
+
+
+@pytest.mark.asyncio
+async def test_calendar_people_normalization_persistence_updates_and_display(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify people normalization, round-trip persistence, update preservation/clearing, expansion, and UI display."""
+    from custom_components.hvac_butler.calendar_store import (
+        ButlerCalendarStore,
+        normalize_event_people,
+    )
+
+    with caplog.at_level("WARNING"):
+        normalized = normalize_event_people(
+            {
+                " Doug ": "AWAY",
+                "Grandma": "Home",
+                "Alissa": "invalid_status",
+                "": "away",
+            }
+        )
+        non_dict_norm = normalize_event_people(["doug"])
+    assert normalized == {"Doug": "away", "Grandma": "home"}
+    assert non_dict_norm == {}
+    assert "Ignoring invalid calendar person status" in caplog.text
+    assert "Ignoring non-dict calendar people payload" in caplog.text
+
+    tz = dt_util.DEFAULT_TIME_ZONE
+    base_day = (dt_util.now() + timedelta(days=1)).date()
+    now = datetime(base_day.year, base_day.month, base_day.day, 9, 0, 0, tzinfo=tz)
+
+    store = ButlerCalendarStore(hass)
+    await store.async_load()
+
+    counts, added = await store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Doug at Dentist",
+                "description": "In-person appointment",
+                "start": f"{base_day.isoformat()}T14:00:00",
+                "end": f"{base_day.isoformat()}T15:00:00",
+                "all_day": False,
+                "people": {"Doug": "away"},
+            },
+            {
+                "action": "add",
+                "summary": "Grandma Visiting",
+                "description": "Staying in guest room",
+                "start": f"{base_day.isoformat()}T16:00:00",
+                "end": f"{base_day.isoformat()}T22:00:00",
+                "all_day": False,
+                "rrule": "FREQ=WEEKLY;COUNT=2",
+                "people": {"Grandma": "home"},
+                "spaces": {"guest_room": "Occupied overnight"},
+            },
+        ],
+        now=now,
+        valid_space_ids={"first_floor", "guest_room"},
+    )
+    assert counts == {"added": 2, "updated": 0, "deleted": 0}
+    dentist_uid = next(e.uid for e in added if e.summary == "Doug at Dentist")
+
+    # Persistence round-trip
+    store2 = ButlerCalendarStore(hass)
+    await store2.async_load()
+    dentist = store2.get_event(dentist_uid)
+    assert dentist is not None
+    assert dentist.people == {"Doug": "away"}
+    assert dentist.spaces == {}
+    assert dentist.affected_space_ids() is None
+    assert dentist.to_prompt_dict()["people"] == {"Doug": "away"}
+    assert dentist.to_planner_dict()["people"] == {"Doug": "away"}
+    ha_dentist = dentist.to_ha_calendar_event()
+    assert ha_dentist.description is not None
+    assert "People: Doug (away)" in ha_dentist.description
+
+    # Direct __post_init__ validation (including people=None)
+    from custom_components.hvac_butler.calendar_store import ButlerCalendarEvent
+
+    family_trip = ButlerCalendarEvent(
+        uid="trip_1",
+        summary="Family Vacation",
+        description="Gone for weekend",
+        start=f"{base_day.isoformat()}T08:00:00",
+        end=f"{base_day.isoformat()}T20:00:00",
+        people={" Doug ": "AWAY", "Alissa": "away"},
+    )
+    assert family_trip.people == {"Doug": "away", "Alissa": "away"}
+    ha_trip = family_trip.to_ha_calendar_event()
+    assert ha_trip.description is not None
+    assert "People: Doug (away), Alissa (away)" in ha_trip.description
+
+    none_people_ev = ButlerCalendarEvent(
+        uid="none_p",
+        summary="Legacy",
+        description="",
+        start=f"{base_day.isoformat()}T08:00:00",
+        end=f"{base_day.isoformat()}T09:00:00",
+        people=None,  # type: ignore[arg-type]
+    )
+    assert none_people_ev.people == {}
+
+    # Event with both people and a room in spaces wakes whole house (affected_space_ids is None)
+    grandma = next(e for e in store2.events if e.summary == "Grandma Visiting")
+    assert grandma.people == {"Grandma": "home"}
+    assert grandma.spaces == {"guest_room": "Occupied overnight"}
+    assert grandma.affected_space_ids() is None
+    ha_grandma = grandma.to_ha_calendar_event()
+    assert ha_grandma.description is not None
+    assert "People: Grandma (home)" in ha_grandma.description
+    assert "Spaces: guest_room (Occupied overnight)" in ha_grandma.description
+
+    # Recurring expansion deep-copies people map
+    occ_list = grandma.expand_occurrences(
+        datetime(base_day.year, base_day.month, base_day.day, 0, 0, tzinfo=tz),
+        datetime(base_day.year, base_day.month, base_day.day, 0, 0, tzinfo=tz)
+        + timedelta(days=14),
+    )
+    assert len(occ_list) == 2
+    assert occ_list[0].people == {"Grandma": "home"}
+    occ_list[0].people["Grandma"] = "away"
+    assert grandma.people == {"Grandma": "home"}
+
+    # Update omitting "people" preserves existing people; providing "people" replaces/clears it
+    upd1, _ = await store2.async_apply_actions(
+        [
+            {
+                "action": "update",
+                "uid": dentist_uid,
+                "summary": "Doug at Dentist (Confirmed)",
+                "description": "In-person appointment",
+                "start": f"{base_day.isoformat()}T14:00:00",
+                "end": f"{base_day.isoformat()}T15:00:00",
+                "all_day": False,
+            }
+        ],
+        now=now,
+    )
+    assert upd1 == {"added": 0, "updated": 1, "deleted": 0}
+    dentist_after_title_edit = store2.get_event(dentist_uid)
+    assert dentist_after_title_edit is not None
+    assert dentist_after_title_edit.people == {"Doug": "away"}
+
+    upd2, _ = await store2.async_apply_actions(
+        [
+            {
+                "action": "update",
+                "uid": dentist_uid,
+                "summary": "Doug & Alissa at Dentist",
+                "description": "Both going",
+                "start": f"{base_day.isoformat()}T14:00:00",
+                "end": f"{base_day.isoformat()}T15:00:00",
+                "all_day": False,
+                "people": {"Doug": "away", "Alissa": "away"},
+            }
+        ],
+        now=now,
+    )
+    assert upd2 == {"added": 0, "updated": 1, "deleted": 0}
+    assert store2.get_event(dentist_uid).people == {  # type: ignore[union-attr]
+        "Doug": "away",
+        "Alissa": "away",
+    }
+
+    upd3, _ = await store2.async_apply_actions(
+        [
+            {
+                "action": "update",
+                "uid": dentist_uid,
+                "summary": "Dentist (Telehealth)",
+                "description": "Home call",
+                "start": f"{base_day.isoformat()}T14:00:00",
+                "end": f"{base_day.isoformat()}T15:00:00",
+                "all_day": False,
+                "people": {},
+            }
+        ],
+        now=now,
+    )
+    assert upd3 == {"added": 0, "updated": 1, "deleted": 0}
+    dentist_cleared = store2.get_event(dentist_uid)
+    assert dentist_cleared is not None
+    assert dentist_cleared.people == {}
+    assert "people" not in dentist_cleared.to_planner_dict()
+    assert dentist_cleared.to_prompt_dict()["people"] == {}
+
+    # Direct async_upsert_external_event with people=None clears stale people (matching spaces=None)
+    ext_ev = await store2.async_upsert_external_event(
+        existing_uid=None,
+        summary="External Visit",
+        description="Away",
+        start=f"{base_day.isoformat()}T10:00:00",
+        end=f"{base_day.isoformat()}T11:00:00",
+        all_day=False,
+        people={"Doug": "away"},
+        source_calendar="calendar.doug",
+        source_event_key="ext_people_clear_key",
+        now=now,
+    )
+    assert ext_ev is not None and ext_ev.people == {"Doug": "away"}
+    ext_updated = await store2.async_upsert_external_event(
+        existing_uid=ext_ev.uid,
+        summary="External Visit (Virtual)",
+        description="Home now",
+        start=f"{base_day.isoformat()}T10:00:00",
+        end=f"{base_day.isoformat()}T11:00:00",
+        all_day=False,
+        people=None,
+        source_calendar="calendar.doug",
+        source_event_key="ext_people_clear_key",
+        now=now,
+    )
+    assert ext_updated is not None
+    assert ext_updated.people == {}
+
+    # Non-string space values in persisted storage load safely without crashing or dropping the event
+    legacy_store = ButlerCalendarStore(hass)
+    await legacy_store._store.async_save(
+        {
+            "events": [
+                {
+                    "uid": "legacy_v020",
+                    "summary": "Legacy Event",
+                    "description": "Original desc",
+                    "start": f"{base_day.isoformat()}T12:00:00",
+                    "end": f"{base_day.isoformat()}T15:00:00",
+                    "all_day": False,
+                    "spaces": {
+                        "loft": {"min_occupied": 90, "note": "Warm up"},
+                        "*": {"min_unoccupied": 85},
+                    },
+                }
+            ]
+        }
+    )
+    await legacy_store.async_load()
+    migrated = legacy_store.get_event("legacy_v020")
+    assert migrated is not None
+    assert migrated.spaces == {"loft": ""}
+    assert migrated.description == "Original desc"

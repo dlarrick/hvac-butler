@@ -59,7 +59,15 @@ export interface JournalSpaceRecord {
 }
 
 export interface JournalTrigger {
-  type: 'scheduled_plan' | 'manual_plan' | 'presence_change' | 'alarm_change' | string;
+  type:
+    | 'scheduled_plan'
+    | 'manual_plan'
+    | 'manual_intraday'
+    | 'presence_change'
+    | 'alarm_change'
+    | 'calendar_event'
+    | 'notebook_updated'
+    | string;
   label: string;
   manual?: boolean;
   space_id?: string;
@@ -68,6 +76,8 @@ export interface JournalTrigger {
   for_minutes?: number;
   from?: string;
   to?: string;
+  phase?: string;
+  summary?: string;
   [key: string]: unknown;
 }
 
@@ -119,6 +129,7 @@ export interface ButlerSpaceSummary {
   butler_schedule?: string | null;
   default_mode: string;
   active_preset?: string | null;
+  supports_butler_preset?: boolean;
   locked?: boolean;
 }
 

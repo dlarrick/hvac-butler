@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .coordinator import HvacButlerCoordinator
@@ -71,7 +71,9 @@ async def async_get_config_entry_diagnostics(
         "dashboard_path": coordinator.external_calendars.dashboard_path,
         "pending_questions": [
             r.to_question_dict()
-            for r in coordinator.external_calendars.get_pending_questions(dt_util.now())
+            for r in coordinator.external_calendars.get_pending_questions(
+                datetime.now(UTC)
+            )
         ],
         "records": [asdict(r) for r in coordinator.external_calendars.records.values()],
     }

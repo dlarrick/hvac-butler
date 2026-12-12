@@ -15,10 +15,8 @@ from custom_components.hvac_butler.const import (
     CONF_ALARM_ENTITY,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
-    CONF_HOUSE_NOTES,
     CONF_OCCUPIED_SCHEDULE,
     CONF_PRESENCE_SENSORS,
-    CONF_SPACE_NOTES,
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
@@ -360,7 +358,6 @@ async def test_coordinator_degrades_to_heuristics_during_llm_outage(
             CONF_AI_TASK_ENTITY: "ai_task.gemini",
             CONF_WEATHER_ENTITY: "",
             CONF_ALARM_ENTITY: "alarm_control_panel.home",
-            CONF_HOUSE_NOTES: "",
             CONF_SPACES: [
                 {
                     CONF_CLIMATE_ENTITY: "climate.living_room_space",
@@ -368,7 +365,6 @@ async def test_coordinator_degrades_to_heuristics_during_llm_outage(
                     CONF_UNOCCUPIED_SCHEDULE: "schedule.lr_unoccupied",
                     CONF_DEFAULT_MODE: "occupied",
                     CONF_PRESENCE_SENSORS: [],
-                    CONF_SPACE_NOTES: "",
                 }
             ],
         },

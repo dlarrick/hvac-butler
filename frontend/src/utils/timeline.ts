@@ -144,6 +144,8 @@ export function formatTriggerLabel(trigger?: JournalTrigger): string {
       return 'Arm/Disarm';
     case 'manual_intraday':
       return 'Manual Check';
+    case 'calendar_event':
+      return 'Calendar';
     case 'notebook_updated':
       return 'Notebook';
     default:
@@ -174,8 +176,14 @@ export function formatTriggerDetail(trigger?: JournalTrigger): string {
     const to = trigger.to || '?';
     return `Triggered by alarm ${from} → ${to}`;
   }
+  if (trigger.type === 'calendar_event') {
+    const summary = trigger.summary ? `: ${trigger.summary}` : '';
+    const phase = trigger.phase ? ` (${trigger.phase})` : '';
+    return `Triggered by calendar event${phase}${summary}`;
+  }
   if (trigger.type === 'notebook_updated') {
-    return 'Triggered by standing Notebook guidance update';
+    const summary = trigger.summary ? `: ${trigger.summary}` : '';
+    return `Triggered by standing Notebook update${summary}`;
   }
   return `Triggered by ${trigger.type}`;
 }
@@ -195,6 +203,24 @@ export function formatWeatherSummary(weather?: WeatherSnapshot | null): string {
     const high = tom.temp_high != null ? `${Math.round(tom.temp_high)}°F` : '?';
     const cond = tom.condition ? ` ${tom.condition}` : '';
     parts.push(`Tomorrow ${low}–${high}${cond}`);
+  } else if (weather.periods) {
+    const mins: number[] = [];
+    const maxs: number[] = [];
+    const conds = new Set<string>();
+    for (const p of Object.values(weather.periods)) {
+      if (p?.temp_min != null) mins.push(p.temp_min);
+      if (p?.temp_max != null) maxs.push(p.temp_max);
+      for (const c of p?.conditions || []) {
+        if (c) conds.add(c);
+      }
+    }
+    if (mins.length > 0 || maxs.length > 0) {
+      const low = mins.length > 0 ? `${Math.round(Math.min(...mins))}°` : '?';
+      const high = maxs.length > 0 ? `${Math.round(Math.max(...maxs))}°F` : '?';
+      const condList = Array.from(conds).slice(0, 2).join('/');
+      const cond = condList ? ` ${condList}` : '';
+      parts.push(`Forecast ${low}–${high}${cond}`);
+    }
   }
   return parts.join(' · ');
 }

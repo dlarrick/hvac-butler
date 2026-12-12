@@ -23,9 +23,9 @@ from custom_components.hvac_butler.const import (
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     MODE_UNOCCUPIED,
+    ExternalEventState,
 )
 from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
-from custom_components.hvac_butler.external_calendars import ExternalEventState
 
 
 @pytest.mark.asyncio
@@ -705,7 +705,7 @@ async def test_recurring_external_calendar_series_ignore_rrule_import_dedup_and_
     assert yoga_ev.rrule == "FREQ=WEEKLY"
     assert yoga_ev.source_uid == "yoga-uid"
     assert yoga_ev.source_summary == "Yoga Class"
-    assert yoga_ev.spaces == {"*": {"min_unoccupied": 85}}
+    assert yoga_ev.spaces == {}
 
     # 2. Next scan adds a new future occurrence of ignored Virtual Standup -> auto-ignored with 0 AI calls!
     source_events.append(
@@ -850,3 +850,128 @@ async def test_recurring_external_calendar_series_ignore_rrule_import_dedup_and_
     assert manual_ev.exdates == []
 
     await coordinator.async_unload()
+
+
+@pytest.mark.asyncio
+async def test_external_calendar_people_import_retriage_clear_and_rrule_override(
+    hass: HomeAssistant,
+) -> None:
+    """Verify external calendar triage stores people, clears stale people on re-triage, and preserves people on rrule time overrides."""
+    now = dt_util.now().replace(minute=0, second=0, microsecond=0)
+    day1 = (now + timedelta(days=1)).replace(hour=14, minute=0)
+    day8 = day1 + timedelta(days=7)
+
+    hass.states.async_set("calendar.doug", "off", {"friendly_name": "Doug"})
+
+    source_events: list[dict[str, Any]] = [
+        {
+            "uid": "pt-uid",
+            "summary": "Physical Therapy",
+            "description": "Downtown clinic",
+            "start": day1.isoformat(),
+            "end": (day1 + timedelta(hours=1)).isoformat(),
+        },
+        {
+            "uid": "pt-uid",
+            "summary": "Physical Therapy",
+            "description": "Downtown clinic",
+            "start": day8.isoformat(),
+            "end": (day8 + timedelta(hours=1)).isoformat(),
+        },
+    ]
+
+    async def _fake_get_events(call: ServiceCall) -> dict[str, Any]:
+        return {"calendar.doug": {"events": list(source_events)}}
+
+    hass.services.async_register(
+        "calendar",
+        "get_events",
+        _fake_get_events,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    ai_responses: list[dict[str, Any]] = []
+
+    async def _fake_ai_task(call: ServiceCall) -> dict[str, Any]:
+        return {"data": json.dumps(ai_responses.pop(0))}
+
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _fake_ai_task,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "people_triage_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_CALENDARS: ["calendar.doug"],
+            CONF_SPACES: [],
+        },
+    )
+    await coordinator.calendar_store.async_load()
+    await coordinator.notebook_store.async_load()
+    await coordinator.external_calendars.async_load()
+
+    pt_key1 = f"calendar.doug::uid::pt-uid::{day1.isoformat()[:10]}"
+
+    try:
+        # 1. Triage imports recurring personal away event with people={"doug": "away"} and empty spaces
+        ai_responses.append(
+            {
+                "decisions": [
+                    {
+                        "event_key": pt_key1,
+                        "decision": "import",
+                        "summary": "Doug PT",
+                        "description": "In-person clinic visit",
+                        "rrule": "FREQ=WEEKLY",
+                        "people": {"Doug": "away"},
+                        "spaces": {},
+                    }
+                ]
+            }
+        )
+        stats1 = await coordinator.async_scan_external_calendars(days=10)
+        assert stats1["imported"] == 1
+        pt_series = coordinator.calendar_store.events[0]
+        assert pt_series.people == {"Doug": "away"}
+        assert pt_series.spaces == {}
+
+        # 2. Moving a subsequent occurrence (day8) creates an rrule_time_override that preserves people (0 AI calls)
+        moved_start = day8 + timedelta(hours=2)
+        source_events[1]["start"] = moved_start.isoformat()
+        source_events[1]["end"] = (moved_start + timedelta(hours=1)).isoformat()
+
+        stats2 = await coordinator.async_scan_external_calendars(days=10)
+        assert stats2["triaged"] == 0
+        assert stats2["time_updated"] == 1
+        overrides = [e for e in coordinator.calendar_store.events if not e.rrule]
+        assert len(overrides) == 1
+        assert overrides[0].people == {"Doug": "away"}
+
+        # 3. Editing content on the override event triggers full re-triage; omitting people clears stale people
+        source_events[1]["description"] = "Changed to telehealth at home"
+        ai_responses.append(
+            {
+                "decisions": [
+                    {
+                        "event_key": overrides[0].source_event_key,
+                        "decision": "import",
+                        "summary": "Doug Telehealth PT",
+                        "description": "Home in office",
+                        "spaces": {},
+                    }
+                ]
+            }
+        )
+        stats3 = await coordinator.async_scan_external_calendars(days=10)
+        assert stats3["imported"] == 1
+        refreshed = coordinator.calendar_store.get_event(overrides[0].uid)
+        assert refreshed is not None
+        assert refreshed.people == {}
+    finally:
+        await coordinator.async_unload()

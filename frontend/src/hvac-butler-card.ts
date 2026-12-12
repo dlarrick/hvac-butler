@@ -721,7 +721,9 @@ export class HvacButlerCard extends LitElement {
               <div class="space-meta">
                 <span>
                   Active preset: <strong>${activeSpace.active_preset}</strong>
-                  ${activeSpace.active_preset !== 'Butler' ? ' (Shadow mode)' : ''}
+                  ${activeSpace.supports_butler_preset && activeSpace.active_preset !== 'Butler'
+                    ? ' (Shadow mode)'
+                    : ''}
                 </span>
               </div>
             `

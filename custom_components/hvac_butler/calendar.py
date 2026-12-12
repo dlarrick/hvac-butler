@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 
 from homeassistant.components.calendar import (
     CalendarEntity,
@@ -14,7 +14,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.util import dt as dt_util
 
 from .const import DEFAULT_NAME, DOMAIN
 from .coordinator import HvacButlerCoordinator
@@ -35,7 +34,7 @@ class HvacButlerCalendarEntity(CalendarEntity):
 
     _attr_should_poll = False
     _attr_has_entity_name = True
-    _attr_name = "Notes"
+    _attr_translation_key = "notes"
     _attr_supported_features = CalendarEntityFeature.DELETE_EVENT
 
     def __init__(self, coordinator: HvacButlerCoordinator, entry: ConfigEntry) -> None:
@@ -62,7 +61,9 @@ class HvacButlerCalendarEntity(CalendarEntity):
     @property
     def event(self) -> CalendarEvent | None:
         """Return the current or next upcoming Butler calendar event."""
-        ev = self._coordinator.calendar_store.get_current_or_next_event(dt_util.now())
+        ev = self._coordinator.calendar_store.get_current_or_next_event(
+            datetime.now(UTC)
+        )
         return ev.to_ha_calendar_event() if ev is not None else None
 
     async def async_get_events(

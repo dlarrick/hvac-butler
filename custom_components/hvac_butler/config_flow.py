@@ -7,7 +7,8 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.const import CONF_NAME
+from homeassistant.components.schedule.const import DOMAIN as SCHEDULE_DOMAIN
+from homeassistant.const import CONF_NAME, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult, section
 from homeassistant.helpers import selector
@@ -37,6 +38,7 @@ from .const import (
     DOMAIN,
     MODE_OCCUPIED,
     MODE_UNOCCUPIED,
+    SpaceMenuAction,
 )
 from .coordinator import derive_space_id_and_name
 from .external_calendars import get_own_calendar_entity_ids
@@ -45,7 +47,7 @@ from .external_calendars import get_own_calendar_entity_ids
 def _discover_hvac_fusion_spaces(hass: HomeAssistant) -> list[dict[str, Any]]:
     """Pre-populate space entries from any existing hvac_fusion climate entities."""
     discovered: list[dict[str, Any]] = []
-    for state in hass.states.async_all("climate"):
+    for state in hass.states.async_all(Platform.CLIMATE):
         attrs = state.attributes
         if "space_id" in attrs and "presets" in attrs:
             discovered.append(
@@ -105,13 +107,13 @@ class HvacButlerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(CONF_NAME, default=DEFAULT_NAME): selector.TextSelector(),
                 vol.Required(CONF_AI_TASK_ENTITY): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="ai_task")
+                    selector.EntitySelectorConfig(domain=Platform.AI_TASK)
                 ),
                 vol.Optional(CONF_WEATHER_ENTITY): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="weather")
+                    selector.EntitySelectorConfig(domain=Platform.WEATHER)
                 ),
                 vol.Optional(CONF_ALARM_ENTITY): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="alarm_control_panel")
+                    selector.EntitySelectorConfig(domain=Platform.ALARM_CONTROL_PANEL)
                 ),
             }
         )
@@ -189,16 +191,20 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             vol.Required(
                 CONF_AI_TASK_ENTITY,
                 default=opts.get(CONF_AI_TASK_ENTITY, ""),
-            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="ai_task")),
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=Platform.AI_TASK)
+            ),
             vol.Optional(
                 CONF_WEATHER_ENTITY,
                 description={"suggested_value": opts.get(CONF_WEATHER_ENTITY) or None},
-            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="weather")),
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=Platform.WEATHER)
+            ),
             vol.Optional(
                 CONF_ALARM_ENTITY,
                 description={"suggested_value": opts.get(CONF_ALARM_ENTITY) or None},
             ): selector.EntitySelector(
-                selector.EntitySelectorConfig(domain="alarm_control_panel")
+                selector.EntitySelectorConfig(domain=Platform.ALARM_CONTROL_PANEL)
             ),
             vol.Optional(
                 CONF_CALENDARS,
@@ -209,7 +215,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 ],
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(
-                    domain="calendar",
+                    domain=Platform.CALENDAR,
                     multiple=True,
                     exclude_entities=sorted(own_calendars),
                 )
@@ -298,12 +304,14 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
 
         if user_input is not None:
             action = user_input["space_action"]
-            if action == "add":
+            if action == SpaceMenuAction.ADD:
                 return await self.async_step_space_add()
-            if action == "back":
+            if action == SpaceMenuAction.BACK:
                 return await self.async_step_init()
-            if action.startswith("edit_"):
-                self._selected_space_index = int(action.removeprefix("edit_"))
+            if action.startswith(SpaceMenuAction.EDIT_PREFIX):
+                self._selected_space_index = int(
+                    action.removeprefix(SpaceMenuAction.EDIT_PREFIX)
+                )
                 return await self.async_step_space_edit()
 
         options: list[selector.SelectOptionDict] = []
@@ -314,13 +322,17 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             suffix = "" if has_baselines else " (needs baseline schedule)"
             options.append(
                 selector.SelectOptionDict(
-                    value=f"edit_{idx}",
+                    value=f"{SpaceMenuAction.EDIT_PREFIX}{idx}",
                     label=f"{space_name}{suffix}",
                 )
             )
-        options.append(selector.SelectOptionDict(value="add", label="+ Add space"))
         options.append(
-            selector.SelectOptionDict(value="back", label="← Back to main menu")
+            selector.SelectOptionDict(value=SpaceMenuAction.ADD, label="+ Add space")
+        )
+        options.append(
+            selector.SelectOptionDict(
+                value=SpaceMenuAction.BACK, label="← Back to main menu"
+            )
         )
 
         return self.async_show_form(
@@ -328,7 +340,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             data_schema=vol.Schema(
                 {
                     vol.Required(
-                        "space_action", default="add"
+                        "space_action", default=SpaceMenuAction.ADD
                     ): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=options,
@@ -378,13 +390,13 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         schema = vol.Schema(
             {
                 vol.Optional(CONF_CLIMATE_ENTITY): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="climate")
+                    selector.EntitySelectorConfig(domain=Platform.CLIMATE)
                 ),
                 vol.Optional(CONF_OCCUPIED_SCHEDULE): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="schedule")
+                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
                 ),
                 vol.Optional(CONF_UNOCCUPIED_SCHEDULE): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="schedule")
+                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
                 ),
                 vol.Required(
                     CONF_DEFAULT_MODE, default=MODE_OCCUPIED
@@ -404,7 +416,9 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 vol.Optional(
                     CONF_PRESENCE_SENSORS, default=[]
                 ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="binary_sensor", multiple=True)
+                    selector.EntitySelectorConfig(
+                        domain=Platform.BINARY_SENSOR, multiple=True
+                    )
                 ),
                 vol.Optional("cancel", default=False): selector.BooleanSelector(),
             }
@@ -466,7 +480,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                     CONF_CLIMATE_ENTITY,
                     default=current.get(CONF_CLIMATE_ENTITY, ""),
                 ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="climate")
+                    selector.EntitySelectorConfig(domain=Platform.CLIMATE)
                 ),
                 vol.Optional(
                     CONF_OCCUPIED_SCHEDULE,
@@ -474,7 +488,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                         "suggested_value": current.get(CONF_OCCUPIED_SCHEDULE) or None
                     },
                 ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="schedule")
+                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
                 ),
                 vol.Optional(
                     CONF_UNOCCUPIED_SCHEDULE,
@@ -482,7 +496,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                         "suggested_value": current.get(CONF_UNOCCUPIED_SCHEDULE) or None
                     },
                 ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="schedule")
+                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
                 ),
                 vol.Required(
                     CONF_DEFAULT_MODE,
@@ -504,7 +518,9 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                     CONF_PRESENCE_SENSORS,
                     default=list(current.get(CONF_PRESENCE_SENSORS) or []),
                 ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="binary_sensor", multiple=True)
+                    selector.EntitySelectorConfig(
+                        domain=Platform.BINARY_SENSOR, multiple=True
+                    )
                 ),
                 vol.Optional("delete_space", default=False): selector.BooleanSelector(),
                 vol.Optional("cancel", default=False): selector.BooleanSelector(),

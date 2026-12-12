@@ -8,118 +8,42 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
-from homeassistant.components.weather.const import (
-    ATTR_CONDITION_CLEAR_NIGHT,
-    ATTR_CONDITION_CLOUDY,
-    ATTR_CONDITION_EXCEPTIONAL,
-    ATTR_CONDITION_FOG,
-    ATTR_CONDITION_HAIL,
-    ATTR_CONDITION_LIGHTNING,
-    ATTR_CONDITION_LIGHTNING_RAINY,
-    ATTR_CONDITION_PARTLYCLOUDY,
-    ATTR_CONDITION_POURING,
-    ATTR_CONDITION_RAINY,
-    ATTR_CONDITION_SNOWY,
-    ATTR_CONDITION_SNOWY_RAINY,
-    ATTR_CONDITION_SUNNY,
-    ATTR_CONDITION_WINDY,
-    ATTR_CONDITION_WINDY_VARIANT,
-)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, CrudAction
+from .const import DOMAIN, HA_WEATHER_CONDITIONS, CrudAction, NotebookScope
 
 _LOGGER = logging.getLogger(__name__)
 
 NOTEBOOK_STORAGE_VERSION = 1
 NOTEBOOK_STORAGE_KEY = f"{DOMAIN}.notebook_notes"
-HOUSE_SCOPE = "house"
-PLAYBOOK_SCOPE = "playbook"
-
-HA_WEATHER_CONDITIONS: tuple[str, ...] = (
-    ATTR_CONDITION_CLEAR_NIGHT,
-    ATTR_CONDITION_CLOUDY,
-    ATTR_CONDITION_EXCEPTIONAL,
-    ATTR_CONDITION_FOG,
-    ATTR_CONDITION_HAIL,
-    ATTR_CONDITION_LIGHTNING,
-    ATTR_CONDITION_LIGHTNING_RAINY,
-    ATTR_CONDITION_PARTLYCLOUDY,
-    ATTR_CONDITION_POURING,
-    ATTR_CONDITION_RAINY,
-    ATTR_CONDITION_SNOWY,
-    ATTR_CONDITION_SNOWY_RAINY,
-    ATTR_CONDITION_SUNNY,
-    ATTR_CONDITION_WINDY,
-    ATTR_CONDITION_WINDY_VARIANT,
-)
-
-_PRECIP_CONDITIONS = frozenset(
-    {
-        ATTR_CONDITION_RAINY,
-        ATTR_CONDITION_POURING,
-        ATTR_CONDITION_SNOWY,
-        ATTR_CONDITION_SNOWY_RAINY,
-        ATTR_CONDITION_HAIL,
-        ATTR_CONDITION_LIGHTNING_RAINY,
-    }
-)
-
-_CONDITION_ALIASES: dict[str, frozenset[str]] = {
-    "precipitation": _PRECIP_CONDITIONS,
-    "precip": _PRECIP_CONDITIONS,
-    "storm": frozenset(
-        {
-            ATTR_CONDITION_LIGHTNING,
-            ATTR_CONDITION_LIGHTNING_RAINY,
-            ATTR_CONDITION_POURING,
-            ATTR_CONDITION_HAIL,
-            ATTR_CONDITION_SNOWY,
-            ATTR_CONDITION_SNOWY_RAINY,
-            ATTR_CONDITION_WINDY,
-            ATTR_CONDITION_WINDY_VARIANT,
-            ATTR_CONDITION_EXCEPTIONAL,
-        }
-    ),
-    "blizzard": frozenset(
-        {
-            ATTR_CONDITION_SNOWY,
-            ATTR_CONDITION_SNOWY_RAINY,
-            ATTR_CONDITION_WINDY,
-            ATTR_CONDITION_WINDY_VARIANT,
-        }
-    ),
-}
+_VALID_WEATHER_CONDITIONS = frozenset(HA_WEATHER_CONDITIONS)
 
 
 def _condition_matches(actual_conditions: set[str], wanted: list[str]) -> bool:
-    """Match HA weather conditions using exact match, aliases, or stem substring."""
-    if not actual_conditions:
+    """Match canonical Home Assistant weather condition slugs exactly."""
+    if not actual_conditions or not wanted:
         return False
-    for raw_w in wanted:
-        w = raw_w.strip().lower()
-        if not w:
-            continue
-        if w in actual_conditions:
-            return True
-        alias_set = _CONDITION_ALIASES.get(w)
-        if alias_set and actual_conditions.intersection(alias_set):
-            return True
-        if len(w) >= 3 and any(w in act or act in w for act in actual_conditions):
-            return True
-    return False
+    return bool(actual_conditions.intersection(wanted))
 
 
 def _normalize_triggers(raw: Any) -> dict[str, Any] | None:
-    """Normalize optional conservative weather-gate triggers for a playbook."""
+    """Validate optional coarse weather-gate triggers for a playbook."""
     if not isinstance(raw, dict):
         return None
     out: dict[str, Any] = {}
     raw_conds = raw.get("conditions")
     if isinstance(raw_conds, list):
-        conds = [str(c).strip().lower() for c in raw_conds if str(c).strip()]
+        conds: list[str] = []
+        for raw_c in raw_conds:
+            slug = str(raw_c or "").strip().lower()
+            if not slug:
+                continue
+            if slug not in _VALID_WEATHER_CONDITIONS:
+                _LOGGER.warning("Ignoring unknown HA weather condition slug %r", slug)
+                continue
+            conds.append(slug)
         if conds:
             out["conditions"] = sorted(set(conds))
     for num_key in ("temp_below_f", "temp_above_f", "wind_above_mph"):
@@ -249,7 +173,7 @@ class ButlerNote:
             "scope": self.scope,
             "text": self.text,
         }
-        if self.scope == PLAYBOOK_SCOPE and self.name:
+        if self.scope == NotebookScope.PLAYBOOK and self.name:
             data["name"] = self.name
         if self.triggers:
             data["triggers"] = dict(self.triggers)
@@ -259,24 +183,19 @@ class ButlerNote:
         """Serialize for HA Store persistence."""
         return asdict(self)
 
-    def format_active_playbook(self) -> str:
-        """Format into a concise string for runtime `active_playbooks` prompt injection."""
-        label = self.name or "Playbook"
-        return f"[{label}] {self.text}"
-
     @classmethod
     def from_storage_dict(cls, data: dict[str, Any]) -> ButlerNote | None:
         """Deserialize defensively from HA Store payload."""
         if not isinstance(data, dict):
             return None
         uid = str(data.get("uid") or "").strip()
-        scope = str(data.get("scope") or "").strip() or HOUSE_SCOPE
+        scope = str(data.get("scope") or "").strip() or NotebookScope.HOUSE.value
         text = str(data.get("text") or "").strip()
         name = str(data.get("name") or "").strip()
         triggers = _normalize_triggers(data.get("triggers"))
         if not uid or not text:
             return None
-        if scope == PLAYBOOK_SCOPE and not name:
+        if scope == NotebookScope.PLAYBOOK and not name:
             return None
         return cls(
             uid=uid,
@@ -289,12 +208,12 @@ class ButlerNote:
 
 
 def _normalize_scope(raw_scope: Any, valid_space_ids: set[str] | None) -> str | None:
-    """Normalize a note scope to 'house', 'playbook', or a valid space_id."""
+    """Validate a note scope as 'house', 'playbook', or a configured space_id."""
     scope = str(raw_scope or "").strip()
-    if not scope or scope.lower() in ("house", "global", "home", "all"):
-        return HOUSE_SCOPE
-    if scope.lower() in ("playbook", "occasion"):
-        return PLAYBOOK_SCOPE
+    if not scope or scope.lower() == NotebookScope.HOUSE:
+        return NotebookScope.HOUSE.value
+    if scope.lower() == NotebookScope.PLAYBOOK:
+        return NotebookScope.PLAYBOOK.value
     if valid_space_ids is not None and scope not in valid_space_ids:
         return None
     return scope
@@ -362,7 +281,7 @@ class ButlerNotebookStore:
         weather_summary: dict[str, Any] | None = None,
     ) -> list[ButlerNote]:
         """Return playbooks whose calendar match or coarse weather gate fires for this window."""
-        playbooks = self.get_notes_for_scope(PLAYBOOK_SCOPE)
+        playbooks = self.get_notes_for_scope(NotebookScope.PLAYBOOK)
         if not playbooks:
             return []
 
@@ -405,54 +324,6 @@ class ButlerNotebookStore:
         )
         return {pb.name: pb.text for pb in matched}
 
-    def format_active_playbooks(
-        self,
-        *,
-        active_events: list[Any] | None = None,
-        weather_summary: dict[str, Any] | None = None,
-    ) -> list[str]:
-        """Return formatted `active_playbooks` strings scoped to triggering event windows."""
-        playbooks = self.get_notes_for_scope(PLAYBOOK_SCOPE)
-        if not playbooks:
-            return []
-
-        events = list(active_events or [])
-        formatted: list[str] = []
-
-        for pb in playbooks:
-            pb_name_lower = pb.name.strip().lower()
-            matching_windows: list[str] = []
-            if pb_name_lower and events:
-                for ev in events:
-                    ev_pb = str(getattr(ev, "playbook", "") or "").strip().lower()
-                    ev_summary = str(getattr(ev, "summary", "") or "").strip().lower()
-                    if (ev_pb and ev_pb == pb_name_lower) or (
-                        pb_name_lower in ev_summary
-                    ):
-                        fmt_win = getattr(ev, "format_window_label", None)
-                        if callable(fmt_win):
-                            matching_windows.append(str(fmt_win()))
-                        else:
-                            matching_windows.append(
-                                str(getattr(ev, "summary", "") or "calendar event")
-                            )
-
-            weather_matched = bool(
-                pb.triggers and _weather_matches_triggers(weather_summary, pb.triggers)
-            )
-            if not matching_windows and not weather_matched:
-                continue
-
-            if matching_windows and not weather_matched:
-                win_str = "; ".join(dict.fromkeys(matching_windows))
-                formatted.append(
-                    f"[{pb.name}] (Applies only during: {win_str}) {pb.text}"
-                )
-            else:
-                formatted.append(pb.format_active_playbook())
-
-        return formatted
-
     def format_markdown(self, space_names: dict[str, str] | None = None) -> str:
         """Render all standing notes & playbooks as clean Markdown grouped by House, Space, and Playbooks."""
         if not self._notes:
@@ -464,7 +335,7 @@ class ButlerNotebookStore:
         names = space_names or {}
         sections: list[str] = []
 
-        house_notes = [n for n in self._notes if n.scope == HOUSE_SCOPE]
+        house_notes = [n for n in self._notes if n.scope == NotebookScope.HOUSE]
         if house_notes:
             lines = ["**House**", *(f"- {n.text}" for n in house_notes)]
             sections.append("\n".join(lines))
@@ -472,7 +343,7 @@ class ButlerNotebookStore:
         # Group space notes preserving configured space order, then any remaining scopes
         by_space: dict[str, list[ButlerNote]] = {}
         for note in self._notes:
-            if note.scope not in (HOUSE_SCOPE, PLAYBOOK_SCOPE):
+            if note.scope not in (NotebookScope.HOUSE, NotebookScope.PLAYBOOK):
                 by_space.setdefault(note.scope, []).append(note)
 
         ordered_scopes = [s for s in names if s in by_space] + [
@@ -483,7 +354,7 @@ class ButlerNotebookStore:
             lines = [f"**{title}**", *(f"- {n.text}" for n in by_space[scope])]
             sections.append("\n".join(lines))
 
-        playbooks = [n for n in self._notes if n.scope == PLAYBOOK_SCOPE]
+        playbooks = [n for n in self._notes if n.scope == NotebookScope.PLAYBOOK]
         if playbooks:
             pb_lines = ["**Playbooks**"]
             for pb in playbooks:
@@ -495,29 +366,6 @@ class ButlerNotebookStore:
             sections.append("\n".join(pb_lines))
 
         return "\n\n".join(sections)
-
-    def to_structured_dict(
-        self, space_names: dict[str, str] | None = None
-    ) -> dict[str, Any]:
-        """Return structured house/space/playbook note groupings for sensor attributes."""
-        names = space_names or {}
-        house = [n.text for n in self._notes if n.scope == HOUSE_SCOPE]
-        spaces: dict[str, list[str]] = {}
-        playbooks: dict[str, str] = {}
-        for note in self._notes:
-            if note.scope == HOUSE_SCOPE:
-                continue
-            if note.scope == PLAYBOOK_SCOPE:
-                playbooks[note.name] = note.text
-                continue
-            label = names.get(note.scope, note.scope)
-            spaces.setdefault(label, []).append(note.text)
-        return {
-            "house": house,
-            "spaces": spaces,
-            "playbooks": playbooks,
-            "notes": [n.to_storage_dict() for n in self._notes],
-        }
 
     async def async_apply_actions(
         self,
@@ -570,7 +418,7 @@ class ButlerNotebookStore:
                             if "name" in raw and raw.get("name") is not None
                             else existing.name
                         )
-                        if scope == PLAYBOOK_SCOPE and not name:
+                        if scope == NotebookScope.PLAYBOOK and not name:
                             continue
                         triggers = (
                             _normalize_triggers(raw.get("triggers"))
@@ -582,8 +430,10 @@ class ButlerNotebookStore:
                             scope=scope,
                             text=text,
                             updated_at=now_iso,
-                            name=name if scope == PLAYBOOK_SCOPE else "",
-                            triggers=triggers if scope == PLAYBOOK_SCOPE else None,
+                            name=name if scope == NotebookScope.PLAYBOOK else "",
+                            triggers=(
+                                triggers if scope == NotebookScope.PLAYBOOK else None
+                            ),
                         )
                         self._notes[idx] = updated
                         counts["updated"] += 1
@@ -603,12 +453,12 @@ class ButlerNotebookStore:
                     )
                     continue
                 name = str(raw.get("name") or "").strip()
-                if scope == PLAYBOOK_SCOPE and not name:
+                if scope == NotebookScope.PLAYBOOK and not name:
                     _LOGGER.warning("Skipping playbook note without a name: %r", raw)
                     continue
                 triggers = (
                     _normalize_triggers(raw.get("triggers"))
-                    if scope == PLAYBOOK_SCOPE
+                    if scope == NotebookScope.PLAYBOOK
                     else None
                 )
                 note = ButlerNote(
@@ -616,7 +466,7 @@ class ButlerNotebookStore:
                     scope=scope,
                     text=text,
                     updated_at=now_iso,
-                    name=name if scope == PLAYBOOK_SCOPE else "",
+                    name=name if scope == NotebookScope.PLAYBOOK else "",
                     triggers=triggers,
                 )
                 self._notes.append(note)

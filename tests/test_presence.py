@@ -20,14 +20,14 @@ from custom_components.hvac_butler.const import (
     CONF_UNOCCUPIED_SCHEDULE,
     MODE_OCCUPIED,
     MODE_UNOCCUPIED,
+    OccupancyState,
+    SensorProfileKind,
 )
 from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
 from custom_components.hvac_butler.guardrails import GuardrailConfig
 from custom_components.hvac_butler.heuristics import build_heuristic_intraday_revision
 from custom_components.hvac_butler.presence import (
-    OccupancyState,
     OccupancyTracker,
-    SensorProfileKind,
     SpacePresenceConfig,
     classify_sensor,
 )

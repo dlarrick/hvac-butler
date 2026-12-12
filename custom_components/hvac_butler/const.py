@@ -6,7 +6,25 @@ from datetime import timedelta
 from enum import StrEnum
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
+from homeassistant.components.climate import HVACMode
 from homeassistant.components.media_player import MediaPlayerState
+from homeassistant.components.weather.const import (
+    ATTR_CONDITION_CLEAR_NIGHT,
+    ATTR_CONDITION_CLOUDY,
+    ATTR_CONDITION_EXCEPTIONAL,
+    ATTR_CONDITION_FOG,
+    ATTR_CONDITION_HAIL,
+    ATTR_CONDITION_LIGHTNING,
+    ATTR_CONDITION_LIGHTNING_RAINY,
+    ATTR_CONDITION_PARTLYCLOUDY,
+    ATTR_CONDITION_POURING,
+    ATTR_CONDITION_RAINY,
+    ATTR_CONDITION_SNOWY,
+    ATTR_CONDITION_SNOWY_RAINY,
+    ATTR_CONDITION_SUNNY,
+    ATTR_CONDITION_WINDY,
+    ATTR_CONDITION_WINDY_VARIANT,
+)
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 
 DOMAIN = "hvac_butler"
@@ -17,7 +35,6 @@ CONF_AI_TASK_ENTITY = "ai_task_entity"
 CONF_WEATHER_ENTITY = "weather_entity"
 CONF_ALARM_ENTITY = "alarm_entity"
 CONF_CALENDARS = "calendars"
-CONF_HOUSE_NOTES = "house_notes"
 CONF_SPACES = "spaces"
 
 # Config keys — Guardrails
@@ -34,7 +51,6 @@ CONF_OCCUPIED_SCHEDULE = "occupied_schedule"
 CONF_UNOCCUPIED_SCHEDULE = "unoccupied_schedule"
 CONF_DEFAULT_MODE = "default_mode"
 CONF_PRESENCE_SENSORS = "presence_sensors"
-CONF_SPACE_NOTES = "space_notes"
 
 
 class SpaceDefaultMode(StrEnum):
@@ -104,7 +120,137 @@ class CalendarBoundaryPhase(StrEnum):
     DELETED = "deleted"
 
 
-# Canonical Home Assistant state groupings
+class PersonPresenceStatus(StrEnum):
+    """Expected person-level presence status on a calendar event."""
+
+    HOME = "home"
+    AWAY = "away"
+
+
+class ExternalEventState(StrEnum):
+    """Tracking state for an external calendar event occurrence."""
+
+    IMPORTED = "imported"
+    IGNORED = "ignored"
+    NEEDS_CLARIFICATION = "needs_clarification"
+
+
+class OccupancyState(StrEnum):
+    """Canonical 4-state occupancy signal delivered to the policy layer."""
+
+    UNOCCUPIED = "unoccupied"
+    SUSPECTED_OCCUPIED = "suspected_occupied"
+    OCCUPIED = "occupied"
+    SUSPECTED_UNOCCUPIED = "suspected_unoccupied"
+
+
+class SensorProfileKind(StrEnum):
+    """Hardware sensor archetypes with distinct timing and evidence semantics."""
+
+    OCCUPANCY_SLOW = "occupancy_slow"
+    MOTION_PIR = "motion_pir"
+    PRESENCE_MMWAVE = "presence_mmwave"
+    SUPPLEMENTAL = "supplemental"
+
+
+class NotebookScope(StrEnum):
+    """Built-in scopes for Butler's Notebook entries (space IDs are dynamic)."""
+
+    HOUSE = "house"
+    PLAYBOOK = "playbook"
+
+
+class BriefingEntityCategory(StrEnum):
+    """Entity categories exposed in Call Butler's live entity inventory."""
+
+    WEATHER = "weather"
+    ALARM = "alarm"
+    CALENDAR = "calendar"
+    CLIMATE = "climate"
+    PRESENCE = "presence"
+
+
+class ComfortBoostFeeling(StrEnum):
+    """Valid comfort_boost thermal feeling directions."""
+
+    TOO_COLD = "too_cold"
+    TOO_HOT = "too_hot"
+
+
+class ChatRole(StrEnum):
+    """Valid conversational roles for Call Butler briefing transcripts."""
+
+    USER = "user"
+    ASSISTANT = "assistant"
+
+
+class ForecastPeriod(StrEnum):
+    """Time-of-day buckets used to summarize hourly weather forecasts."""
+
+    OVERNIGHT = "overnight"
+    MORNING = "morning"
+    MIDDAY = "midday"
+    EVENING = "evening"
+
+
+class ForecastType(StrEnum):
+    """Home Assistant weather.get_forecasts request types."""
+
+    HOURLY = "hourly"
+    DAILY = "daily"
+
+
+class SpaceMenuAction(StrEnum):
+    """Action values used in the Options Flow spaces menu."""
+
+    ADD = "add"
+    BACK = "back"
+    EDIT_PREFIX = "edit_"
+
+
+# Canonical Home Assistant state & condition groupings
+DEFAULT_HVAC_MODES: tuple[str, ...] = (
+    HVACMode.HEAT_COOL,
+    HVACMode.HEAT,
+    HVACMode.COOL,
+    HVACMode.OFF,
+)
+VALID_HVAC_MODES: frozenset[str] = frozenset(DEFAULT_HVAC_MODES)
+
+HA_WEATHER_CONDITIONS: tuple[str, ...] = (
+    ATTR_CONDITION_CLEAR_NIGHT,
+    ATTR_CONDITION_CLOUDY,
+    ATTR_CONDITION_EXCEPTIONAL,
+    ATTR_CONDITION_FOG,
+    ATTR_CONDITION_HAIL,
+    ATTR_CONDITION_LIGHTNING,
+    ATTR_CONDITION_LIGHTNING_RAINY,
+    ATTR_CONDITION_PARTLYCLOUDY,
+    ATTR_CONDITION_POURING,
+    ATTR_CONDITION_RAINY,
+    ATTR_CONDITION_SNOWY,
+    ATTR_CONDITION_SNOWY_RAINY,
+    ATTR_CONDITION_SUNNY,
+    ATTR_CONDITION_WINDY,
+    ATTR_CONDITION_WINDY_VARIANT,
+)
+STORM_WEATHER_CONDITIONS: frozenset[str] = frozenset(
+    {
+        ATTR_CONDITION_SNOWY,
+        ATTR_CONDITION_SNOWY_RAINY,
+        ATTR_CONDITION_HAIL,
+        ATTR_CONDITION_LIGHTNING,
+        ATTR_CONDITION_LIGHTNING_RAINY,
+        ATTR_CONDITION_POURING,
+        ATTR_CONDITION_WINDY,
+        ATTR_CONDITION_WINDY_VARIANT,
+        ATTR_CONDITION_EXCEPTIONAL,
+    }
+)
+SEVERE_WINTRY_CONDITIONS: frozenset[str] = frozenset(
+    {ATTR_CONDITION_SNOWY, ATTR_CONDITION_SNOWY_RAINY, ATTR_CONDITION_EXCEPTIONAL}
+)
+
 AWAY_ALARM_STATES: frozenset[str] = frozenset(
     {
         AlarmControlPanelState.ARMED_AWAY,
