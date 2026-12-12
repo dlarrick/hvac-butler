@@ -49,6 +49,10 @@ export class ButlerBriefModal extends LitElement {
 
   private _sendSeq = 0;
   private _lastSentDraft = '';
+  private readonly _sessionId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `brief_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
   static styles = css`
     :host {
@@ -132,9 +136,14 @@ export class ButlerBriefModal extends LitElement {
       border-radius: 6px;
     }
 
-    .close-btn:hover {
+    .close-btn:hover:not(:disabled) {
       background: rgba(127, 127, 127, 0.18);
       color: var(--primary-text-color, #fff);
+    }
+
+    .close-btn:disabled {
+      opacity: 0.45;
+      cursor: default;
     }
 
     .messages {
@@ -412,7 +421,8 @@ export class ButlerBriefModal extends LitElement {
     try {
       const resp = await this.hass.callWS<BriefTurnResponse>({
         type: 'hvac_butler/brief',
-        messages: nextMessages
+        messages: nextMessages,
+        session_id: this._sessionId
       });
       if (seq !== this._sendSeq) {
         // User pressed Escape to cancel this in-flight turn
@@ -466,9 +476,14 @@ export class ButlerBriefModal extends LitElement {
 
     // If the user typed a new message right before hitting Done, clear stale actions
     // so the backend runs a fresh finalize pass incorporating that last message.
-    const actionsToSend = pendingText ? [] : this._pendingActions;
-    const noteActionsToSend = pendingText ? [] : this._pendingNoteActions;
-    const resolutionsToSend = pendingText ? [] : this._pendingQuestionResolutions;
+    if (pendingText) {
+      this._pendingActions = [];
+      this._pendingNoteActions = [];
+      this._pendingQuestionResolutions = [];
+    }
+    const actionsToSend = this._pendingActions;
+    const noteActionsToSend = this._pendingNoteActions;
+    const resolutionsToSend = this._pendingQuestionResolutions;
 
     this._messages = finalMessages;
     this._draft = '';
@@ -481,7 +496,8 @@ export class ButlerBriefModal extends LitElement {
         messages: finalMessages,
         calendar_actions: actionsToSend,
         note_actions: noteActionsToSend,
-        question_resolutions: resolutionsToSend
+        question_resolutions: resolutionsToSend,
+        session_id: this._sessionId
       });
       this.dispatchEvent(
         new CustomEvent('brief-committed', {
@@ -524,9 +540,10 @@ export class ButlerBriefModal extends LitElement {
           </div>
           <button
             class="close-btn"
-            aria-label="Close"
-            ?disabled=${this._committing}
-            @click=${this._cancel}
+            aria-label="Save and close"
+            title="Save and close"
+            ?disabled=${busy}
+            @click=${() => void this._done()}
           >
             &times;
           </button>

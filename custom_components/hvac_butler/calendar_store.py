@@ -838,6 +838,11 @@ class ButlerCalendarStore:
             description = str(raw.get("description", "")).strip()
             raw_start = raw.get("start")
             if not summary or not raw_start:
+                _LOGGER.warning(
+                    "Skipping calendar %s action missing summary or start: %r",
+                    action,
+                    raw,
+                )
                 continue
             try:
                 start_iso, end_iso, all_day = _normalize_event_times(

@@ -1,8 +1,13 @@
 export interface HomeAssistantConnection {
-  subscribeEvents<T = unknown>(
+  subscribeMessage?<T = unknown>(
+    callback: (msg: T) => void,
+    subscribeMessage: Record<string, unknown>,
+    options?: { resubscribe?: boolean }
+  ): Promise<() => void | Promise<void>>;
+  subscribeEvents?<T = unknown>(
     callback: (ev: T) => void,
     eventType?: string
-  ): Promise<() => void>;
+  ): Promise<() => void | Promise<void>>;
   addEventListener?(event: string, callback: () => void): void;
   removeEventListener?(event: string, callback: () => void): void;
 }

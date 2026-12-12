@@ -16,7 +16,6 @@ import { BUTLER_HEAD_DATA_URI } from './assets/butler-head';
 import { ALL_SPACES_ID } from './utils/timeline';
 
 const STORAGE_KEY_SELECTED_SPACE = 'hvac_butler_card_selected_space';
-const BUTLER_UPDATED_EVENT = 'hvac_butler_updated';
 const STARTUP_RETRY_DELAYS_MS = [2000, 3000, 5000, 8000, 10000];
 
 @customElement('hvac-butler-card')
@@ -41,8 +40,10 @@ export class HvacButlerCard extends LitElement {
   private _lastWatchedFingerprint = '';
   private _fetching = false;
   private _pendingRefetch = false;
-  private _unsubUpdatedEvent: (() => void) | null = null;
+  private _unsubUpdatedEvent: (() => void | Promise<void>) | null = null;
   private _subscribing = false;
+  private _subscribeFailed = false;
+  private _subscribeSeq = 0;
   private _boundConnection: HomeAssistantConnection | null = null;
   private _retryAttempt = 0;
   private _retryTimer: number | null = null;
@@ -335,10 +336,8 @@ export class HvacButlerCard extends LitElement {
     super.disconnectedCallback();
     this._clearRetryTimer();
     this._unbindConnectionListener();
-    if (this._unsubUpdatedEvent) {
-      this._unsubUpdatedEvent();
-      this._unsubUpdatedEvent = null;
-    }
+    this._unsubscribeUpdated();
+    this._subscribeFailed = false;
   }
 
   protected updated(changedProps: Map<string, unknown>): void {
@@ -355,23 +354,33 @@ export class HvacButlerCard extends LitElement {
 
   private _handleConnectionReady = (): void => {
     this._retryAttempt = 0;
+    this._subscribeFailed = false;
     this._clearRetryTimer();
-    if (this._unsubUpdatedEvent) {
-      try {
-        this._unsubUpdatedEvent();
-      } catch {
-        // ignore stale unsubscribe errors across reconnects
-      }
-      this._unsubUpdatedEvent = null;
-    }
+    this._unsubscribeUpdated();
     void this._ensureSubscribed();
     void this._fetchJournal();
   };
+
+  private _unsubscribeUpdated(): void {
+    this._subscribeSeq += 1;
+    const unsub = this._unsubUpdatedEvent;
+    this._unsubUpdatedEvent = null;
+    if (unsub) {
+      try {
+        void Promise.resolve(unsub()).catch(() => {
+          // ignore stale unsubscribe errors across reconnects
+        });
+      } catch {
+        // ignore synchronous unsubscribe errors across reconnects
+      }
+    }
+  }
 
   private _bindConnectionListener(): void {
     const conn = this.hass?.connection ?? null;
     if (conn === this._boundConnection) return;
     this._unbindConnectionListener();
+    this._subscribeFailed = false;
     if (conn?.addEventListener) {
       conn.addEventListener('ready', this._handleConnectionReady);
       this._boundConnection = conn;
@@ -409,24 +418,41 @@ export class HvacButlerCard extends LitElement {
     if (
       this._unsubUpdatedEvent ||
       this._subscribing ||
-      !this.hass?.connection?.subscribeEvents
+      this._subscribeFailed ||
+      !this.hass?.connection?.subscribeMessage
     ) {
       return;
     }
+    const seq = ++this._subscribeSeq;
     this._subscribing = true;
     try {
-      const unsub = await this.hass.connection.subscribeEvents(() => {
-        void this._fetchJournal();
-      }, BUTLER_UPDATED_EVENT);
-      if (!this.isConnected) {
-        unsub();
+      const unsub = await this.hass.connection.subscribeMessage(
+        () => {
+          void this._fetchJournal();
+        },
+        { type: 'hvac_butler/subscribe' },
+        { resubscribe: false }
+      );
+      if (!this.isConnected || seq !== this._subscribeSeq) {
+        try {
+          void Promise.resolve(unsub()).catch(() => {
+            // ignore teardown errors for superseded/disconnected subscriptions
+          });
+        } catch {
+          // ignore synchronous teardown errors
+        }
       } else {
         this._unsubUpdatedEvent = unsub;
       }
     } catch {
-      // Fall back to entity state fingerprint watching
+      if (seq === this._subscribeSeq) {
+        // Avoid retry-spam on every hass state update; reset on reconnect or successful fetch
+        this._subscribeFailed = true;
+      }
     } finally {
-      this._subscribing = false;
+      if (seq === this._subscribeSeq) {
+        this._subscribing = false;
+      }
     }
   }
 
@@ -477,6 +503,10 @@ export class HvacButlerCard extends LitElement {
       this._pendingQuestions = resp.pending_questions || [];
       this._error = null;
       this._runningPlan = this._status === 'planning' || this._status === 'revising';
+      if (!this._unsubUpdatedEvent) {
+        this._subscribeFailed = false;
+        void this._ensureSubscribed();
+      }
       this._maybeAutoOpenQuestionsFromUrl();
 
       // Resolve selected space: explicit config > saved preference > All spaces

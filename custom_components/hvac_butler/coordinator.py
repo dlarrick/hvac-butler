@@ -56,6 +56,7 @@ from .const import (
     DEFAULT_MIN_COOL_TEMP,
     DEFAULT_MIN_HEAT_TEMP,
     DOMAIN,
+    EVENT_BUTLER_UPDATED,
     EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES,
     EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS,
@@ -69,6 +70,7 @@ from .const import (
     NIGHTLY_PLAN_MINUTE,
     PLAN_MAX_AGE,
     BriefingEntityCategory,
+    BriefingSessionStatus,
     ButlerStatus,
     CalendarBoundaryPhase,
     ChatRole,
@@ -317,7 +319,7 @@ class HvacButlerCoordinator:
         for cb in list(self._entity_listeners):
             cb()
         self.hass.bus.async_fire(
-            "hvac_butler_updated",
+            EVENT_BUTLER_UPDATED,
             {
                 "status": self.status,
                 "last_nightly_run": self.last_nightly_run,
@@ -725,6 +727,8 @@ class HvacButlerCoordinator:
         messages: list[dict[str, str]],
         *,
         finalize: bool = False,
+        user_name: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Run one conversational briefing turn via ai_task.generate_data."""
         now_local = dt_util.now()
@@ -775,6 +779,26 @@ class HvacButlerCoordinator:
         question_resolutions = parsed.get("question_resolutions")
         if not isinstance(question_resolutions, list):
             question_resolutions = []
+        if not finalize:
+            transcript = [
+                *messages,
+                {"role": ChatRole.ASSISTANT.value, "content": reply},
+            ]
+            await self.journal.async_record_briefing(
+                {
+                    "session_id": session_id,
+                    "timestamp": now_local.isoformat(),
+                    "status": BriefingSessionStatus.OPEN.value,
+                    "user": user_name,
+                    "messages": transcript,
+                    "ready_to_commit": ready,
+                    "proposed": {
+                        "calendar_actions": actions,
+                        "note_actions": note_actions,
+                        "question_resolutions": question_resolutions,
+                    },
+                }
+            )
         return {
             "reply": reply,
             "ready_to_commit": ready,
@@ -789,19 +813,29 @@ class HvacButlerCoordinator:
         proposed_actions: list[dict[str, Any]] | None = None,
         proposed_note_actions: list[dict[str, Any]] | None = None,
         proposed_question_resolutions: list[dict[str, Any]] | None = None,
+        *,
+        user_name: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Finalize and commit calendar, standing notebook & question resolution actions."""
         actions = list(proposed_actions or [])
         note_actions = list(proposed_note_actions or [])
         q_resolutions = list(proposed_question_resolutions or [])
         summary_reply = ""
+        finalize_ran = False
         has_user_msg = any(
             str(m.get("role", "")).lower() == ChatRole.USER
             and str(m.get("content", "")).strip()
             for m in messages
         )
         if not actions and not note_actions and not q_resolutions and has_user_msg:
-            final_res = await self.async_brief_butler(messages, finalize=True)
+            finalize_ran = True
+            final_res = await self.async_brief_butler(
+                messages,
+                finalize=True,
+                user_name=user_name,
+                session_id=session_id,
+            )
             actions = list(final_res.get("calendar_actions") or [])
             note_actions = list(final_res.get("note_actions") or [])
             q_resolutions = list(final_res.get("question_resolutions") or [])
@@ -912,6 +946,43 @@ class HvacButlerCoordinator:
                 affected_notes=affected_notes,
             )
             self._spawn_task(self.async_replan_and_reconcile(trigger_event=trigger))
+
+        await self.journal.async_record_briefing(
+            {
+                "session_id": session_id,
+                "timestamp": now_local.isoformat(),
+                "status": BriefingSessionStatus.COMMITTED.value,
+                "user": user_name,
+                "messages": list(messages),
+                "finalize_ran": finalize_ran,
+                "summary_reply": summary_reply,
+                "proposed": {
+                    "calendar_actions": actions,
+                    "note_actions": note_actions,
+                    "question_resolutions": q_resolutions,
+                },
+                "committed": {
+                    "calendar": counts,
+                    "notes": note_counts,
+                    "questions_resolved": resolved_questions,
+                    "triggered_reeval": triggered_reeval,
+                },
+                "affected_events": [ev.to_prompt_dict() for ev in affected],
+                "affected_notes": [n.to_prompt_dict() for n in affected_notes],
+            }
+        )
+        _LOGGER.info(
+            "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, questions_resolved=%d, triggered_reeval=%s",
+            user_name or "unknown",
+            counts["added"],
+            counts["updated"],
+            counts["deleted"],
+            note_counts["added"],
+            note_counts["updated"],
+            note_counts["deleted"],
+            resolved_questions,
+            triggered_reeval,
+        )
 
         return {
             "committed": counts,

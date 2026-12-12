@@ -29,6 +29,7 @@ from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 
 DOMAIN = "hvac_butler"
 DEFAULT_NAME = "HVAC Butler"
+EVENT_BUTLER_UPDATED = f"{DOMAIN}_updated"
 
 # Config keys — Global
 CONF_AI_TASK_ENTITY = "ai_task_entity"
@@ -182,6 +183,13 @@ class ChatRole(StrEnum):
 
     USER = "user"
     ASSISTANT = "assistant"
+
+
+class BriefingSessionStatus(StrEnum):
+    """Lifecycle status of a recorded Call Butler conversation."""
+
+    OPEN = "open"
+    COMMITTED = "committed"
 
 
 class ForecastPeriod(StrEnum):

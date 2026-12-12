@@ -78,4 +78,5 @@ async def async_get_config_entry_diagnostics(
         "records": [asdict(r) for r in coordinator.external_calendars.records.values()],
     }
     payload["recent_journal"] = recent_entries
+    payload["recent_briefings"] = coordinator.journal.get_briefings(limit=25)
     return payload

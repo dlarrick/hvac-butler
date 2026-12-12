@@ -6,10 +6,10 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DOMAIN, ButlerStatus, ChatRole
+from .const import DOMAIN, EVENT_BUTLER_UPDATED, ButlerStatus, ChatRole
 from .coordinator import HvacButlerCoordinator
 
 _WS_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}.websocket_registered")
@@ -144,6 +144,30 @@ def ws_run_intraday(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): f"{DOMAIN}/subscribe",
+    }
+)
+@callback
+def ws_subscribe(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Subscribe any authenticated user (admin or non-admin) to Butler state updates."""
+    msg_id = msg["id"]
+
+    @callback
+    def _on_event(event: Event) -> None:
+        connection.send_message(websocket_api.event_message(msg_id, dict(event.data)))
+
+    connection.subscriptions[msg_id] = hass.bus.async_listen(
+        EVENT_BUTLER_UPDATED, _on_event
+    )
+    connection.send_result(msg_id)
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): f"{DOMAIN}/brief",
         vol.Required("messages"): [
             vol.Schema(
@@ -153,6 +177,7 @@ def ws_run_intraday(
                 }
             )
         ],
+        vol.Optional("session_id"): str,
     }
 )
 @websocket_api.async_response
@@ -169,8 +194,13 @@ async def ws_brief_butler(
         )
         return
 
+    user_name = connection.user.name if connection.user is not None else None
     try:
-        result = await coordinator.async_brief_butler(msg["messages"])
+        result = await coordinator.async_brief_butler(
+            msg["messages"],
+            user_name=user_name,
+            session_id=msg.get("session_id"),
+        )
     except Exception as err:
         connection.send_error(msg["id"], "brief_failed", str(err).splitlines()[0][:240])
         return
@@ -192,6 +222,7 @@ async def ws_brief_butler(
         vol.Optional("calendar_actions", default=[]): list,
         vol.Optional("note_actions", default=[]): list,
         vol.Optional("question_resolutions", default=[]): list,
+        vol.Optional("session_id"): str,
     }
 )
 @websocket_api.async_response
@@ -208,12 +239,15 @@ async def ws_brief_commit(
         )
         return
 
+    user_name = connection.user.name if connection.user is not None else None
     try:
         result = await coordinator.async_commit_briefing(
             msg["messages"],
             proposed_actions=msg.get("calendar_actions") or [],
             proposed_note_actions=msg.get("note_actions") or [],
             proposed_question_resolutions=msg.get("question_resolutions") or [],
+            user_name=user_name,
+            session_id=msg.get("session_id"),
         )
     except Exception as err:
         connection.send_error(
@@ -230,6 +264,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     if hass.data.get(_WS_REGISTERED):
         return
     websocket_api.async_register_command(hass, ws_get_journal)
+    websocket_api.async_register_command(hass, ws_subscribe)
     websocket_api.async_register_command(hass, ws_run_plan)
     websocket_api.async_register_command(hass, ws_run_intraday)
     websocket_api.async_register_command(hass, ws_brief_butler)
