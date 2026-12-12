@@ -300,3 +300,114 @@ async def test_journal_days_window_and_latest_plan(hass: HomeAssistant) -> None:
     latest_plan = journal.get_latest_plan(space_id="first_floor")
     assert latest_plan is not None
     assert latest_plan["spaces"]["first_floor"]["summary"] == "3d ago plan"
+
+
+@pytest.mark.asyncio
+async def test_ws_subscribe_allows_non_admin_and_pushes_updates(
+    hass: HomeAssistant,
+) -> None:
+    """hvac_butler/subscribe lets non-admin users receive live updates across reloads and unsubscribes cleanly."""
+    from homeassistant.const import CONF_NAME
+
+    from custom_components.hvac_butler.const import ButlerStatus
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+    from custom_components.hvac_butler.websocket_api import ws_subscribe
+
+    coordinator = HvacButlerCoordinator(hass, "ws_sub_test", {CONF_NAME: "HVAC Butler"})
+    hass.data.setdefault(DOMAIN, {})["ws_sub_test"] = coordinator
+
+    conn = MagicMock()
+    conn.user = MagicMock(name="Lis", is_admin=False)
+    conn.subscriptions = {}
+
+    ws_subscribe(hass, conn, {"id": 42, "type": f"{DOMAIN}/subscribe"})
+    conn.send_result.assert_called_once_with(42)
+    assert 42 in conn.subscriptions
+
+    coordinator.status = ButlerStatus.PLANNING
+    coordinator._notify_entities()
+    await hass.async_block_till_done()
+    assert conn.send_message.call_count == 1
+    sent_payload = conn.send_message.call_args[0][0]
+    assert sent_payload["id"] == 42
+    assert sent_payload["type"] == "event"
+    assert sent_payload["event"]["status"] == ButlerStatus.PLANNING
+
+    # Subscription survives a coordinator reload (new coordinator instance)
+    reloaded = HvacButlerCoordinator(hass, "ws_sub_test", {CONF_NAME: "HVAC Butler"})
+    hass.data[DOMAIN]["ws_sub_test"] = reloaded
+    reloaded.status = ButlerStatus.OK
+    reloaded._notify_entities()
+    await hass.async_block_till_done()
+    assert conn.send_message.call_count == 2
+    assert conn.send_message.call_args[0][0]["event"]["status"] == ButlerStatus.OK
+
+    # Unsubscribing stops further event pushes
+    conn.subscriptions[42]()
+    reloaded.status = ButlerStatus.REVISING
+    reloaded._notify_entities()
+    await hass.async_block_till_done()
+    assert conn.send_message.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_journal_briefings_upsert_persistence_and_retention(
+    hass: HomeAssistant,
+) -> None:
+    """Briefing conversation records upsert by session_id, persist across reloads, and prune expired records."""
+    from custom_components.hvac_butler.const import BriefingSessionStatus
+
+    journal = HvacButlerJournal(hass, max_briefings=5, retention_days=7)
+    await journal.async_load()
+
+    now = dt_util.now()
+    # Expired briefing is pruned
+    await journal.async_record_briefing(
+        {
+            "session_id": "old_sess",
+            "timestamp": (now - timedelta(days=9)).isoformat(),
+            "status": BriefingSessionStatus.COMMITTED.value,
+            "user": "Lis",
+            "messages": [{"role": "user", "content": "Old chat"}],
+        }
+    )
+    assert journal.get_briefings() == []
+
+    # Open session then committed update with same session_id upserts in place
+    await journal.async_record_briefing(
+        {
+            "session_id": "sess_1",
+            "timestamp": (now - timedelta(minutes=2)).isoformat(),
+            "status": BriefingSessionStatus.OPEN.value,
+            "user": "Lis",
+            "messages": [
+                {"role": "user", "content": "Loft occupied until 2:30pm"},
+                {"role": "assistant", "content": "Got it."},
+            ],
+        }
+    )
+    assert len(journal.get_briefings()) == 1
+    assert journal.get_briefings()[0]["status"] == BriefingSessionStatus.OPEN.value
+
+    await journal.async_record_briefing(
+        {
+            "session_id": "sess_1",
+            "timestamp": now.isoformat(),
+            "status": BriefingSessionStatus.COMMITTED.value,
+            "user": "Lis",
+            "messages": [
+                {"role": "user", "content": "Loft occupied until 2:30pm"},
+                {"role": "assistant", "content": "Got it."},
+            ],
+            "committed": {"calendar": {"added": 1, "updated": 0, "deleted": 0}},
+        }
+    )
+    assert len(journal.get_briefings()) == 1
+    assert journal.get_briefings()[0]["status"] == BriefingSessionStatus.COMMITTED.value
+
+    # Reload from HA storage preserves briefings
+    reloaded = HvacButlerJournal(hass, max_briefings=5, retention_days=7)
+    await reloaded.async_load()
+    assert len(reloaded.get_briefings()) == 1
+    assert reloaded.get_briefings()[0]["user"] == "Lis"
+    assert reloaded.get_briefings()[0]["committed"]["calendar"]["added"] == 1

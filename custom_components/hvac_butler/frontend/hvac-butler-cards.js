@@ -1861,6 +1861,7 @@ let ButlerBriefModal = class extends i {
     this._error = null;
     this._sendSeq = 0;
     this._lastSentDraft = "";
+    this._sessionId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `brief_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     this._handleKeydown = (e2) => {
       if (e2.key !== "Escape" || this._committing) {
         return;
@@ -1952,7 +1953,8 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
     try {
       const resp = await this.hass.callWS({
         type: "hvac_butler/brief",
-        messages: nextMessages
+        messages: nextMessages,
+        session_id: this._sessionId
       });
       if (seq !== this._sendSeq) {
         return;
@@ -1991,9 +1993,14 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
       this._cancel();
       return;
     }
-    const actionsToSend = pendingText ? [] : this._pendingActions;
-    const noteActionsToSend = pendingText ? [] : this._pendingNoteActions;
-    const resolutionsToSend = pendingText ? [] : this._pendingQuestionResolutions;
+    if (pendingText) {
+      this._pendingActions = [];
+      this._pendingNoteActions = [];
+      this._pendingQuestionResolutions = [];
+    }
+    const actionsToSend = this._pendingActions;
+    const noteActionsToSend = this._pendingNoteActions;
+    const resolutionsToSend = this._pendingQuestionResolutions;
     this._messages = finalMessages;
     this._draft = "";
     this._error = null;
@@ -2004,7 +2011,8 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         messages: finalMessages,
         calendar_actions: actionsToSend,
         note_actions: noteActionsToSend,
-        question_resolutions: resolutionsToSend
+        question_resolutions: resolutionsToSend,
+        session_id: this._sessionId
       });
       this.dispatchEvent(
         new CustomEvent("brief-committed", {
@@ -2041,9 +2049,10 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
           </div>
           <button
             class="close-btn"
-            aria-label="Close"
-            ?disabled=${this._committing}
-            @click=${this._cancel}
+            aria-label="Save and close"
+            title="Save and close"
+            ?disabled=${busy}
+            @click=${() => void this._done()}
           >
             &times;
           </button>
@@ -2195,9 +2204,14 @@ ButlerBriefModal.styles = i$3`
       border-radius: 6px;
     }
 
-    .close-btn:hover {
+    .close-btn:hover:not(:disabled) {
       background: rgba(127, 127, 127, 0.18);
       color: var(--primary-text-color, #fff);
+    }
+
+    .close-btn:disabled {
+      opacity: 0.45;
+      cursor: default;
     }
 
     .messages {
@@ -2411,7 +2425,6 @@ var __decorateClass = (decorators, target, key, kind) => {
   return result;
 };
 const STORAGE_KEY_SELECTED_SPACE = "hvac_butler_card_selected_space";
-const BUTLER_UPDATED_EVENT = "hvac_butler_updated";
 const STARTUP_RETRY_DELAYS_MS = [2e3, 3e3, 5e3, 8e3, 1e4];
 let HvacButlerCard = class extends i {
   constructor() {
@@ -2435,19 +2448,16 @@ let HvacButlerCard = class extends i {
     this._pendingRefetch = false;
     this._unsubUpdatedEvent = null;
     this._subscribing = false;
+    this._subscribeFailed = false;
+    this._subscribeSeq = 0;
     this._boundConnection = null;
     this._retryAttempt = 0;
     this._retryTimer = null;
     this._handleConnectionReady = () => {
       this._retryAttempt = 0;
+      this._subscribeFailed = false;
       this._clearRetryTimer();
-      if (this._unsubUpdatedEvent) {
-        try {
-          this._unsubUpdatedEvent();
-        } catch {
-        }
-        this._unsubUpdatedEvent = null;
-      }
+      this._unsubscribeUpdated();
       void this._ensureSubscribed();
       void this._fetchJournal();
     };
@@ -2480,10 +2490,8 @@ let HvacButlerCard = class extends i {
     super.disconnectedCallback();
     this._clearRetryTimer();
     this._unbindConnectionListener();
-    if (this._unsubUpdatedEvent) {
-      this._unsubUpdatedEvent();
-      this._unsubUpdatedEvent = null;
-    }
+    this._unsubscribeUpdated();
+    this._subscribeFailed = false;
   }
   updated(changedProps) {
     if (changedProps.has("hass") && this.hass) {
@@ -2496,11 +2504,24 @@ let HvacButlerCard = class extends i {
       }
     }
   }
+  _unsubscribeUpdated() {
+    this._subscribeSeq += 1;
+    const unsub = this._unsubUpdatedEvent;
+    this._unsubUpdatedEvent = null;
+    if (unsub) {
+      try {
+        void Promise.resolve(unsub()).catch(() => {
+        });
+      } catch {
+      }
+    }
+  }
   _bindConnectionListener() {
     var _a2;
     const conn = ((_a2 = this.hass) == null ? void 0 : _a2.connection) ?? null;
     if (conn === this._boundConnection) return;
     this._unbindConnectionListener();
+    this._subscribeFailed = false;
     if (conn == null ? void 0 : conn.addEventListener) {
       conn.addEventListener("ready", this._handleConnectionReady);
       this._boundConnection = conn;
@@ -2528,22 +2549,36 @@ let HvacButlerCard = class extends i {
   }
   async _ensureSubscribed() {
     var _a2, _b;
-    if (this._unsubUpdatedEvent || this._subscribing || !((_b = (_a2 = this.hass) == null ? void 0 : _a2.connection) == null ? void 0 : _b.subscribeEvents)) {
+    if (this._unsubUpdatedEvent || this._subscribing || this._subscribeFailed || !((_b = (_a2 = this.hass) == null ? void 0 : _a2.connection) == null ? void 0 : _b.subscribeMessage)) {
       return;
     }
+    const seq = ++this._subscribeSeq;
     this._subscribing = true;
     try {
-      const unsub = await this.hass.connection.subscribeEvents(() => {
-        void this._fetchJournal();
-      }, BUTLER_UPDATED_EVENT);
-      if (!this.isConnected) {
-        unsub();
+      const unsub = await this.hass.connection.subscribeMessage(
+        () => {
+          void this._fetchJournal();
+        },
+        { type: "hvac_butler/subscribe" },
+        { resubscribe: false }
+      );
+      if (!this.isConnected || seq !== this._subscribeSeq) {
+        try {
+          void Promise.resolve(unsub()).catch(() => {
+          });
+        } catch {
+        }
       } else {
         this._unsubUpdatedEvent = unsub;
       }
     } catch {
+      if (seq === this._subscribeSeq) {
+        this._subscribeFailed = true;
+      }
     } finally {
-      this._subscribing = false;
+      if (seq === this._subscribeSeq) {
+        this._subscribing = false;
+      }
     }
   }
   _computeWatchedFingerprint() {
@@ -2590,6 +2625,10 @@ let HvacButlerCard = class extends i {
       this._pendingQuestions = resp.pending_questions || [];
       this._error = null;
       this._runningPlan = this._status === "planning" || this._status === "revising";
+      if (!this._unsubUpdatedEvent) {
+        this._subscribeFailed = false;
+        void this._ensureSubscribed();
+      }
       this._maybeAutoOpenQuestionsFromUrl();
       const validIds = /* @__PURE__ */ new Set([
         ALL_SPACES_ID,

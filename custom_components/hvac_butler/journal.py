@@ -19,26 +19,30 @@ JOURNAL_STORAGE_VERSION = 1
 JOURNAL_STORAGE_KEY = f"{DOMAIN}.journal"
 JOURNAL_EVENT_SCHEMA_VERSION = 1
 JOURNAL_MAX_ENTRIES = 500
+JOURNAL_MAX_BRIEFINGS = 50
 JOURNAL_RETENTION_DAYS = 7
 
 
 class HvacButlerJournal:
-    """Rolling persisted log of Butler nightly plans and intraday evaluations."""
+    """Rolling persisted log of Butler nightly plans, intraday evaluations, and Call Butler briefings."""
 
     def __init__(
         self,
         hass: HomeAssistant,
         *,
         max_entries: int = JOURNAL_MAX_ENTRIES,
+        max_briefings: int = JOURNAL_MAX_BRIEFINGS,
         retention_days: int = JOURNAL_RETENTION_DAYS,
     ) -> None:
         self._hass = hass
         self._max_entries = max_entries
+        self._max_briefings = max_briefings
         self._retention_days = retention_days
         self._store: Store[dict[str, Any]] = Store(
             hass, JOURNAL_STORAGE_VERSION, JOURNAL_STORAGE_KEY
         )
         self._entries: list[dict[str, Any]] = []
+        self._briefings: list[dict[str, Any]] = []
         self._loaded = False
 
     @property
@@ -46,8 +50,13 @@ class HvacButlerJournal:
         """Return all currently retained journal entries (newest first)."""
         return list(self._entries)
 
+    @property
+    def briefings(self) -> list[dict[str, Any]]:
+        """Return all currently retained Call Butler briefing logs (newest first)."""
+        return list(self._briefings)
+
     async def async_load(self) -> None:
-        """Load persisted journal entries from HA storage and prune expired ones."""
+        """Load persisted journal entries and briefing logs from HA storage."""
         if self._loaded:
             return
         try:
@@ -56,18 +65,32 @@ class HvacButlerJournal:
             _LOGGER.warning("Failed to load HVAC Butler journal: %s", err)
             data = None
 
-        if isinstance(data, dict) and isinstance(data.get("entries"), list):
-            self._entries = [e for e in data["entries"] if isinstance(e, dict)]
+        if isinstance(data, dict):
+            raw_entries = data.get("entries")
+            raw_briefings = data.get("briefings")
+            self._entries = (
+                [e for e in raw_entries if isinstance(e, dict)]
+                if isinstance(raw_entries, list)
+                else []
+            )
+            self._briefings = (
+                [b for b in raw_briefings if isinstance(b, dict)]
+                if isinstance(raw_briefings, list)
+                else []
+            )
             self._prune()
         else:
             self._entries = []
+            self._briefings = []
         self._loaded = True
 
-    def _prune(self) -> None:
-        """Drop entries older than retention_days and cap total count."""
+    def _prune_list(
+        self, items: list[dict[str, Any]], max_count: int
+    ) -> list[dict[str, Any]]:
+        """Drop records older than retention_days and cap total count."""
         cutoff_utc = datetime.now(UTC) - timedelta(days=self._retention_days)
         kept: list[dict[str, Any]] = []
-        for entry in self._entries:
+        for entry in items:
             ts_raw = entry.get("timestamp")
             if isinstance(ts_raw, str):
                 parsed = dt_util.parse_datetime(ts_raw)
@@ -77,7 +100,23 @@ class HvacButlerJournal:
                     if dt_util.as_utc(parsed) < cutoff_utc:
                         continue
             kept.append(entry)
-        self._entries = kept[: self._max_entries]
+        return kept[:max_count]
+
+    def _prune(self) -> None:
+        """Drop entries and briefings older than retention_days and enforce caps."""
+        self._entries = self._prune_list(self._entries, self._max_entries)
+        self._briefings = self._prune_list(self._briefings, self._max_briefings)
+
+    async def _async_save(self) -> None:
+        try:
+            await self._store.async_save(
+                {
+                    "entries": list(self._entries),
+                    "briefings": list(self._briefings),
+                }
+            )
+        except Exception as err:  # pragma: no cover - defensive storage guard
+            _LOGGER.warning("Failed to save HVAC Butler journal: %s", err)
 
     async def async_append(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Append a versioned event record (newest first), prune, and persist."""
@@ -97,11 +136,42 @@ class HvacButlerJournal:
         }
         self._entries.insert(0, record)
         self._prune()
-        try:
-            await self._store.async_save({"entries": self._entries})
-        except Exception as err:  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to save HVAC Butler journal: %s", err)
+        await self._async_save()
         return record
+
+    async def async_record_briefing(self, briefing: dict[str, Any]) -> dict[str, Any]:
+        """Record or update a Call Butler conversation session (newest first) and persist."""
+        if not self._loaded:
+            await self.async_load()
+
+        now_iso = dt_util.now().isoformat()
+        session_id = (
+            str(briefing.get("session_id") or "").strip() or uuid.uuid4().hex[:12]
+        )
+        record: dict[str, Any] = {
+            "session_id": session_id,
+            "timestamp": briefing.get("timestamp") or now_iso,
+            **{
+                k: v
+                for k, v in briefing.items()
+                if k not in ("session_id", "timestamp")
+            },
+        }
+        self._briefings = [
+            b for b in self._briefings if b.get("session_id") != session_id
+        ]
+        self._briefings.insert(0, record)
+        self._prune()
+        await self._async_save()
+        return record
+
+    def get_briefings(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Return newest-first retained Call Butler conversation records."""
+        self._prune()
+        if limit is not None:
+            clamped = max(1, min(int(limit), self._max_briefings))
+            return list(self._briefings[:clamped])
+        return list(self._briefings[: self._max_briefings])
 
     def get_entries(
         self,

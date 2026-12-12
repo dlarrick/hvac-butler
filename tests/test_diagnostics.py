@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
@@ -80,6 +82,28 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
             "raw_response": {"should_be_stripped": True},
         }
     )
+    now = dt_util.now()
+    event_start = (now + timedelta(days=3)).isoformat()
+    event_end = (now + timedelta(days=3, hours=2)).isoformat()
+    await coordinator.async_commit_briefing(
+        messages=[
+            {"role": "user", "content": "Loft occupied in 3 days for 2 hours"},
+            {"role": "assistant", "content": "Noted."},
+        ],
+        proposed_actions=[
+            {
+                "action": "add",
+                "summary": "Loft Occupied",
+                "description": "Occupied comfort",
+                "start": event_start,
+                "end": event_end,
+                "all_day": False,
+                "spaces": {"first_floor": "Occupied"},
+            }
+        ],
+        user_name="Lis",
+        session_id="diag_sess_1",
+    )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
@@ -97,6 +121,12 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
     )
     assert len(diag["recent_journal"]) == 1
     assert "raw_response" not in diag["recent_journal"][0]
+    assert len(diag["recent_briefings"]) == 1
+    assert diag["recent_briefings"][0]["user"] == "Lis"
+    assert diag["recent_briefings"][0]["session_id"] == "diag_sess_1"
+    assert diag["recent_briefings"][0]["committed"]["calendar"]["added"] == 1
+    assert len(diag["recent_briefings"][0]["affected_events"]) == 1
     assert "notebook" in diag
     assert "calendar_events" in diag
     assert "external_calendars" in diag
+    await coordinator.async_unload()
