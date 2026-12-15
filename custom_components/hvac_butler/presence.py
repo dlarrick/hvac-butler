@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
-from homeassistant.const import STATE_UNKNOWN, Platform
+from homeassistant.const import STATE_UNKNOWN
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import async_call_later
 
@@ -30,12 +30,9 @@ from .const import (
     MODE_OCCUPIED,
     PRESENCE_OFF_DEBOUNCE_MINUTES,
     PRESENCE_ON_DEBOUNCE_MINUTES,
+    SUPPLEMENTAL_PRESENCE_DOMAINS,
     OccupancyState,
     SensorProfileKind,
-)
-
-_SUPPLEMENTAL_DOMAINS = frozenset(
-    {Platform.LIGHT, Platform.SWITCH, Platform.MEDIA_PLAYER}
 )
 
 
@@ -115,7 +112,7 @@ def classify_sensor(
             pass
 
     domain = entity_id.split(".", 1)[0].lower() if "." in entity_id else ""
-    if domain in _SUPPLEMENTAL_DOMAINS:
+    if domain in SUPPLEMENTAL_PRESENCE_DOMAINS:
         return SENSOR_PROFILES[SensorProfileKind.SUPPLEMENTAL]
 
     dev_class = (

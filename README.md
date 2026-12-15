@@ -101,8 +101,8 @@ HVAC Butler works standalone with any Home Assistant climate entity, and pairs s
 
 ## Planned Enhancements
 
-- **Deterministic Non-AI Heuristic Fallback:** Graceful local degradation during extended cloud LLM outages or rate limits.
-- **Proactive External Calendar Clarification:** Scan household `calendar.*` entities and ask concise clarifying questions when an event is ambiguous (*"Maui trip — housesitter? Dogs home or boarded?"* or *"Wednesday Sync — Zoom from Home Office, or away?"*), saving answers as reusable rules.
-- **Transparent Habit & Proximity Learning:** Show learned occupancy routines and override patterns as plain-English, editable notes alongside your schedule, and anticipate arrivals via proximity zones.
+- **Ephemeral AI Delegations & Generalized Sensor Fusion (`v0.3.0`):** Let Butler issue lightweight per-space watch conditions across Home Assistant Areas (lights, media players, power sensors, presence sensors) paired with dual-axis occupancy certainty scoring.
+- **House Almanac & External AI + HA MCP Advisor Skills:** Add an inspectable **House Almanac** alongside Butler's Notebook plus zero-clone hosted skills for external AI + Home Assistant MCP sessions (guided House Tour / Re-Tour with sensor-gap recommendations, multi-week habit & override review, schedule efficiency audits, and metered `hvac-fusion` calibration).
+- **Proximity & Appointment Travel-Time Buffers:** Anticipate arrivals via `person.*` / proximity zones and pad off-site external calendar events with travel-time buffers.
 - **Cooling-Season Comfort & Passive-Cooling Advisories:** Factor in interior humidity/dewpoint and suggest free overnight cooling (*"Tonight is a great night to air out the house"*).
-- **Empirical Thermal Awareness & Envelope Calibration:** Learn per-space coast-down and recovery behavior from Home Assistant history to scale setbacks with weather severity and propose `hvac-fusion` calibration refinements.
+- **Smart Recovery & Weather-Scaled Setbacks:** Combine modeled recovery rates with empirically calibrated space recovery rules to time pre-conditioning and scale unoccupied setbacks with weather severity.
