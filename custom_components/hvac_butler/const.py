@@ -86,10 +86,12 @@ class JournalKind(StrEnum):
 class TriggerType(StrEnum):
     """Canonical planner and intraday wakeup trigger types."""
 
+    WATCH_TRIGGERED = "watch_triggered"
     PRESENCE_CHANGE = "presence_change"
     ALARM_CHANGE = "alarm_change"
     CALENDAR_EVENT = "calendar_event"
     NOTEBOOK_UPDATED = "notebook_updated"
+    BASELINE_SCHEDULE_CHANGED = "baseline_schedule_changed"
     MANUAL_INTRADAY = "manual_intraday"
     MANUAL_PLAN = "manual_plan"
     SCHEDULED_PLAN = "scheduled_plan"
@@ -134,15 +136,6 @@ class ExternalEventState(StrEnum):
     IMPORTED = "imported"
     IGNORED = "ignored"
     NEEDS_CLARIFICATION = "needs_clarification"
-
-
-class OccupancyState(StrEnum):
-    """Canonical 4-state occupancy signal delivered to the policy layer."""
-
-    UNOCCUPIED = "unoccupied"
-    SUSPECTED_OCCUPIED = "suspected_occupied"
-    OCCUPIED = "occupied"
-    SUSPECTED_UNOCCUPIED = "suspected_unoccupied"
 
 
 class SensorProfileKind(StrEnum):
@@ -254,6 +247,11 @@ class CertaintySourceKind(StrEnum):
     ALARM = "alarm"
 
 
+BUTLER_LOOKUP_API_ID = f"{DOMAIN}_lookup"
+BUTLER_BRIEFING_LOOKUP_API_ID = f"{DOMAIN}_briefing_lookup"
+BUTLER_LOOKUP_API_NAME = "HVAC Butler Home Assistant Lookup"
+
+
 # Canonical Home Assistant state & condition groupings
 DEFAULT_HVAC_MODES: tuple[str, ...] = (
     HVACMode.HEAT_COOL,
@@ -363,8 +361,13 @@ MAX_WATCH_FOR_MINUTES = 720
 CERTAINTY_CONTRADICTION_THRESHOLD = 50
 UNAVAILABLE_GRACE_PERIOD = timedelta(hours=1)
 STATE_CHANGE_COALESCE_PERIOD = timedelta(seconds=5)
+REGISTRY_REFRESH_DEBOUNCE = timedelta(seconds=2)
 RECENT_TRANSITIONS_WINDOW = timedelta(minutes=60)
 MAX_RECENT_TRANSITIONS = 12
+AI_FAILED_RETRY_LEASE = timedelta(minutes=15)
+BASELINE_SCHEDULE_POLL_INTERVAL = timedelta(minutes=5)
+TEMP_DRIFT_INDOOR_F = 2.0
+TEMP_DRIFT_OUTDOOR_F = 5.0
 
 # External calendar scanning & proactive Q&A defaults
 BUTLER_CALENDAR_ENTITY_ID = "calendar.hvac_butler_notes"

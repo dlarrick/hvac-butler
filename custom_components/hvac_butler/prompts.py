@@ -78,7 +78,8 @@ class SpaceIntradayContext:
     )
     space_notes: str = ""
     presence_sensors: dict[str, Any] = field(default_factory=dict)
-    occupancy_state: str | None = None
+    occupancy_certainty: dict[str, Any] | None = None
+    previous_watch_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -394,8 +395,13 @@ def build_intraday_prompt(
                 "active_preset": s.active_preset,
                 "space_notes": s.space_notes,
                 **(
-                    {"occupancy_state": s.occupancy_state}
-                    if s.occupancy_state is not None
+                    {"occupancy_certainty": dict(s.occupancy_certainty)}
+                    if s.occupancy_certainty is not None
+                    else {}
+                ),
+                **(
+                    {"previous_watch_warnings": list(s.previous_watch_warnings)}
+                    if s.previous_watch_warnings
                     else {}
                 ),
                 **(

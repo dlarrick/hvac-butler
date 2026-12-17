@@ -15,7 +15,7 @@ Architecture boundary:
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -759,17 +759,32 @@ class WatchDecision:
 # ---------------------------------------------------------------------------
 
 
-def _parse_for_minutes(raw: Any, label: str, warnings: list[str]) -> float | None:
+def _parse_for_minutes(
+    raw: Any, label: str, warnings: list[str], *, strict: bool = False
+) -> float | None:
     if raw is None:
         return 0.0
     if not _is_finite_number(raw):
-        warnings.append(f"{label}: invalid for_minutes {raw!r}; dropped trigger")
+        warnings.append(
+            f"{label}: invalid for_minutes {raw!r}"
+            if strict
+            else f"{label}: invalid for_minutes {raw!r}; dropped trigger"
+        )
         return None
     val = float(raw)
     if val < 0:
-        warnings.append(f"{label}: negative for_minutes {val:g}; dropped trigger")
+        warnings.append(
+            f"{label}: negative for_minutes {val:g}"
+            if strict
+            else f"{label}: negative for_minutes {val:g}; dropped trigger"
+        )
         return None
     if val > MAX_WATCH_FOR_MINUTES:
+        if strict:
+            warnings.append(
+                f"{label}: for_minutes {val:g} exceeds maximum {MAX_WATCH_FOR_MINUTES}m"
+            )
+            return None
         warnings.append(
             f"{label}: for_minutes {val:g} capped to {MAX_WATCH_FOR_MINUTES}m"
         )
@@ -790,13 +805,27 @@ def _parse_state_list(raw: Any) -> tuple[str, ...] | None:
     return None
 
 
+MembershipCheck = Collection[str] | Callable[[str], bool]
+
+
+def _to_predicate(source: MembershipCheck) -> Callable[[str], bool]:
+    """Normalize a collection or O(1) callable predicate into a lookup function."""
+    if callable(source):
+        return source
+    return lambda item: item in source
+
+
 def _parse_leaf_trigger(
     raw: Any,
     label: str,
-    known_entities: Collection[str],
-    known_areas: Collection[str],
+    known_entities: MembershipCheck,
+    known_areas: MembershipCheck,
     warnings: list[str],
+    *,
+    strict: bool = False,
 ) -> LeafTrigger | None:
+    has_entity_fn = _to_predicate(known_entities)
+    has_area_fn = _to_predicate(known_areas)
     if not isinstance(raw, dict):
         warnings.append(f"{label}: trigger must be an object")
         return None
@@ -815,16 +844,16 @@ def _parse_leaf_trigger(
         )
         return None
 
-    for_min = _parse_for_minutes(raw.get("for_minutes"), label, warnings)
+    for_min = _parse_for_minutes(raw.get("for_minutes"), label, warnings, strict=strict)
     if for_min is None:
         return None
 
     # 1. Area trigger
     if has_area:
         area_id = str(raw.get("area") or "").strip()
-        if area_id and area_id not in known_areas and area_id.lower() in known_areas:
+        if area_id and not has_area_fn(area_id) and has_area_fn(area_id.lower()):
             area_id = area_id.lower()
-        if not area_id or area_id not in known_areas:
+        if not area_id or not has_area_fn(area_id):
             warnings.append(f"{label}: unknown area {area_id!r}")
             return None
         domain = str(raw.get("domain") or "").strip().lower()
@@ -850,10 +879,13 @@ def _parse_leaf_trigger(
                 return None
             for item in raw_excl:
                 eid = str(item or "").strip().lower()
-                if not eid or eid not in known_entities:
-                    warnings.append(
-                        f"{label}: ignored unknown excluded entity {item!r}"
-                    )
+                if not eid or not has_entity_fn(eid):
+                    if strict:
+                        warnings.append(f"{label}: unknown excluded entity {item!r}")
+                    else:
+                        warnings.append(
+                            f"{label}: ignored unknown excluded entity {item!r}"
+                        )
                     continue
                 if eid not in excludes:
                     excludes.append(eid)
@@ -910,7 +942,7 @@ def _parse_leaf_trigger(
 
     # 3. Entity or Numeric trigger
     entity_id = str(raw.get("entity") or "").strip().lower()
-    if not entity_id or entity_id not in known_entities:
+    if not entity_id or not has_entity_fn(entity_id):
         warnings.append(f"{label}: unknown entity {entity_id!r}")
         return None
 
@@ -1012,13 +1044,64 @@ def _build_fallback_watch(
     )
 
 
+def _parse_trigger_item(
+    raw_trig: Any,
+    label: str,
+    known_entities: MembershipCheck,
+    known_areas: MembershipCheck,
+    warnings: list[str],
+    *,
+    strict: bool = False,
+) -> WatchTrigger | None:
+    """Parse a single top-level trigger (either `all_of` or a leaf trigger)."""
+    if isinstance(raw_trig, dict) and raw_trig.get("all_of") is not None:
+        if raw_trig.get("for_minutes") is not None:
+            warnings.append(
+                f"{label}: 'for_minutes' must be placed on leaf triggers inside 'all_of', not on 'all_of' itself"
+            )
+            return None
+        if any(raw_trig.get(k) is not None for k in ("entity", "area", "certainty")):
+            warnings.append(
+                f"{label}: 'all_of' cannot be combined with top-level 'entity', 'area', or 'certainty'"
+            )
+            return None
+        raw_leaves = raw_trig.get("all_of")
+        if not isinstance(raw_leaves, list) or not (
+            2 <= len(raw_leaves) <= MAX_ALL_OF_LEAVES
+        ):
+            warnings.append(
+                f"{label}: 'all_of' must contain 2..{MAX_ALL_OF_LEAVES} leaf triggers"
+            )
+            return None
+        parsed_leaves: list[LeafTrigger] = []
+        all_valid = True
+        for leaf_idx, raw_leaf in enumerate(raw_leaves):
+            leaf = _parse_leaf_trigger(
+                raw_leaf,
+                f"{label}.all_of[{leaf_idx}]",
+                known_entities,
+                known_areas,
+                warnings,
+                strict=strict,
+            )
+            if leaf is None:
+                all_valid = False
+            else:
+                parsed_leaves.append(leaf)
+        return AllOfTrigger(leaves=tuple(parsed_leaves)) if all_valid else None
+
+    return _parse_leaf_trigger(
+        raw_trig, label, known_entities, known_areas, warnings, strict=strict
+    )
+
+
 def parse_space_watch(
     raw_watch: Any,
     *,
     space_id: str,
     now_utc: datetime,
-    known_entities: Collection[str],
-    known_areas: Collection[str],
+    known_entities: MembershipCheck,
+    known_areas: MembershipCheck,
     default_watch: SpaceWatch,
     next_boundary_utc: datetime | None = None,
 ) -> WatchParseResult:
@@ -1053,7 +1136,9 @@ def parse_space_watch(
     is_safety_ceiling = False
     explicit_recheck_valid = False
 
-    if raw_recheck is not None:
+    if raw_recheck is None:
+        warnings.append("recheck_at is required; fell back to safety ceiling")
+    else:
         if not isinstance(raw_recheck, str) or not raw_recheck.strip():
             warnings.append(f"recheck_at {raw_recheck!r} must be an ISO-8601 string")
         else:
@@ -1128,51 +1213,11 @@ def parse_space_watch(
         raw_triggers = raw_triggers[:MAX_WATCH_TRIGGERS]
 
     for idx, raw_trig in enumerate(raw_triggers):
-        label = f"triggers[{idx}]"
-        if isinstance(raw_trig, dict) and raw_trig.get("all_of") is not None:
-            if raw_trig.get("for_minutes") is not None:
-                warnings.append(
-                    f"{label}: 'for_minutes' must be placed on leaf triggers inside 'all_of', not on 'all_of' itself"
-                )
-                continue
-            if any(
-                raw_trig.get(k) is not None for k in ("entity", "area", "certainty")
-            ):
-                warnings.append(
-                    f"{label}: 'all_of' cannot be combined with top-level 'entity', 'area', or 'certainty'"
-                )
-                continue
-            raw_leaves = raw_trig.get("all_of")
-            if not isinstance(raw_leaves, list) or not (
-                2 <= len(raw_leaves) <= MAX_ALL_OF_LEAVES
-            ):
-                warnings.append(
-                    f"{label}: 'all_of' must contain 2..{MAX_ALL_OF_LEAVES} leaf triggers"
-                )
-                continue
-            parsed_leaves: list[LeafTrigger] = []
-            all_valid = True
-            for leaf_idx, raw_leaf in enumerate(raw_leaves):
-                leaf = _parse_leaf_trigger(
-                    raw_leaf,
-                    f"{label}.all_of[{leaf_idx}]",
-                    known_entities,
-                    known_areas,
-                    warnings,
-                )
-                if leaf is None:
-                    all_valid = False
-                else:
-                    parsed_leaves.append(leaf)
-            if all_valid:
-                valid_triggers.append(AllOfTrigger(leaves=tuple(parsed_leaves)))
-            continue
-
-        leaf = _parse_leaf_trigger(
-            raw_trig, label, known_entities, known_areas, warnings
+        parsed_trig = _parse_trigger_item(
+            raw_trig, f"triggers[{idx}]", known_entities, known_areas, warnings
         )
-        if leaf is not None:
-            valid_triggers.append(leaf)
+        if parsed_trig is not None:
+            valid_triggers.append(parsed_trig)
 
     # Fail-open guard: if AI tried to specify triggers and ALL were invalid,
     # fall back to default watch triggers so the space is never silently deaf.
@@ -1614,3 +1659,214 @@ def build_default_watch(
         is_safety_ceiling=True,
         created_at_utc=now,
     )
+
+
+# ---------------------------------------------------------------------------
+# Single-Source-of-Truth Capability Export & Emission-Time Remediation
+# ---------------------------------------------------------------------------
+
+
+def get_watch_capabilities() -> dict[str, Any]:
+    """Export watch engine capabilities directly from its canonical enums & limits."""
+    min_recheck_min = int(MIN_WATCH_RECHECK.total_seconds() // 60)
+    max_recheck_hr = int(MAX_WATCH_TTL.total_seconds() // 3600)
+    allowed_area_domains = sorted(str(d) for d in WATCHABLE_AREA_DOMAINS)
+    allowed_area_conds = [c.value for c in AreaCondition]
+    allowed_axes = [a.value for a in CertaintyAxis]
+
+    return {
+        "semantics": (
+            "Per-space ephemeral wake-only tripwire. Triggers in `triggers` are OR'd "
+            "(any matching trigger wakes Intraday). Every watch MUST include an explicit "
+            "`recheck_at` expiration timestamp ('ask me again if this watch is still "
+            "relevant'); when `recheck_at` fires, Intraday always wakes even if sensors "
+            "did not change. Use `triggers: []` with `recheck_at` for an intentional quiet hold."
+        ),
+        "required_fields": ["triggers", "recheck_at"],
+        "optional_fields": ["watching_summary"],
+        "limits": {
+            "max_triggers": MAX_WATCH_TRIGGERS,
+            "max_all_of_leaves": MAX_ALL_OF_LEAVES,
+            "min_recheck_minutes": min_recheck_min,
+            "max_recheck_hours": max_recheck_hr,
+            "max_for_minutes": MAX_WATCH_FOR_MINUTES,
+        },
+        "triggers": {
+            WatchTriggerKind.ENTITY.value: {
+                "provides": (
+                    "Wake when an exact HA entity (including sensors, lights, locks, "
+                    "person.*, or HA group.* entities) matches `state` or `not_state`."
+                ),
+                "required": ["entity", "state | not_state"],
+                "optional": ["for_minutes"],
+                "constraints": (
+                    "State values may be a string or list of strings (case-insensitive; "
+                    "e.g. 'on', 'off', 'playing', 'home', 'Train Station', 'locked'). "
+                    "Cannot match unavailable/unknown."
+                ),
+            },
+            WatchTriggerKind.AREA.value: {
+                "provides": (
+                    "Wake on aggregate state across an HA Area (room) for a domain, "
+                    "optionally excluding specific entities."
+                ),
+                "required": ["area", "domain", "condition"],
+                "optional": ["exclude", "for_minutes"],
+                "constraints": {
+                    "area": "exact canonical HA area_id (never an area display name)",
+                    "domain": allowed_area_domains,
+                    "condition": allowed_area_conds,
+                },
+            },
+            WatchTriggerKind.NUMERIC.value: {
+                "provides": (
+                    "Wake when a numeric HA entity (e.g. power wattage, humidity, "
+                    "zone.home occupant count) crosses `above` and/or `below` with "
+                    "automatic anti-chatter hysteresis."
+                ),
+                "required": ["entity", "above | below"],
+                "optional": ["for_minutes"],
+                "constraints": "Strict inequality (`val > above`, `val < below`).",
+            },
+            WatchTriggerKind.CERTAINTY.value: {
+                "provides": (
+                    "Wake when the space's 0-100 dual-axis occupancy certainty crosses "
+                    "`above` and/or `below` (useful for multi-sensor rooms)."
+                ),
+                "required": ["certainty", "above | below"],
+                "optional": ["for_minutes"],
+                "constraints": {
+                    "certainty": allowed_axes,
+                    "above": "[0, 100) (strict: score > above)",
+                    "below": "(0, 100] (strict: score < below)",
+                },
+            },
+            WatchTriggerKind.ALL_OF.value: {
+                "provides": (
+                    "Wake only when ALL 2..4 nested leaf triggers match simultaneously "
+                    "(flat AND; no nested `all_of`)."
+                ),
+                "required": ["all_of"],
+                "optional": [],
+                "constraints": (
+                    f"2..{MAX_ALL_OF_LEAVES} leaf triggers; place `for_minutes` on "
+                    "individual leaves, not on `all_of`."
+                ),
+            },
+        },
+    }
+
+
+def format_watch_capabilities_prompt() -> str:
+    """Render a compact, single-source-of-truth prompt spec of watch engine capabilities."""
+    caps = get_watch_capabilities()
+    limits = caps["limits"]
+    trigs = caps["triggers"]
+    area_constraints = trigs[WatchTriggerKind.AREA.value]["constraints"]
+    cert_constraints = trigs[WatchTriggerKind.CERTAINTY.value]["constraints"]
+    area_domains = "|".join(area_constraints["domain"])
+    area_conds = "|".join(area_constraints["condition"])
+    cert_axes = "|".join(cert_constraints["certainty"])
+
+    return (
+        "Sub-Butler Watch Capabilities (every space MUST emit a `watch` object with "
+        "`triggers`, required `recheck_at`, and `watching_summary`):\n"
+        f"- **Required Expiration (`recheck_at`):** Timezone-aware ISO-8601 timestamp "
+        f"({limits['min_recheck_minutes']}m–{limits['max_recheck_hours']}h ahead) meaning "
+        "'ask me again if this watch is still relevant'. Pick the next meaningful horizon "
+        "(e.g. morning wake time, evening commute start, or 21:00 Nightly Plan); missing "
+        "or invalid `recheck_at` is rejected.\n"
+        f"- **`triggers` (0..{limits['max_triggers']}, OR'd; `[]` + `recheck_at` = quiet hold; "
+        f"optional `for_minutes` 0..{limits['max_for_minutes']} on any leaf):**\n"
+        '  - `entity`: `{"entity": "<entity_id>", "state"|"not_state": "<val>"|["..."], "for_minutes": 0}` '
+        "(works for any HA entity: sensors, lights, locks, `person.*` zone states, `group.*`).\n"
+        f'  - `area`: `{{"area": "<canonical_area_id>", "domain": "{area_domains}", "condition": "{area_conds}", "exclude": ["..."], "for_minutes": 0}}`.\n'
+        '  - `numeric`: `{"entity": "<entity_id>", "above"|"below": number, "for_minutes": 0}` '
+        "(power draw, humidity, `zone.home` count; automatic hysteresis).\n"
+        f'  - `certainty`: `{{"certainty": "{cert_axes}", "above": 0..99, "below": 1..100, "for_minutes": 0}}` (strict inequality: `score > above`, `score < below`).\n'
+        f'  - `all_of`: `{{"all_of": [ ...2..{limits["max_all_of_leaves"]} leaf triggers above... ]}}` (flat AND; `for_minutes` on leaves only).'
+    )
+
+
+def validate_watch_emission(
+    raw_watch: Any,
+    *,
+    space_id: str,
+    now_utc: datetime,
+    known_entities: MembershipCheck,
+    known_areas: MembershipCheck,
+) -> list[str]:
+    """Strict emission-time validator for AI-emitted `watch` objects (triggers remediation retry).
+
+    Unlike fail-open `parse_space_watch`, this rejects missing/invalid `watch` or
+    `recheck_at` and any invalid trigger so `_async_call_ai_task` kicks it back
+    for immediate self-correction before falling back to a default watch.
+    """
+    now = _ensure_utc(now_utc)
+    prefix = f"spaces[{space_id!r}].watch"
+    if not isinstance(raw_watch, dict):
+        return [
+            f"{prefix} is required (object with 'triggers', required 'recheck_at', and 'watching_summary')"
+        ]
+
+    errors: list[str] = []
+    min_min = int(MIN_WATCH_RECHECK.total_seconds() // 60)
+    max_hr = int(MAX_WATCH_TTL.total_seconds() // 3600)
+
+    # 1. Mandatory expiration (`recheck_at`)
+    raw_recheck = raw_watch.get("recheck_at")
+    if (
+        raw_recheck is None
+        or not isinstance(raw_recheck, str)
+        or not raw_recheck.strip()
+    ):
+        errors.append(
+            f"{prefix}.recheck_at is required: set an explicit timezone-aware ISO-8601 "
+            f"expiration timestamp ({min_min}m–{max_hr}h ahead) for when to re-check if "
+            "this watch is still relevant"
+        )
+    else:
+        try:
+            parsed_dt = datetime.fromisoformat(raw_recheck.strip())
+        except ValueError:
+            errors.append(f"{prefix}.recheck_at {raw_recheck!r} is not valid ISO-8601")
+        else:
+            if parsed_dt.tzinfo is None:
+                errors.append(
+                    f"{prefix}.recheck_at {raw_recheck!r} must include a timezone offset or 'Z'"
+                )
+            else:
+                parsed_utc = parsed_dt.astimezone(UTC)
+                if parsed_utc < now + MIN_WATCH_RECHECK:
+                    errors.append(
+                        f"{prefix}.recheck_at {raw_recheck!r} must be at least {min_min}m in the future"
+                    )
+                elif parsed_utc > now + MAX_WATCH_TTL:
+                    errors.append(
+                        f"{prefix}.recheck_at {raw_recheck!r} exceeds maximum {max_hr}h expiration"
+                    )
+
+    # 2. Triggers list & per-trigger validation via shared parser
+    raw_triggers = raw_watch.get("triggers")
+    if not isinstance(raw_triggers, list):
+        errors.append(f"{prefix}.triggers must be a list (use [] for a quiet hold)")
+        return errors
+
+    if len(raw_triggers) > MAX_WATCH_TRIGGERS:
+        errors.append(
+            f"{prefix}.triggers has {len(raw_triggers)} entries (max {MAX_WATCH_TRIGGERS})"
+        )
+
+    has_entity_fn = _to_predicate(known_entities)
+    has_area_fn = _to_predicate(known_areas)
+    for idx, raw_trig in enumerate(raw_triggers[:MAX_WATCH_TRIGGERS]):
+        _parse_trigger_item(
+            raw_trig,
+            f"{prefix}.triggers[{idx}]",
+            has_entity_fn,
+            has_area_fn,
+            errors,
+            strict=True,
+        )
+
+    return errors

@@ -24,6 +24,7 @@ from custom_components.hvac_butler.const import (
     AreaCondition,
     CertaintyAxis,
     SensorProfileKind,
+    WatchTriggerKind,
     WatchWakeReason,
 )
 from custom_components.hvac_butler.watch_engine import (
@@ -42,10 +43,13 @@ from custom_components.hvac_butler.watch_engine import (
     classify_entity_archetype,
     compute_space_certainty,
     evaluate_watch,
+    format_watch_capabilities_prompt,
+    get_watch_capabilities,
     is_entity_active,
     next_certainty_change_utc,
     numeric_threshold_key,
     parse_space_watch,
+    validate_watch_emission,
 )
 
 
@@ -1265,3 +1269,115 @@ def test_next_certainty_change_dedup_axis_alarm_and_key_precision() -> None:
         above=1000001.0
     )
     assert numeric_threshold_key(above=-0.0) == numeric_threshold_key(above=0.0)
+
+
+def test_watch_capabilities_export_and_emission_remediation() -> None:
+    """Capabilities export covers every WatchTriggerKind; emission validator enforces mandatory recheck_at."""
+    caps = get_watch_capabilities()
+    expected_kinds = {k.value for k in WatchTriggerKind}
+    assert set(caps["triggers"].keys()) == expected_kinds
+    for kind in expected_kinds:
+        entry = caps["triggers"][kind]
+        assert entry["provides"]
+        assert entry["required"]
+
+    prompt_text = format_watch_capabilities_prompt()
+    for kind in expected_kinds:
+        assert f"`{kind}`" in prompt_text
+    assert "recheck_at" in prompt_text
+
+    now = _utc(2026, 12, 16, 14, 0)
+
+    def _known_ent(eid: str) -> bool:
+        return eid in {"person.doug", "light.loft_desk"}
+
+    def _known_area(aid: str) -> bool:
+        return aid == "living_room"
+
+    # Missing watch object
+    missing_watch = validate_watch_emission(
+        None,
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=_known_ent,
+        known_areas=_known_area,
+    )
+    assert len(missing_watch) == 1
+    assert "watch is required" in missing_watch[0]
+
+    # Missing recheck_at -> rejected for remediation
+    missing_recheck = validate_watch_emission(
+        {"triggers": [{"entity": "person.doug", "state": "Train Station"}]},
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=_known_ent,
+        known_areas=_known_area,
+    )
+    assert any("recheck_at is required" in e for e in missing_recheck)
+
+    # >12h recheck_at + unknown entity -> both reported clearly
+    bad_combo = validate_watch_emission(
+        {
+            "triggers": [{"entity": "light.hallucinated", "state": "on"}],
+            "recheck_at": (now + timedelta(hours=24)).isoformat(),
+        },
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=_known_ent,
+        known_areas=_known_area,
+    )
+    assert any("exceeds maximum" in e for e in bad_combo)
+    assert any("light.hallucinated" in e for e in bad_combo)
+
+    # Strict emission validation rejects oversized for_minutes and unknown exclude with imperative wording
+    strict_bad = validate_watch_emission(
+        {
+            "triggers": [
+                {
+                    "area": "living_room",
+                    "domain": "light",
+                    "condition": "all_off",
+                    "exclude": ["light.missing"],
+                    "for_minutes": 999,
+                }
+            ],
+            "recheck_at": (now + timedelta(hours=2)).isoformat(),
+        },
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=_known_ent,
+        known_areas=_known_area,
+    )
+    assert any("exceeds maximum 720m" in e for e in strict_bad)
+    assert not any("capped" in e for e in strict_bad)
+
+    # Valid watch with O(1) callable predicates passes cleanly
+    ok = validate_watch_emission(
+        {
+            "triggers": [
+                {"entity": "person.doug", "state": "Train Station"},
+                {"area": "living_room", "domain": "light", "condition": "any_on"},
+            ],
+            "recheck_at": (now + timedelta(hours=4)).isoformat(),
+            "watching_summary": "Waiting for Doug at Train Station or Living Room lights.",
+        },
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=_known_ent,
+        known_areas=_known_area,
+    )
+    assert ok == []
+
+    # Valid quiet hold (triggers=[] + explicit recheck_at) passes cleanly
+    quiet = validate_watch_emission(
+        {
+            "triggers": [],
+            "recheck_at": (now + timedelta(hours=8)).isoformat(),
+            "watching_summary": "Quiet overnight hold.",
+        },
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=_known_ent,
+        known_areas=_known_area,
+    )
+    assert quiet == []
