@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -249,6 +249,13 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
                                 ],
                                 "tomorrow": occ_week["monday"],
                                 "daily_plan_summary": "Applied standing TV Room guidance.",
+                                "watch": {
+                                    "triggers": [],
+                                    "recheck_at": (
+                                        dt_util.now() + timedelta(hours=4)
+                                    ).isoformat(),
+                                    "watching_summary": "Nightly watch.",
+                                },
                             }
                         }
                     }
@@ -262,6 +269,13 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
                             "schedule_updates": None,
                             "comfort_boost": None,
                             "intraday_explanation": "Standing guidance noted.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": (
+                                    dt_util.now() + timedelta(hours=3)
+                                ).isoformat(),
+                                "watching_summary": "Intraday watch.",
+                            },
                         }
                     }
                 }
@@ -320,10 +334,12 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
                 "role": "user",
                 "content": "We mostly watch TV in the evening and prefer economy.",
             }
-        ]
+        ],
+        user_name="Doug",
     )
     assert len(turn1["note_actions"]) == 2
     brief_prompt_1 = captured_prompts[-1][1]
+    assert '"speaker": "Doug"' in brief_prompt_1
     assert "binary_sensor.tv_room_motion" in brief_prompt_1
     assert '"current_state": "off"' in brief_prompt_1
     assert "alarm_control_panel.home" in brief_prompt_1

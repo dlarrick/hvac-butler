@@ -274,9 +274,17 @@ export class ButlerTimelineView extends LitElement {
 
   private _triggerBadgeClass(entry: JournalEntry): string {
     const t = entry.trigger?.type;
-    if (t === 'presence_change') return 'badge-trigger-presence';
+    if (t === 'presence_change' || t === 'watch_triggered') {
+      return 'badge-trigger-presence';
+    }
     if (t === 'alarm_change') return 'badge-trigger-alarm';
-    if (t === 'calendar_event' || t === 'notebook_updated') return 'badge-trigger-calendar';
+    if (
+      t === 'calendar_event' ||
+      t === 'notebook_updated' ||
+      t === 'baseline_schedule_changed'
+    ) {
+      return 'badge-trigger-calendar';
+    }
     return 'badge-trigger-plan';
   }
 

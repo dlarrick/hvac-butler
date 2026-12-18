@@ -796,6 +796,7 @@ class HvacButlerCoordinator:
             upcoming_events=upcoming,
             pending_calendar_questions=pending_questions,
             location_context=self._get_location_context(),
+            speaker=user_name,
             messages=messages,
             finalize=finalize,
         )
@@ -3144,9 +3145,14 @@ class HvacButlerCoordinator:
 
         raw_trigger_type = str(trigger_event.get("type", JournalKind.INTRADAY))
         deterministic_trigger_label = (
-            "Presence"
-            if raw_trigger_type
-            in (TriggerType.WATCH_TRIGGERED, TriggerType.PRESENCE_CHANGE)
+            (
+                "Recheck"
+                if trigger_event.get("reason") == WatchWakeReason.RECHECK_AT
+                else "Watch"
+            )
+            if raw_trigger_type == TriggerType.WATCH_TRIGGERED
+            else "Presence"
+            if raw_trigger_type == TriggerType.PRESENCE_CHANGE
             else "Arm/Disarm"
             if raw_trigger_type == TriggerType.ALARM_CHANGE
             else "Calendar"

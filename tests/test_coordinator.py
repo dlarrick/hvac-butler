@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -163,6 +164,13 @@ async def test_nightly_plan_and_button_writes_native_schedule(
                         }
                     ],
                     "daily_plan_summary": "Added +1F tomorrow for cold windy snow.",
+                    "watch": {
+                        "triggers": [],
+                        "recheck_at": (
+                            datetime.now(UTC) + timedelta(hours=4)
+                        ).isoformat(),
+                        "watching_summary": "Quiet overnight hold.",
+                    },
                 }
             }
         }
@@ -311,6 +319,13 @@ async def test_intraday_shadow_mode_vs_active_butler_comfort_boost(
                                 "duration_minutes": 60,
                             },
                             "intraday_explanation": "Guest arrived; warming room and boosting.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": (
+                                    datetime.now(UTC) + timedelta(hours=3)
+                                ).isoformat(),
+                                "watching_summary": "Holding occupied for guest.",
+                            },
                         }
                     }
                 }
@@ -844,6 +859,13 @@ async def test_nightly_plan_at_2100_preserves_earlier_today_and_clears_yesterday
                         }
                     ],
                     "daily_plan_summary": "Baseline maintained.",
+                    "watch": {
+                        "triggers": [],
+                        "recheck_at": (
+                            datetime.now(UTC) + timedelta(hours=4)
+                        ).isoformat(),
+                        "watching_summary": "Quiet hold.",
+                    },
                 }
             }
         }
@@ -1037,7 +1059,6 @@ async def test_simultaneous_calendar_boundaries_and_unload_task_cleanup(
 ) -> None:
     """Simultaneous calendar boundaries dispatch all events together, and async_unload cancels background tasks."""
     import asyncio
-    from datetime import datetime, timedelta
     from unittest.mock import patch
 
     from homeassistant.util import dt as dt_util
@@ -1429,6 +1450,13 @@ async def test_intraday_calendar_trigger_while_armed_away_falls_back_to_unoccupi
                             "schedule_updates": [{"from": "bad", "to": "bad"}],
                             "comfort_boost": None,
                             "intraday_explanation": "Broken proposal.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": (
+                                    datetime.now(UTC) + timedelta(hours=2)
+                                ).isoformat(),
+                                "watching_summary": "Recheck later.",
+                            },
                         }
                     }
                 }

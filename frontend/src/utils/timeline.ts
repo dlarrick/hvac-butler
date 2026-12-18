@@ -107,6 +107,17 @@ export function formatShortTimestamp(iso: string): string {
     return `Yesterday ${timeStr}`;
   }
 
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  const isTomorrow =
+    date.getFullYear() === tomorrow.getFullYear() &&
+    date.getMonth() === tomorrow.getMonth() &&
+    date.getDate() === tomorrow.getDate();
+
+  if (isTomorrow) {
+    return `Tomorrow ${timeStr}`;
+  }
+
   const dayStr = date.toLocaleDateString([], { weekday: 'short' });
   return `${dayStr} ${timeStr}`;
 }
@@ -138,6 +149,10 @@ export function formatTriggerLabel(trigger?: JournalTrigger): string {
     case 'scheduled_plan':
     case 'manual_plan':
       return 'Plan';
+    case 'watch_triggered':
+      return trigger.reason === 'recheck_at' ? 'Recheck' : 'Watch';
+    case 'baseline_schedule_changed':
+      return 'Schedule Edit';
     case 'presence_change':
       return 'Presence';
     case 'alarm_change':
@@ -163,6 +178,20 @@ export function formatTriggerDetail(trigger?: JournalTrigger): string {
   }
   if (trigger.type === 'scheduled_plan') {
     return 'Scheduled nightly macro-plan';
+  }
+  if (trigger.type === 'watch_triggered') {
+    if (trigger.reason === 'recheck_at') {
+      const ctx = trigger.watching_summary ? ` (${trigger.watching_summary})` : '';
+      return `Scheduled watch recheck expired${ctx}`;
+    }
+    if (trigger.matched_trigger) {
+      return `Watch triggered: ${trigger.matched_trigger}`;
+    }
+    return 'Triggered by space watch';
+  }
+  if (trigger.type === 'baseline_schedule_changed') {
+    const summary = trigger.summary ? `: ${trigger.summary}` : '';
+    return `Triggered by baseline schedule edit${summary}`;
   }
   if (trigger.type === 'presence_change') {
     const sensor = trigger.sensor || 'presence sensor';
