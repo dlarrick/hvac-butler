@@ -4,9 +4,12 @@
   "after_dependencies": [
     "ai_task",
     "frontend",
+    "history",
     "http",
     "hvac_fusion",
-    "schedule"
+    "recorder",
+    "schedule",
+    "search"
   ],
   "categories": [
     "climate"
