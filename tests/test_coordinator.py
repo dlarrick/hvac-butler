@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,7 +25,6 @@ from custom_components.hvac_butler.const import (
     DAYS_OF_WEEK,
     DOMAIN,
     MODE_OCCUPIED,
-    OccupancyState,
 )
 
 
@@ -164,6 +164,13 @@ async def test_nightly_plan_and_button_writes_native_schedule(
                         }
                     ],
                     "daily_plan_summary": "Added +1F tomorrow for cold windy snow.",
+                    "watch": {
+                        "triggers": [],
+                        "recheck_at": (
+                            datetime.now(UTC) + timedelta(hours=4)
+                        ).isoformat(),
+                        "watching_summary": "Quiet overnight hold.",
+                    },
                 }
             }
         }
@@ -312,6 +319,13 @@ async def test_intraday_shadow_mode_vs_active_butler_comfort_boost(
                                 "duration_minutes": 60,
                             },
                             "intraday_explanation": "Guest arrived; warming room and boosting.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": (
+                                    datetime.now(UTC) + timedelta(hours=3)
+                                ).isoformat(),
+                                "watching_summary": "Holding occupied for guest.",
+                            },
                         }
                     }
                 }
@@ -511,11 +525,11 @@ async def test_sensors_restore_state_across_restart(hass: HomeAssistant) -> None
 async def test_startup_and_offline_alarm_presence_transitions_ignored(
     hass: HomeAssistant,
 ) -> None:
-    """Startup (None -> state) and offline (unavailable -> state) transitions must not trigger revisions."""
+    """Startup (None -> state) and cold-boot (unavailable -> state) transitions must not trigger revisions."""
     from homeassistant.core import Event, State
 
     from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
-    from custom_components.hvac_butler.presence import SpacePresenceConfig
+    from custom_components.hvac_butler.watch_manager import SpaceWatchConfig
 
     coordinator = HvacButlerCoordinator(
         hass,
@@ -526,9 +540,10 @@ async def test_startup_and_offline_alarm_presence_transitions_ignored(
             CONF_SPACES: [],
         },
     )
-    coordinator.occupancy_tracker.configure(
+    hass.states.async_set("binary_sensor.lr_motion", "unavailable")
+    coordinator.watch_manager.configure(
         [
-            SpacePresenceConfig(
+            SpaceWatchConfig(
                 space_id="living_room",
                 sensors=["binary_sensor.lr_motion"],
                 default_mode=MODE_OCCUPIED,
@@ -558,23 +573,30 @@ async def test_startup_and_offline_alarm_presence_transitions_ignored(
     await hass.async_block_till_done()
     coordinator.async_run_intraday_revision.assert_not_called()
 
-    # 2. Presence: None -> on and unavailable -> on -> no debounce timers scheduled
-    for old_s in (None, State("binary_sensor.lr_motion", "unavailable")):
-        ev = Event(
-            "state_changed",
-            {
-                "entity_id": "binary_sensor.lr_motion",
-                "old_state": old_s,
-                "new_state": State("binary_sensor.lr_motion", "on"),
-            },
-        )
-        coordinator._handle_presence_change(ev)
-
-    assert (
-        coordinator.occupancy_tracker.get_occupancy_state("living_room")
-        == OccupancyState.UNOCCUPIED
+    # 2. Presence: cold-boot unavailable -> on and newly-registered None -> on -> no immediate wake/coalesce
+    ev_unavail = Event(
+        "state_changed",
+        {
+            "entity_id": "binary_sensor.lr_motion",
+            "old_state": State("binary_sensor.lr_motion", "unavailable"),
+            "new_state": State("binary_sensor.lr_motion", "on"),
+        },
     )
-    assert coordinator.occupancy_tracker._spaces["living_room"].timer_cancel is None
+    coordinator.watch_manager._handle_state_change(ev_unavail)
+    assert coordinator.watch_manager._spaces["living_room"].coalesce_cancel is None
+
+    # Reset hygiene to test fresh None -> on registration independently
+    coordinator.watch_manager._hygiene.pop("binary_sensor.lr_motion", None)
+    ev_none = Event(
+        "state_changed",
+        {
+            "entity_id": "binary_sensor.lr_motion",
+            "old_state": None,
+            "new_state": State("binary_sensor.lr_motion", "on"),
+        },
+    )
+    coordinator.watch_manager._handle_state_change(ev_none)
+    assert coordinator.watch_manager._spaces["living_room"].coalesce_cancel is None
 
     # 3. Genuine armed_away -> disarmed DOES trigger intraday revision
     real_ev = Event(
@@ -588,20 +610,22 @@ async def test_startup_and_offline_alarm_presence_transitions_ignored(
     coordinator._handle_alarm_change(real_ev)
     await hass.async_block_till_done()
     coordinator.async_run_intraday_revision.assert_called_once()
+    await coordinator.async_unload()
 
 
 @pytest.mark.asyncio
-async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
+async def test_multisensor_watch_aggregation_and_arrival_cooldown_bypass(
     hass: HomeAssistant,
 ) -> None:
-    """Multi-sensor spaces require ALL sensors off for vacancy; off->on arrival bypasses cooldown."""
+    """Multi-sensor default watch requires ALL sensors off for vacancy; arrival wakes bypass cooldown."""
+    from datetime import UTC, datetime, timedelta
     from unittest.mock import patch
 
     from homeassistant.core import Event, State
     from homeassistant.util import dt as dt_util
 
     from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
-    from custom_components.hvac_butler.presence import SpacePresenceConfig
+    from custom_components.hvac_butler.watch_manager import SpaceWatchConfig
 
     coordinator = HvacButlerCoordinator(
         hass,
@@ -622,24 +646,34 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
             ],
         },
     )
-    # Seed kitchen ON with device_class=motion (PIR) so space starts occupied/suspected
     hass.states.async_set("binary_sensor.kitchen", "on", {"device_class": "motion"})
     hass.states.async_set("binary_sensor.dining", "off", {"device_class": "motion"})
-    scheduled: list[tuple[float, Any]] = []
+    coalesce_cbs: list[Any] = []
+    pit_targets: list[tuple[datetime, Any]] = []
 
-    def _fake_call_later(_hass, delay, action):
-        scheduled.append((delay, action))
+    def _fake_call_later(_hass, _delay, action):
+        coalesce_cbs.append(action)
+        return lambda: None
+
+    def _fake_pit(_hass, action, point_in_time):
+        pit_targets.append((point_in_time, action))
         return lambda: None
 
     coordinator.async_run_intraday_revision = AsyncMock()
 
-    with patch(
-        "custom_components.hvac_butler.presence.async_call_later",
-        side_effect=_fake_call_later,
+    with (
+        patch(
+            "custom_components.hvac_butler.watch_manager.async_call_later",
+            side_effect=_fake_call_later,
+        ),
+        patch(
+            "custom_components.hvac_butler.watch_manager.async_track_point_in_time",
+            side_effect=_fake_pit,
+        ),
     ):
-        coordinator.occupancy_tracker.configure(
+        coordinator.watch_manager.configure(
             [
-                SpacePresenceConfig(
+                SpaceWatchConfig(
                     space_id="first_floor",
                     sensors=["binary_sensor.kitchen", "binary_sensor.dining"],
                     default_mode=MODE_OCCUPIED,
@@ -647,14 +681,10 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
                 )
             ]
         )
-        # Clear initial continued_occupied timer from startup seeding
-        scheduled.clear()
-        coordinator.occupancy_tracker._spaces[
-            "first_floor"
-        ].state = OccupancyState.OCCUPIED
+        pit_targets.clear()
 
-        # 1. Kitchen is ON, Dining turns OFF -> space is still occupied, so NO off timer scheduled
-        coordinator._handle_presence_change(
+        # 1. Kitchen is ON, Dining turns OFF -> still occupied, no wake
+        coordinator.watch_manager._handle_state_change(
             Event(
                 "state_changed",
                 {
@@ -668,13 +698,16 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
                 },
             )
         )
-        assert scheduled == []
+        coalesce_cbs.pop(0)(datetime.now(UTC))
+        await hass.async_block_till_done()
+        coordinator.async_run_intraday_revision.assert_not_called()
 
-        # 2. Now Kitchen also turns OFF -> all sensors off -> 15m suspected_unoccupied timer scheduled
+        # 2. Kitchen also turns OFF -> schedules exact +15m point-in-time vacancy check
+        pit_targets.clear()
         hass.states.async_set(
             "binary_sensor.kitchen", "off", {"device_class": "motion"}
         )
-        coordinator._handle_presence_change(
+        coordinator.watch_manager._handle_state_change(
             Event(
                 "state_changed",
                 {
@@ -688,19 +721,25 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
                 },
             )
         )
-        assert len(scheduled) == 1
-        assert scheduled[0][0] == 15 * 60
+        coalesce_cbs.pop(0)(datetime.now(UTC))
+        assert len(pit_targets) == 1
+        scheduled_at = pit_targets[-1][0]
+        assert 14 * 60 <= (scheduled_at - datetime.now(UTC)).total_seconds() <= 16 * 60
 
-        # Simulate prior off revision recently (within cooldown) and space now unoccupied
+        # 3. Install arrival watch while within cooldown -> Dining ON bypasses cooldown!
         coordinator._last_intraday_by_space["first_floor"] = dt_util.now()
-        coordinator.occupancy_tracker._spaces[
-            "first_floor"
-        ].state = OccupancyState.UNOCCUPIED
-
-        # 3. Dining turns ON -> 3m arrival debounce fires and MUST bypass cooldown
-        scheduled.clear()
+        coordinator.watch_manager.install_watch(
+            "first_floor",
+            {
+                "triggers": [
+                    {"entity": "binary_sensor.dining", "state": "on", "for_minutes": 0}
+                ],
+                "recheck_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+                "watching_summary": "Waiting for dining arrival",
+            },
+        )
         hass.states.async_set("binary_sensor.dining", "on", {"device_class": "motion"})
-        coordinator._handle_presence_change(
+        coordinator.watch_manager._handle_state_change(
             Event(
                 "state_changed",
                 {
@@ -714,22 +753,16 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
                 },
             )
         )
-        assert len(scheduled) == 1
-        assert scheduled[0][0] == 3 * 60
-
-        # Fire the debounced callback
-        scheduled[0][1](dt_util.now())
+        coalesce_cbs.pop(0)(datetime.now(UTC))
         await hass.async_block_till_done()
 
         coordinator.async_run_intraday_revision.assert_awaited_once()
         kwargs = coordinator.async_run_intraday_revision.call_args.kwargs
         assert kwargs["bypass_cooldown"] is True
-        assert kwargs["trigger_event"]["from"] == "unoccupied"
-        assert kwargs["trigger_event"]["to"] == "suspected_occupied"
-        assert kwargs["trigger_event"]["occupancy_state"] == "suspected_occupied"
+        assert kwargs["trigger_event"]["type"] == "watch_triggered"
         assert kwargs["target_space_ids"] == ["first_floor"]
 
-    # 4. Manual intraday check bypasses cooldown and keeps trigger strictly about what woke Butler
+    # 4. Manual intraday check bypasses cooldown and includes live sensor metadata
     coordinator.async_run_intraday_revision.reset_mock()
     await coordinator.async_run_manual_intraday(space_id="first_floor")
     coordinator.async_run_intraday_revision.assert_awaited_once()
@@ -737,10 +770,11 @@ async def test_multisensor_presence_aggregation_and_arrival_cooldown_bypass(
     assert m_kwargs["bypass_cooldown"] is True
     assert m_kwargs["trigger_event"]["type"] == "manual_intraday"
     assert m_kwargs["target_space_ids"] == ["first_floor"]
-    sensor_states = coordinator._get_space_sensor_states("first_floor")
+    sensor_states = coordinator.watch_manager.get_space_sensor_states("first_floor")
     assert sensor_states["binary_sensor.kitchen"]["state"] == "off"
     assert sensor_states["binary_sensor.dining"]["state"] == "on"
     assert "for_minutes" in sensor_states["binary_sensor.dining"]
+    await coordinator.async_unload()
 
 
 @pytest.mark.asyncio
@@ -825,6 +859,13 @@ async def test_nightly_plan_at_2100_preserves_earlier_today_and_clears_yesterday
                         }
                     ],
                     "daily_plan_summary": "Baseline maintained.",
+                    "watch": {
+                        "triggers": [],
+                        "recheck_at": (
+                            datetime.now(UTC) + timedelta(hours=4)
+                        ).isoformat(),
+                        "watching_summary": "Quiet hold.",
+                    },
                 }
             }
         }
@@ -1018,7 +1059,6 @@ async def test_simultaneous_calendar_boundaries_and_unload_task_cleanup(
 ) -> None:
     """Simultaneous calendar boundaries dispatch all events together, and async_unload cancels background tasks."""
     import asyncio
-    from datetime import datetime, timedelta
     from unittest.mock import patch
 
     from homeassistant.util import dt as dt_util
@@ -1410,6 +1450,13 @@ async def test_intraday_calendar_trigger_while_armed_away_falls_back_to_unoccupi
                             "schedule_updates": [{"from": "bad", "to": "bad"}],
                             "comfort_boost": None,
                             "intraday_explanation": "Broken proposal.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": (
+                                    datetime.now(UTC) + timedelta(hours=2)
+                                ).isoformat(),
+                                "watching_summary": "Recheck later.",
+                            },
                         }
                     }
                 }

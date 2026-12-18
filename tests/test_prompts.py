@@ -250,3 +250,99 @@ def test_prompts_include_people_roster_guests_and_sensor_override_guidance() -> 
         in triage
     )
     assert "temporary visitors" in triage.lower()
+
+
+def test_stage4_prompts_include_watch_capabilities_speaker_and_certainty() -> None:
+    """Nightly, Intraday, and Call Butler share exported watch capabilities; speaker & certainty are wired."""
+    from custom_components.hvac_butler.const import WatchTriggerKind
+    from custom_components.hvac_butler.prompts import build_briefing_prompt
+
+    nightly = build_nightly_prompt(
+        NightlyPlanContext(
+            timestamp_iso="2026-12-16T21:00:00-05:00",
+            tonight_day="wednesday",
+            tomorrow_day="thursday",
+            is_weekend_tomorrow=False,
+            weather_summary={
+                "current": {"temperature": 32.0, "entity_id": "weather.home"}
+            },
+            spaces=[
+                SpaceNightlyContext(
+                    space_id="first_floor",
+                    name="First Floor",
+                    default_mode="occupied",
+                    current_temp=68.0,
+                    active_preset="Butler",
+                    occupied_tonight=[
+                        ScheduleBlock(1260, 1440, "heat_cool", 68.0, 74.0)
+                    ],
+                    occupied_tomorrow=[ScheduleBlock(0, 1440, "heat_cool", 68.0, 74.0)],
+                    unoccupied_tonight=[],
+                    unoccupied_tomorrow=[],
+                )
+            ],
+        ),
+        GuardrailConfig(),
+    )
+    assert '"watch"' in nightly
+    assert '"recheck_at"' in nightly
+    for kind in WatchTriggerKind:
+        assert f"`{kind.value}`" in nightly
+
+    intraday = build_intraday_prompt(
+        IntradayPlanContext(
+            timestamp_iso="2026-12-16T16:30:00-05:00",
+            current_day="wednesday",
+            now_time="16:30:00",
+            trigger_event={"type": "watch_triggered", "reason": "recheck_at"},
+            current_weather={"temperature": 38.0, "entity_id": "weather.home"},
+            spaces=[
+                SpaceIntradayContext(
+                    space_id="first_floor",
+                    name="First Floor",
+                    default_mode="occupied",
+                    current_temp=65.0,
+                    active_preset="Butler",
+                    occupied_remaining=[
+                        ScheduleBlock(990, 1440, "heat_cool", 68.0, 74.0)
+                    ],
+                    unoccupied_remaining=[
+                        ScheduleBlock(990, 1440, "heat_cool", 60.0, 80.0)
+                    ],
+                    current_butler_remaining=[
+                        ScheduleBlock(990, 1440, "heat_cool", 60.0, 80.0)
+                    ],
+                    occupancy_certainty={
+                        "occupied": 70,
+                        "unoccupied": 85,
+                        "contradiction": True,
+                    },
+                    previous_watch_warnings=["recheck_at was omitted; fell back"],
+                )
+            ],
+        ),
+        GuardrailConfig(),
+    )
+    assert '"watch"' in intraday
+    assert '"occupancy_certainty"' in intraday
+    assert '"previous_watch_warnings"' in intraday
+    assert "suspected_occupied" not in intraday
+    assert "suspected_unoccupied" not in intraday
+    for kind in WatchTriggerKind:
+        assert f"`{kind.value}`" in intraday
+
+    brief = build_briefing_prompt(
+        now_iso="2026-12-16T20:00:00-05:00",
+        today_day="wednesday",
+        spaces=[{"space_id": "first_floor", "name": "First Floor"}],
+        upcoming_events=[],
+        speaker="Doug",
+        messages=[{"role": "user", "content": "When I arrive at the train station..."}],
+    )
+    assert '"speaker": "Doug"' in brief
+    assert "search__search" in brief
+    assert "homeassistant__render_template" in brief
+    assert "history__get_history" in brief
+    assert "Sensor Visibility Blind Spot" not in brief
+    for kind in WatchTriggerKind:
+        assert f"`{kind.value}`" in brief

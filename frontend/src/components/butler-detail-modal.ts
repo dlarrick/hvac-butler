@@ -7,6 +7,7 @@ import {
   computeChangedDays,
   formatBlockLine,
   formatFullTimestamp,
+  formatShortTimestamp,
   formatTriggerDetail,
   formatTriggerLabel,
   formatWeatherSummary
@@ -226,6 +227,26 @@ export class ButlerDetailModal extends LitElement {
       border-radius: 6px;
     }
 
+    .watch-strip {
+      font-size: 0.78rem;
+      line-height: 1.4;
+      color: var(--secondary-text-color, #9e9e9e);
+      background: rgba(156, 39, 176, 0.08);
+      border: 1px solid rgba(156, 39, 176, 0.22);
+      padding: 6px 10px;
+      border-radius: 6px;
+    }
+
+    .watch-strip strong {
+      color: #ce93d8;
+      font-weight: 600;
+    }
+
+    .watch-expiry {
+      opacity: 0.85;
+      white-space: nowrap;
+    }
+
     .diff-box {
       display: flex;
       flex-direction: column;
@@ -355,10 +376,33 @@ export class ButlerDetailModal extends LitElement {
 
   private _triggerBadgeClass(entry: JournalEntry): string {
     const t = entry.trigger?.type;
-    if (t === 'presence_change') return 'badge-trigger-presence';
+    if (t === 'presence_change' || t === 'watch_triggered') {
+      return 'badge-trigger-presence';
+    }
     if (t === 'alarm_change') return 'badge-trigger-alarm';
-    if (t === 'calendar_event' || t === 'notebook_updated') return 'badge-trigger-calendar';
+    if (
+      t === 'calendar_event' ||
+      t === 'notebook_updated' ||
+      t === 'baseline_schedule_changed'
+    ) {
+      return 'badge-trigger-calendar';
+    }
     return 'badge-trigger-plan';
+  }
+
+  private _renderWatchStrip(rec: JournalSpaceRecord) {
+    const watch = rec.watch;
+    if (!watch || !watch.watching_summary) return nothing;
+    const expiry = watch.recheck_at_utc
+      ? formatShortTimestamp(watch.recheck_at_utc)
+      : '';
+    return html`
+      <div class="watch-strip">
+        <strong>Watching:</strong> ${watch.watching_summary}${expiry
+          ? html` <span class="watch-expiry">· recheck ${expiry}</span>`
+          : nothing}
+      </div>
+    `;
   }
 
   private _renderSpaceBadges(rec: JournalSpaceRecord) {
@@ -421,6 +465,7 @@ export class ButlerDetailModal extends LitElement {
           ${this._renderSpaceBadges(rec)}
         </div>
         <p class="summary-text">${rec.summary}</p>
+        ${this._renderWatchStrip(rec)}
         ${rec.changed ? this._renderSpaceDiff(rec) : nothing}
       </div>
     `;
@@ -519,6 +564,7 @@ export class ButlerDetailModal extends LitElement {
                           </div>
                         `
                       : nothing}
+                    ${this._renderWatchStrip(selectedRec)}
                     ${this._renderSpaceDiff(selectedRec)}
                   </div>
                 </div>

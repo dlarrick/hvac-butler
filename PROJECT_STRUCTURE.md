@@ -24,6 +24,7 @@ hvac-butler/
 │       ├── brand/                      # Brand assets (icon.png, icon@2x.png, logo.png, logo@2x.png)
 │       ├── frontend/                   # Built Lovelace card bundle (hvac-butler-cards.js)
 │       ├── __init__.py                 # Integration entry setup/unload, frontend & WebSocket registration
+│       ├── butler_llm_api.py           # Private read-only HA 2026.11 native LLM lookup API & O(1) registry checks
 │       ├── button.py                   # On-demand "Run nightly plan now" & "Run intraday check now" buttons
 │       ├── calendar.py                 # Standard HA CalendarEntity (calendar.hvac_butler_notes, delete-only UI)
 │       ├── calendar_store.py           # HA Store-backed Butler calendar events, day_notes & boundary triggers
@@ -38,7 +39,6 @@ hvac-butler/
 │       ├── journal.py                  # HA Store-backed 7-day versioned rolling activity journal
 │       ├── manifest.json               # Home Assistant integration manifest
 │       ├── notebook_store.py           # HA Store-backed standing house & space guidance (Butler's Notebook)
-│       ├── presence.py                 # Deterministic 4-state multi-sensor occupancy tracker & sensor profiles
 │       ├── prompts.py                  # Pure-Python prompt & compact context builders
 │       ├── schedule_store.py           # Native HA schedule.get_schedule reader & ScheduleStorageCollection writer
 │       ├── schedule_utils.py           # Schedule block parsing, slicing, merging, HA payloads
@@ -46,7 +46,9 @@ hvac-butler/
 │       ├── strings.json                # Source UI translation strings
 │       ├── translations/
 │       │   └── en.json                 # English UI translation strings (mirrors strings.json)
-│       └── websocket_api.py            # WebSocket API (hvac_butler/journal, hvac_butler/run_plan)
+│       ├── watch_engine.py             # Pure-Python dual-axis certainty scorer, ephemeral watch engine & capability export
+│       ├── watch_manager.py            # HA runtime watch manager, signal hygiene & on-demand Area subscriptions
+│       └── websocket_api.py            # WebSocket API (hvac_butler/journal, hvac_butler/run_plan, subscribe, brief)
 ├── frontend/                           # Vite + Lit + TypeScript source for custom:hvac-butler-card
 │   ├── package.json
 │   ├── tsconfig.json
@@ -65,6 +67,7 @@ hvac-butler/
 │       └── types.ts                    # Versioned journal, briefing & HA TypeScript types
 └── tests/
     ├── conftest.py                     # Pytest Home Assistant harness fixtures
+    ├── test_butler_llm_api.py          # Private read-only native LLM tools, O(1) checks & watch remediation tests
     ├── test_calendar.py                # Calendar store, CalendarEntity, Call Butler briefing & day_notes tests
     ├── test_config_flow.py             # Onboarding, hvac_fusion pre-population, 2-menu Options Flow tests
     ├── test_coordinator.py             # End-to-end nightly plan, native schedule write, intraday & shadow-mode tests
@@ -74,9 +77,10 @@ hvac-butler/
     ├── test_heuristics.py              # Deterministic non-AI heuristic fallback & LLM outage degradation tests
     ├── test_journal.py                 # Journal persistence, pruning, schema versioning, and WebSocket API tests
     ├── test_notebook.py                # Standing Notebook store, sensor, live inventory & Call Butler note_actions tests
-    ├── test_presence.py                # 4-state occupancy state machine, sensor profiles & wakeup gating tests
-    ├── test_prompts.py                 # Forecast condensation, nightly/intraday prompt tests
-    └── test_schedule_utils.py          # Time parsing, slicing, merging, 7-day payload tests
+    ├── test_prompts.py                 # Forecast condensation, nightly/intraday/briefing prompt & watch contract tests
+    ├── test_schedule_utils.py          # Time parsing, slicing, merging, 7-day payload tests
+    ├── test_watch_engine.py            # Pure-Python dual-axis certainty, watch triggers, capabilities & validation tests
+    └── test_watch_manager.py           # WatchManager hygiene, on-demand Area watches, anti-spam & baseline edit tests
 ```
 
 ## 2. Developer Quick Reference

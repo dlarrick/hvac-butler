@@ -24,7 +24,7 @@ from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
 from custom_components.hvac_butler.diagnostics import (
     async_get_config_entry_diagnostics,
 )
-from custom_components.hvac_butler.presence import SpacePresenceConfig
+from custom_components.hvac_butler.watch_manager import SpaceWatchConfig
 
 
 @pytest.mark.asyncio
@@ -62,9 +62,9 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
     await coordinator.calendar_store.async_load()
     await coordinator.notebook_store.async_load()
     await coordinator.external_calendars.async_load()
-    coordinator.occupancy_tracker.configure(
+    coordinator.watch_manager.configure(
         [
-            SpacePresenceConfig(
+            SpaceWatchConfig(
                 space_id="first_floor",
                 sensors=["binary_sensor.kitchen"],
                 default_mode=MODE_OCCUPIED,
@@ -114,11 +114,15 @@ async def test_diagnostics_export_includes_runtime_occupancy_notebook_and_calend
         "started_at_utc": None,
         "repair_issue_raised": False,
     }
-    assert diag["occupancy"]["first_floor"]["occupancy_state"] == "unoccupied"
+    assert diag["occupancy"]["first_floor"]["certainty"]["occupied"] == 0
+    assert diag["occupancy"]["first_floor"]["certainty"]["unoccupied"] >= 60
+    assert diag["occupancy"]["first_floor"]["watch"]["is_default"] is True
     assert (
         diag["occupancy"]["first_floor"]["sensors"]["binary_sensor.kitchen"]["profile"]
         == "occupancy_slow"
     )
+    assert "lookup_api_enabled" in diag["runtime"]
+    assert "discovered_ancillary" not in diag
     assert len(diag["recent_journal"]) == 1
     assert "raw_response" not in diag["recent_journal"][0]
     assert len(diag["recent_briefings"]) == 1

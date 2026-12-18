@@ -36,10 +36,15 @@ async def async_get_config_entry_diagnostics(
     occupancy_snapshot: dict[str, Any] = {}
     for sp in spaces_summary:
         s_id = sp["space_id"]
-        occ_state = coordinator.occupancy_tracker.get_occupancy_state(s_id)
+        watch = coordinator.watch_manager.get_space_watch(s_id)
+        certainty = coordinator.watch_manager.get_space_certainty(s_id)
         occupancy_snapshot[s_id] = {
-            "occupancy_state": occ_state.value if occ_state is not None else None,
-            "sensors": coordinator.occupancy_tracker.get_space_sensor_states(s_id),
+            "certainty": certainty.to_dict(),
+            "watch": watch.to_dict() if watch is not None else None,
+            "previous_watch_warnings": list(
+                coordinator.watch_manager.get_previous_watch_warnings(s_id)
+            ),
+            "sensors": coordinator.watch_manager.get_space_sensor_states(s_id),
         }
 
     recent_entries = [
@@ -54,6 +59,7 @@ async def async_get_config_entry_diagnostics(
         "last_intraday_run": coordinator.last_intraday_run,
         "last_error": coordinator.last_error,
         "ai_outage": coordinator.get_ai_outage_status(),
+        "lookup_api_enabled": coordinator.lookup_api_supported,
         "last_trigger": coordinator.last_trigger,
         "butler_schedules": dict(coordinator.butler_schedules),
         "configured_calendars": coordinator.configured_calendars,

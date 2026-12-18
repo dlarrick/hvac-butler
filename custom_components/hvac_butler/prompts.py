@@ -22,6 +22,7 @@ from typing import Any
 from .const import DEFAULT_HVAC_MODES, HA_WEATHER_CONDITIONS, ForecastPeriod
 from .guardrails import GuardrailConfig
 from .schedule_utils import ScheduleBlock
+from .watch_engine import format_watch_capabilities_prompt
 
 
 @dataclass(slots=True)
@@ -78,7 +79,8 @@ class SpaceIntradayContext:
     )
     space_notes: str = ""
     presence_sensors: dict[str, Any] = field(default_factory=dict)
-    occupancy_state: str | None = None
+    occupancy_certainty: dict[str, Any] | None = None
+    previous_watch_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -230,7 +232,8 @@ Produce a clean, thoughtful schedule for each space that balances occupant comfo
 Domain Context:
 - **Baselines & Restraint:** `default_mode` selects each space's active baseline (`occupied_schedule` vs. `unoccupied_schedule`, unless notes indicate otherwise). On ordinary, seasonable days for this location and date, the baseline is already well-tuned—prefer leaving it unchanged. When conditions are genuinely unseasonable or notes call for it, use your judgment across thermal pre-conditioning timing (clean shifts rather than noisy micro-steps), operative comfort/solar gain, and mild-weather coasting.
 - **Freeze Protection:** `min_heat_temp` already enforces freeze protection, so there is no need to raise an unoccupied space's setback floor solely for cold weather.
-- **Modes & Deadband:** Only emit `hvac_mode` values listed in `supported_hvac_modes`, preferring the baseline schedule's mode (`"heat_cool"` when supported, unless a baseline block uses `"off"`). In `"heat_cool"`, keep at least `min_deadband` ({guardrails.min_deadband}°F) between `heat_to` and `cool_to`.{calendar_guideline}{playbooks_guideline}"""
+- **Modes & Deadband:** Only emit `hvac_mode` values listed in `supported_hvac_modes`, preferring the baseline schedule's mode (`"heat_cool"` when supported, unless a baseline block uses `"off"`). In `"heat_cool"`, keep at least `min_deadband` ({guardrails.min_deadband}°F) between `heat_to` and `cool_to`.
+- **On-Demand HA Lookups:** If a standing note references an unconfigured entity, HA group, room/area, or zone—or if you need extra attributes from `weather.current.entity_id`—query them on demand with your read-only HA tools rather than guessing.{calendar_guideline}{playbooks_guideline}"""
 
 
 def get_intraday_instruction_prose(
@@ -258,9 +261,10 @@ def get_intraday_instruction_prose(
 2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, alarm state, `calendar_events`, or actual weather diverge meaningfully from both `planned_schedule_remaining` and `current_butler_schedule_remaining`.
 
 Domain Context:
-- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `suspected_occupied` or `suspected_unoccupied` wakeups. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `calendar_events`, and `reference_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
+- **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `recheck_at` expirations or ambiguous occupancy scores. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `calendar_events`, and `reference_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
 - **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. On an `armed_away` → `disarmed` (or `armed_home`) arrival transition, room presence sensors naturally still show prior vacancy until they react—transition each space to its `default_mode` baseline (preserving any applicable planned/calendar adjustments) rather than treating pre-arrival sensor vacancy as proof nobody is home. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
-- **Occupancy Semantics:** `default_mode` is each space's default bias—normally-occupied spaces assume someone is home unless clear evidence says otherwise, while normally-unoccupied spaces assume vacancy unless sustained occupancy or a calendar/note says otherwise. `suspected_occupied` and `suspected_unoccupied` are lower-confidence intermediate states, so require stronger confirmation before flipping against a space's default bias.{calendar_bullet}{playbooks_bullet}
+- **Dual-Axis Occupancy Certainty & `default_mode`:** `default_mode` is each space's default bias—normally-occupied spaces assume someone is home unless clear evidence says otherwise, while normally-unoccupied spaces assume vacancy unless sustained occupancy or a calendar/note says otherwise. `occupancy_certainty` scores `occupied` (0–100) and `unoccupied` (0–100) independently: lights/switches are capped at 70 occupied (playing `media_player` can score higher, e.g. 75), none of lights/switches/media players can prove vacancy alone, and `contradiction: true` flags conflicting signals (e.g., `armed_away` while a light is on)—inspect context rather than blindly trusting either axis. If `previous_watch_warnings` is present on a space, fix those issues in your new `watch`.
+- **On-Demand HA Lookups:** If a standing note references an unconfigured entity, HA group, room/area, or zone—or if you need extra attributes from `current_weather.entity_id`—query them on demand with your read-only HA tools rather than guessing.{calendar_bullet}{playbooks_bullet}
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
 
 
@@ -332,11 +336,14 @@ def build_nightly_prompt(
         include_calendar_events=bool(context.calendar_events),
         include_playbooks_guideline=bool(context.reference_playbooks),
     )
+    watch_spec = format_watch_capabilities_prompt()
 
     return f"""You are the HVAC Butler, a contextual climate planner for a smart home.
 {window_intro}
 
 {prose}
+
+{watch_spec}
 
 Strict Guardrails:
 - Every schedule block must be: {{"from": "HH:MM:SS", "to": "HH:MM:SS", "data": {{"hvac_mode": "heat_cool"|"heat"|"cool"|"off", "heat_to": number, "cool_to": number}}}}.
@@ -350,7 +357,12 @@ Output ONLY valid JSON matching this exact structure:
     "<space_id>": {{
       "tonight_remaining": [ ...blocks... ],
       "tomorrow": [ ...blocks... ],
-      "daily_plan_summary": "1 concise sentence if unchanged, or 1-2 sentences if adjusted explaining what changed and why."
+      "daily_plan_summary": "1 concise sentence if unchanged, or 1-2 sentences if adjusted explaining what changed and why.",
+      "watch": {{
+        "triggers": [ ...0 or more watch triggers... ],
+        "recheck_at": "YYYY-MM-DDTHH:MM:SS±HH:MM",
+        "watching_summary": "1 short sentence describing what the sub-butler is waiting for."
+      }}
     }}
   }}
 }}
@@ -394,8 +406,13 @@ def build_intraday_prompt(
                 "active_preset": s.active_preset,
                 "space_notes": s.space_notes,
                 **(
-                    {"occupancy_state": s.occupancy_state}
-                    if s.occupancy_state is not None
+                    {"occupancy_certainty": dict(s.occupancy_certainty)}
+                    if s.occupancy_certainty is not None
+                    else {}
+                ),
+                **(
+                    {"previous_watch_warnings": list(s.previous_watch_warnings)}
+                    if s.previous_watch_warnings
                     else {}
                 ),
                 **(
@@ -442,16 +459,20 @@ def build_intraday_prompt(
         include_calendar_events=bool(context.calendar_events),
         include_playbooks_bullet=bool(context.reference_playbooks),
     )
+    watch_spec = format_watch_capabilities_prompt()
 
     return f"""You are the HVAC Butler Intraday Reviser.
-You wake up on intraday events (see `trigger_event`) to decide whether to revise today's remaining schedule (`{context.now_time}` to `24:00:00`) and/or trigger a temporary `comfort_boost`.
+You wake up on intraday events (see `trigger_event`) to decide whether to revise today's remaining schedule (`{context.now_time}` to `24:00:00`), trigger a temporary `comfort_boost`, and delegate the next per-space `watch` to your sub-butler.
 
 {prose}
+
+{watch_spec}
 
 Available Actions per Space:
 1. `schedule_updates`: Replacement blocks covering `{context.now_time}` through `24:00:00`, or `null` if no change is needed. Only emit `hvac_mode` values listed in `supported_hvac_modes` (preferring the baseline schedule's mode).
 2. `comfort_boost`: {{"feeling": "too_cold"|"too_hot", "delta_f": number, "duration_minutes": number}}, or `null` if not needed.
 3. `intraday_explanation`: 1 concise sentence if no change is needed, or 1-2 sentences if adjusted explaining what changed and why.
+4. `watch`: Required ephemeral wake delegation (`triggers`, required timezone-aware `recheck_at`, and concise `watching_summary`) so the sub-butler keeps quiet periods silent until something meaningful changes or `recheck_at` expires.
 
 Strict Guardrails:
 - Every block must have `from < to`, no overlaps, and cover `{context.now_time}` to `24:00:00` cleanly.
@@ -463,7 +484,12 @@ Output ONLY valid JSON matching this exact structure:
     "<space_id>": {{
       "schedule_updates": [ ...blocks... ] | null,
       "comfort_boost": {{ "feeling": "too_cold", "delta_f": 2.0, "duration_minutes": 60 }} | null,
-      "intraday_explanation": "1-2 sentence freeform explanation."
+      "intraday_explanation": "1-2 sentence freeform explanation.",
+      "watch": {{
+        "triggers": [ ...0 or more watch triggers... ],
+        "recheck_at": "YYYY-MM-DDTHH:MM:SS±HH:MM",
+        "watching_summary": "1 short sentence describing what the sub-butler is waiting for."
+      }}
     }}
   }}
 }}
@@ -485,6 +511,7 @@ def build_briefing_prompt(
     standing_notes: list[dict[str, Any]] | None = None,
     pending_calendar_questions: list[dict[str, Any]] | None = None,
     location_context: dict[str, Any] | None = None,
+    speaker: str | None = None,
     finalize: bool = False,
 ) -> str:
     """Build the unified 'Call Butler' prompt for calendar events, standing guidance & playbooks."""
@@ -492,6 +519,7 @@ def build_briefing_prompt(
     payload: dict[str, Any] = {
         "current_timestamp": now_iso,
         "today_day_of_week": today_day,
+        **({"speaker": speaker} if speaker else {}),
         **({"location_climate": location_context} if location_context else {}),
         "guardrails": {
             "min_heat_temp": active_guardrails.min_heat_temp,
@@ -523,6 +551,7 @@ def build_briefing_prompt(
         include_calendar_events=True,
         include_playbooks_bullet=True,
     )
+    watch_spec = format_watch_capabilities_prompt()
 
     weather_slugs = ", ".join(f"`{c}`" for c in HA_WEATHER_CONDITIONS)
 
@@ -555,12 +584,15 @@ How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
 [Intraday Reviser — wakes on live sensor/alarm/calendar events for today's remaining hours]
 {intraday_prose}
 
-[Sensor Visibility Blind Spot]
-- `configured_entities` in Context below is the exact live table of entities currently exposed to you (with fresh `current_state` sampled on every turn). If a sensor is not in `configured_entities`, your runtime agents cannot see it.
+[HA Visibility & Sub-Butler Watch Capabilities]
+- `configured_entities` in Context below lists the core HVAC, weather, alarm, calendar, and space presence entities configured in HVAC Butler.
+- Both you and your runtime agents also have strictly read-only Home Assistant lookup tools (`search__search` and `homeassistant__render_template`; you additionally have `history__get_history` when recorder is available) to inspect ANY enabled HA entity, HA group, room/area, zone, `person.*` tracker, `lock.*`, power sensor, or light on demand.
+
+{watch_spec}
 ---
 
 Guidelines:
-- **Ground every item before filing:** Check each piece of input against `spaces`, `configured_entities`, and `guardrails`. Ask 1–2 sharp clarifying questions if essential details are missing, be transparent if a requested signal isn't in `configured_entities` (you can inspect live `current_state` across turns if they toggle a sensor), and politely decline requests outside HVAC Butler's Tier 3 schedule & `comfort_boost` authority rather than saving dead notes.
+- **Ground every item before filing:** Check each request against `spaces`, `configured_entities`, `guardrails`, and—whenever the homeowner references an unconfigured sensor, light, lock, person tracker, zone, group, or room—look it up with your read-only HA tools first (and use `history__get_history` if helpful to verify active/idle thresholds). Ask 1–2 sharp clarifying questions to confirm exact entities/areas/outcomes (e.g. which lamps or spaces they mean), tell them plainly if a required HA entity or zone does not exist yet so they can add it in Home Assistant, and record verified exact `entity_id`s, canonical `area_id`s, or zone names in concise plain-English Notebook notes so your runtime agents can delegate watches cleanly. Politely decline requests outside HVAC Butler's Tier 3 schedule & `comfort_boost` authority rather than saving dead notes.
 - **Trust existing context & don't over-question:** Don't ask about details already covered by `standing_notes` or routine occupancy handled by configured entities. Once you have enough detail, confirm concisely what you will record, set `ready_to_commit: true`, and emit the actions.
 - **Playbooks vs. notes & calendar entries:** Store reusable instructions for named events or weather situations once as `scope: "playbook"` with a clear `name`, and reference it from calendar entries via `"playbook"`. For weather-driven playbooks, set `"triggers"` as a conservative, location-aware inclusion gate (all specified keys must match; `conditions` matches any listed Home Assistant weather slug: {weather_slugs}). Leave `"triggers": null` for calendar-only playbooks.
 - **Household Roster & People (`people`):** Keep the standing household roster (who normally lives in the house, plus who owns each external calendar) as a `scope: "house"` standing note; if missing and relevant, ask once and record it. Record temporary visitors (overnight or multi-day guests, housesitters) as single- or multi-day calendar events with `"people": {{"<guest>": "home"}}` (and any guest room in `"spaces"`). Record an individual's away outing as `"people": {{"<person>": "away"}}` and leave `"spaces"` empty unless a specific room is also affected.

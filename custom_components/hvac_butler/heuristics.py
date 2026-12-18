@@ -1,7 +1,8 @@
 """Pure-Python deterministic heuristic fallback planners for HVAC Butler.
 
-Used automatically when the cloud/local AI task is unavailable, rate-limited,
-or unconfigured so core MVP climate behaviors continue operating reliably.
+Strictly non-AI outage fallback: NEVER feeds into or filters context for the AI.
+Invoked only when the cloud/local AI task is unavailable, rate-limited, or errors
+out so basic alarm, occupancy, and extreme-weather behaviors keep running safely.
 """
 
 from __future__ import annotations
@@ -13,25 +14,31 @@ from homeassistant.components.climate import HVACMode
 from homeassistant.const import STATE_OFF, STATE_ON
 
 from .const import (
-    ACTIVE_PRESENCE_STATES,
     AWAY_ALARM_STATES,
     HOME_ALARM_STATES,
+    INVALID_ENTITY_STATES,
     MODE_OCCUPIED,
     SEVERE_WINTRY_CONDITIONS,
     STORM_WEATHER_CONDITIONS,
     ForecastPeriod,
-    OccupancyState,
+    SensorProfileKind,
     TriggerType,
 )
 from .guardrails import GuardrailConfig
 from .prompts import IntradayPlanContext, NightlyPlanContext
 from .schedule_utils import ScheduleBlock
+from .watch_engine import classify_entity_archetype, is_entity_active
 
 
 def _extract_weather_metrics(
     weather_summary: dict[str, Any],
 ) -> tuple[float | None, float | None, float | None, float | None, set[str]]:
-    """Extract (overnight_min, day_min, day_max, wind_max, conditions) from weather_summary."""
+    """Collapse summary weather buckets into coarse outage-fallback extremes.
+
+    Guesses worst-case overnight low, daytime min/max temperature, peak wind,
+    and active weather condition slugs from whatever forecast granularity is
+    present (hourly periods -> daily forecast -> current observation).
+    """
     periods = weather_summary.get("periods") or {}
     daily = weather_summary.get("tomorrow_daily") or {}
     current = weather_summary.get("current") or {}
@@ -94,7 +101,12 @@ def _extract_weather_metrics(
 def _shift_morning_warmup_earlier(
     blocks: list[ScheduleBlock], shift_min: int
 ) -> tuple[list[ScheduleBlock], int]:
-    """Shift the first morning warm-up boundary (04:00–10:00) earlier by up to `shift_min`."""
+    """Guess the morning wake-up transition and shift it earlier for cold mornings.
+
+    Heuristic guess: treats the first >=2°F heating step-up between 04:00 and
+    10:00 as the household's morning recovery boundary and pulls it earlier by
+    up to `shift_min` (leaving at least 15m in the prior block).
+    """
     out = [replace(b) for b in blocks]
     for idx in range(1, len(out)):
         prev = out[idx - 1]
@@ -119,7 +131,12 @@ def _shift_morning_warmup_earlier(
 def _shift_precool_earlier(
     blocks: list[ScheduleBlock], shift_min: int
 ) -> tuple[list[ScheduleBlock], int]:
-    """Shift the first daytime cooling step-down (06:00–18:00) earlier by up to `shift_min`."""
+    """Guess the daytime cooling start and shift it earlier on hot days.
+
+    Heuristic guess: treats the first >=2°F cooling step-down between 06:00 and
+    18:00 as the daytime cooling transition and pulls it earlier by up to
+    `shift_min` to pre-cool before peak afternoon load.
+    """
     out = [replace(b) for b in blocks]
     for idx in range(1, len(out)):
         prev = out[idx - 1]
@@ -144,7 +161,12 @@ def _shift_precool_earlier(
 def _apply_occupied_heat_offset(
     blocks: list[ScheduleBlock], delta_f: float
 ) -> tuple[list[ScheduleBlock], bool]:
-    """Add `+delta_f` to occupied (highest-tier) heating blocks without raising sleep setbacks."""
+    """Guess which heating blocks are occupied daytime comfort vs. sleep setbacks.
+
+    Heuristic guess: assumes any active heating block within 1°F of the day's
+    highest `heat_to` setpoint is an occupied comfort block (and cooler blocks
+    are sleep/away setbacks), adding `+delta_f` only to that upper tier.
+    """
     heat_vals = [
         b.heat_to
         for b in blocks
@@ -172,7 +194,16 @@ def build_heuristic_nightly_plan(
     context: NightlyPlanContext,
     guardrails: GuardrailConfig,
 ) -> dict[str, Any]:
-    """Build a deterministic nightly plan matching the AI JSON contract."""
+    """Outage-only nightly schedule fallback using hardcoded weather thresholds.
+
+    Guesses three conservative adjustments on normally-occupied spaces (ignoring
+    calendar/notebook prose since no AI is available):
+    - Overnight low <=20°F (<=5°F): pull guessed morning warm-up 30m (45m) earlier.
+    - Daytime low <=35°F with >=20 mph wind or storm: add +1°F (+2°F if severe)
+      to guessed occupied heating blocks for draft/radiant chill.
+    - Daytime high >=90°F: pull guessed pre-cooling 30m earlier.
+    Normally-unoccupied spaces stay on their unoccupied baseline unchanged.
+    """
     overnight_min, day_min, day_max, wind_max, conditions = _extract_weather_metrics(
         context.weather_summary
     )
@@ -290,7 +321,12 @@ def _needs_unoccupied_shift(
     current_blocks: list[ScheduleBlock],
     unoccupied_blocks: list[ScheduleBlock],
 ) -> bool:
-    """Return True if current_blocks is more conditioned than unoccupied_blocks."""
+    """Guess whether shifting to `unoccupied_blocks` would actually save energy.
+
+    Heuristic guess: compares each active current block against the highest heat
+    and lowest cool setpoint in `unoccupied_blocks` (+0.5°F margin) so an already
+    set-back schedule is not pointlessly overwritten.
+    """
     if not unoccupied_blocks or current_blocks == unoccupied_blocks:
         return False
     unocc_max_heat = max(
@@ -323,7 +359,16 @@ def build_heuristic_intraday_revision(
     context: IntradayPlanContext,
     guardrails: GuardrailConfig,
 ) -> dict[str, Any]:
-    """Build a deterministic intraday revision matching the AI JSON contract."""
+    """Outage-only intraday fallback guessing occupancy intent without AI context.
+
+    Ignores calendar notes, standing notebook guidance, and playbooks (which
+    require an LLM). Guesses schedule mode purely from hard signals in order:
+    1. Alarm armed away/vacation -> switch to unoccupied schedule.
+    2. Alarm transitioning away -> home/disarmed -> restore `default_mode` baseline.
+    3. Watch/presence/manual triggers -> guess occupied vs. vacant from dual-axis
+       certainty thresholds (55/75 biased by `default_mode`) or raw live sensors
+       when certainty is absent, never issuing `comfort_boost`.
+    """
     del guardrails  # Clamping and deadband enforcement are handled by guardrails.py
     trig = context.trigger_event or {}
     trig_type = str(trig.get("type", "")).lower()
@@ -340,10 +385,34 @@ def build_heuristic_intraday_revision(
 
         has_sensors = bool(space.presence_sensors)
         any_on = any(
-            str(v.get("state", "")).lower() in ACTIVE_PRESENCE_STATES
-            for v in space.presence_sensors.values()
+            is_entity_active(eid, str(v.get("state", "")))
+            for eid, v in space.presence_sensors.items()
         )
-        all_off = has_sensors and not any_on
+        vacancy_capable = [
+            eid
+            for eid, v in space.presence_sensors.items()
+            if classify_entity_archetype(
+                eid,
+                str(v.get("device_class") or "") or None,
+                str(v.get("profile") or "") or None,
+            )
+            in (
+                SensorProfileKind.OCCUPANCY_SLOW,
+                SensorProfileKind.MOTION_PIR,
+                SensorProfileKind.PRESENCE_MMWAVE,
+            )
+        ]
+        all_vacancy_off = (
+            bool(vacancy_capable)
+            and all(
+                str(space.presence_sensors[eid].get("state", "")).strip().lower()
+                == STATE_OFF
+                and str(space.presence_sensors[eid].get("state", "")).strip().lower()
+                not in INVALID_ENTITY_STATES
+                for eid in vacancy_capable
+            )
+            and not any_on
+        )
 
         updates: list[dict[str, Any]] | None = None
         explanation = "Maintained current schedule (heuristic fallback)."
@@ -385,47 +454,35 @@ def build_heuristic_intraday_revision(
                     "(heuristic fallback)."
                 )
 
-        # 3. Presence transitions & manual checks (4-state occupancy aware)
-        elif trig_type in (TriggerType.PRESENCE_CHANGE, TriggerType.MANUAL_INTRADAY):
-            occ_state = (
-                str(
-                    trig.get("occupancy_state")
-                    or trig.get("to")
-                    or trig.get("state")
-                    or ""
-                ).lower()
-                if trig_type == TriggerType.PRESENCE_CHANGE
-                else str(space.occupancy_state or "").lower()
-            )
-            if not occ_state and trig_type == TriggerType.MANUAL_INTRADAY:
-                if any_on:
-                    occ_state = OccupancyState.OCCUPIED
-                elif all_off:
-                    occ_state = OccupancyState.UNOCCUPIED
+        # 3. Watch triggers, presence signals & manual checks (certainty + live sensors)
+        elif trig_type in (
+            TriggerType.WATCH_TRIGGERED,
+            TriggerType.PRESENCE_CHANGE,
+            TriggerType.MANUAL_INTRADAY,
+        ):
+            cert = space.occupancy_certainty
+            cert_occ = int(cert.get("occupied", 0)) if isinstance(cert, dict) else 0
+            cert_unocc = int(cert.get("unoccupied", 0)) if isinstance(cert, dict) else 0
 
-            if occ_state == OccupancyState.SUSPECTED_OCCUPIED:
-                if space.default_mode == MODE_OCCUPIED:
-                    if (has_unocc and curr == unocc) or not curr:
-                        updates = [b.to_ha_dict() for b in occ]
-                        explanation = (
-                            "Presence detected; resumed occupied schedule "
-                            "(heuristic fallback)."
-                        )
-                    else:
-                        explanation = (
-                            "Presence active; preserved current occupied/planned schedule "
-                            "(heuristic fallback)."
-                        )
-                else:
-                    explanation = (
-                        "Suspected brief presence in normally-unoccupied space; "
-                        "holding unoccupied schedule until sustained (heuristic fallback)."
-                    )
-            elif occ_state in (OccupancyState.OCCUPIED, STATE_ON):
+            occ_threshold = 55 if space.default_mode == MODE_OCCUPIED else 75
+            unocc_threshold = 55 if trig_type == TriggerType.WATCH_TRIGGERED else 75
+
+            occupied_signal = (
+                (cert is not None and cert_occ >= occ_threshold)
+                or (cert is None and any_on)
+                or (cert is None and not has_sensors and trig_to == STATE_ON)
+            )
+            vacant_signal = (
+                (cert is not None and cert_unocc >= unocc_threshold and cert_occ < 50)
+                or (cert is None and all_vacancy_off)
+                or (cert is None and not has_sensors and trig_to == STATE_OFF)
+            )
+
+            if occupied_signal:
                 if (has_unocc and curr == unocc) or not curr:
                     updates = [b.to_ha_dict() for b in occ]
                     explanation = (
-                        "Sustained presence detected; switched to occupied schedule "
+                        "Presence detected; switched to occupied schedule "
                         "(heuristic fallback)."
                     )
                 else:
@@ -433,12 +490,7 @@ def build_heuristic_intraday_revision(
                         "Presence active; preserved current occupied/planned schedule "
                         "(heuristic fallback)."
                     )
-            elif occ_state == OccupancyState.SUSPECTED_UNOCCUPIED:
-                explanation = (
-                    "Initial vacancy detected; holding current schedule until "
-                    "confirmed unoccupied (heuristic fallback)."
-                )
-            elif occ_state in (OccupancyState.UNOCCUPIED, STATE_OFF):
+            elif vacant_signal:
                 if has_unocc and _needs_unoccupied_shift(curr, unocc):
                     updates = [b.to_ha_dict() for b in unocc]
                     explanation = (

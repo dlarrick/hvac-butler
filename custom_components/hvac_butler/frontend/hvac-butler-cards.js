@@ -668,6 +668,12 @@ function formatShortTimestamp(iso) {
   if (isYesterday) {
     return `Yesterday ${timeStr}`;
   }
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  const isTomorrow = date.getFullYear() === tomorrow.getFullYear() && date.getMonth() === tomorrow.getMonth() && date.getDate() === tomorrow.getDate();
+  if (isTomorrow) {
+    return `Tomorrow ${timeStr}`;
+  }
   const dayStr = date.toLocaleDateString([], { weekday: "short" });
   return `${dayStr} ${timeStr}`;
 }
@@ -695,6 +701,10 @@ function formatTriggerLabel(trigger) {
     case "scheduled_plan":
     case "manual_plan":
       return "Plan";
+    case "watch_triggered":
+      return trigger.reason === "recheck_at" ? "Recheck" : "Watch";
+    case "baseline_schedule_changed":
+      return "Schedule Edit";
     case "presence_change":
       return "Presence";
     case "alarm_change":
@@ -719,6 +729,20 @@ function formatTriggerDetail(trigger) {
   }
   if (trigger.type === "scheduled_plan") {
     return "Scheduled nightly macro-plan";
+  }
+  if (trigger.type === "watch_triggered") {
+    if (trigger.reason === "recheck_at") {
+      const ctx = trigger.watching_summary ? ` (${trigger.watching_summary})` : "";
+      return `Scheduled watch recheck expired${ctx}`;
+    }
+    if (trigger.matched_trigger) {
+      return `Watch triggered: ${trigger.matched_trigger}`;
+    }
+    return "Triggered by space watch";
+  }
+  if (trigger.type === "baseline_schedule_changed") {
+    const summary = trigger.summary ? `: ${trigger.summary}` : "";
+    return `Triggered by baseline schedule edit${summary}`;
   }
   if (trigger.type === "presence_change") {
     const sensor = trigger.sensor || "presence sensor";
@@ -863,9 +887,13 @@ let ButlerTimelineView = class extends i {
   _triggerBadgeClass(entry) {
     var _a2;
     const t2 = (_a2 = entry.trigger) == null ? void 0 : _a2.type;
-    if (t2 === "presence_change") return "badge-trigger-presence";
+    if (t2 === "presence_change" || t2 === "watch_triggered") {
+      return "badge-trigger-presence";
+    }
     if (t2 === "alarm_change") return "badge-trigger-alarm";
-    if (t2 === "calendar_event" || t2 === "notebook_updated") return "badge-trigger-calendar";
+    if (t2 === "calendar_event" || t2 === "notebook_updated" || t2 === "baseline_schedule_changed") {
+      return "badge-trigger-calendar";
+    }
     return "badge-trigger-plan";
   }
   _renderEntryRow(entry) {
@@ -1316,10 +1344,24 @@ let ButlerDetailModal = class extends i {
   _triggerBadgeClass(entry) {
     var _a2;
     const t2 = (_a2 = entry.trigger) == null ? void 0 : _a2.type;
-    if (t2 === "presence_change") return "badge-trigger-presence";
+    if (t2 === "presence_change" || t2 === "watch_triggered") {
+      return "badge-trigger-presence";
+    }
     if (t2 === "alarm_change") return "badge-trigger-alarm";
-    if (t2 === "calendar_event" || t2 === "notebook_updated") return "badge-trigger-calendar";
+    if (t2 === "calendar_event" || t2 === "notebook_updated" || t2 === "baseline_schedule_changed") {
+      return "badge-trigger-calendar";
+    }
     return "badge-trigger-plan";
+  }
+  _renderWatchStrip(rec) {
+    const watch = rec.watch;
+    if (!watch || !watch.watching_summary) return A;
+    const expiry = watch.recheck_at_utc ? formatShortTimestamp(watch.recheck_at_utc) : "";
+    return b`
+      <div class="watch-strip">
+        <strong>Watching:</strong> ${watch.watching_summary}${expiry ? b` <span class="watch-expiry">· recheck ${expiry}</span>` : A}
+      </div>
+    `;
   }
   _renderSpaceBadges(rec) {
     return b`
@@ -1367,6 +1409,7 @@ let ButlerDetailModal = class extends i {
           ${this._renderSpaceBadges(rec)}
         </div>
         <p class="summary-text">${rec.summary}</p>
+        ${this._renderWatchStrip(rec)}
         ${rec.changed ? this._renderSpaceDiff(rec) : A}
       </div>
     `;
@@ -1444,6 +1487,7 @@ let ButlerDetailModal = class extends i {
                             ${selectedRec.comfort_boost.applied ? "— applied" : "— not applied (space not on Butler preset)"}
                           </div>
                         ` : A}
+                    ${this._renderWatchStrip(selectedRec)}
                     ${this._renderSpaceDiff(selectedRec)}
                   </div>
                 </div>
@@ -1703,6 +1747,26 @@ ButlerDetailModal.styles = i$3`
       background: rgba(255, 112, 67, 0.1);
       padding: 6px 10px;
       border-radius: 6px;
+    }
+
+    .watch-strip {
+      font-size: 0.78rem;
+      line-height: 1.4;
+      color: var(--secondary-text-color, #9e9e9e);
+      background: rgba(156, 39, 176, 0.08);
+      border: 1px solid rgba(156, 39, 176, 0.22);
+      padding: 6px 10px;
+      border-radius: 6px;
+    }
+
+    .watch-strip strong {
+      color: #ce93d8;
+      font-weight: 600;
+    }
+
+    .watch-expiry {
+      opacity: 0.85;
+      white-space: nowrap;
     }
 
     .diff-box {

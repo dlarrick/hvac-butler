@@ -4,9 +4,12 @@
   "after_dependencies": [
     "ai_task",
     "frontend",
+    "history",
     "http",
     "hvac_fusion",
-    "schedule"
+    "recorder",
+    "schedule",
+    "search"
   ],
   "categories": [
     "climate"
@@ -22,5 +25,5 @@
   "issue_tracker": "https://github.com/dlarrick/hvac-butler/issues",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.2.2"
+  "version": "0.3.0"
 }

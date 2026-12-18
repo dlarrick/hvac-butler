@@ -51,6 +51,16 @@ export interface ComfortBoostRecord {
   applied?: boolean;
 }
 
+export interface SpaceWatchRecord {
+  space_id?: string;
+  watching_summary: string;
+  recheck_at_utc: string;
+  trigger_count?: number;
+  triggers?: Record<string, unknown>[];
+  is_default?: boolean;
+  is_safety_ceiling?: boolean;
+}
+
 export interface JournalSpaceRecord {
   name: string;
   changed: boolean;
@@ -59,6 +69,7 @@ export interface JournalSpaceRecord {
   locked?: boolean;
   comfort_boost?: ComfortBoostRecord | null;
   guardrail_notes?: string[];
+  watch?: SpaceWatchRecord | null;
   before_blocks?: Record<string, ScheduleBlock[]>;
   after_blocks?: Record<string, ScheduleBlock[]>;
 }
@@ -68,6 +79,8 @@ export interface JournalTrigger {
     | 'scheduled_plan'
     | 'manual_plan'
     | 'manual_intraday'
+    | 'watch_triggered'
+    | 'baseline_schedule_changed'
     | 'presence_change'
     | 'alarm_change'
     | 'calendar_event'
@@ -83,6 +96,9 @@ export interface JournalTrigger {
   to?: string;
   phase?: string;
   summary?: string;
+  reason?: string;
+  matched_trigger?: string | null;
+  watching_summary?: string;
   [key: string]: unknown;
 }
 

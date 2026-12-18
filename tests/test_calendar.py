@@ -281,6 +281,13 @@ async def test_calendar_entity_brief_commit_and_day_notes_integration(
                             "schedule_updates": None,
                             "comfort_boost": None,
                             "intraday_explanation": "Honored calendar note.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": (
+                                    dt_util.now() + timedelta(hours=3)
+                                ).isoformat(),
+                                "watching_summary": "Honoring guest calendar event.",
+                            },
                         }
                     }
                 }
@@ -534,6 +541,13 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
                                 "tonight_remaining": [],
                                 "tomorrow": [],
                                 "daily_plan_summary": "Refreshed plan without Movie Night.",
+                                "watch": {
+                                    "triggers": [],
+                                    "recheck_at": (
+                                        dt_util.now() + timedelta(hours=3)
+                                    ).isoformat(),
+                                    "watching_summary": "Re-check after plan.",
+                                },
                             }
                         }
                     }
@@ -547,6 +561,13 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
                             "schedule_updates": None,
                             "comfort_boost": None,
                             "intraday_explanation": "Reconciled with live state.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": (
+                                    dt_util.now() + timedelta(hours=3)
+                                ).isoformat(),
+                                "watching_summary": "Re-check after reconcile.",
+                            },
                         }
                     }
                 }

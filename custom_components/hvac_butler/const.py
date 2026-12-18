@@ -25,7 +25,7 @@ from homeassistant.components.weather.const import (
     ATTR_CONDITION_WINDY,
     ATTR_CONDITION_WINDY_VARIANT,
 )
-from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN, Platform
 
 DOMAIN = "hvac_butler"
 DEFAULT_NAME = "HVAC Butler"
@@ -86,10 +86,12 @@ class JournalKind(StrEnum):
 class TriggerType(StrEnum):
     """Canonical planner and intraday wakeup trigger types."""
 
+    WATCH_TRIGGERED = "watch_triggered"
     PRESENCE_CHANGE = "presence_change"
     ALARM_CHANGE = "alarm_change"
     CALENDAR_EVENT = "calendar_event"
     NOTEBOOK_UPDATED = "notebook_updated"
+    BASELINE_SCHEDULE_CHANGED = "baseline_schedule_changed"
     MANUAL_INTRADAY = "manual_intraday"
     MANUAL_PLAN = "manual_plan"
     SCHEDULED_PLAN = "scheduled_plan"
@@ -134,15 +136,6 @@ class ExternalEventState(StrEnum):
     IMPORTED = "imported"
     IGNORED = "ignored"
     NEEDS_CLARIFICATION = "needs_clarification"
-
-
-class OccupancyState(StrEnum):
-    """Canonical 4-state occupancy signal delivered to the policy layer."""
-
-    UNOCCUPIED = "unoccupied"
-    SUSPECTED_OCCUPIED = "suspected_occupied"
-    OCCUPIED = "occupied"
-    SUSPECTED_UNOCCUPIED = "suspected_unoccupied"
 
 
 class SensorProfileKind(StrEnum):
@@ -216,6 +209,49 @@ class SpaceMenuAction(StrEnum):
     EDIT_PREFIX = "edit_"
 
 
+class WatchTriggerKind(StrEnum):
+    """Supported ephemeral watch trigger types."""
+
+    ENTITY = "entity"
+    AREA = "area"
+    NUMERIC = "numeric"
+    CERTAINTY = "certainty"
+    ALL_OF = "all_of"
+
+
+class AreaCondition(StrEnum):
+    """Aggregate state conditions for HA Area watch triggers."""
+
+    ANY_ON = "any_on"
+    ALL_OFF = "all_off"
+
+
+class CertaintyAxis(StrEnum):
+    """Dual-axis occupancy certainty dimensions."""
+
+    OCCUPIED = "occupied"
+    UNOCCUPIED = "unoccupied"
+
+
+class WatchWakeReason(StrEnum):
+    """Why an ephemeral space watch decided to wake (or renew)."""
+
+    TRIGGER = "trigger"
+    RECHECK_AT = "recheck_at"
+    LEASE_EXPIRED = "lease_expired"
+
+
+class CertaintySourceKind(StrEnum):
+    """Non-sensor evidence source kinds for dual-axis certainty scoring."""
+
+    ALARM = "alarm"
+
+
+BUTLER_LOOKUP_API_ID = f"{DOMAIN}_lookup"
+BUTLER_BRIEFING_LOOKUP_API_ID = f"{DOMAIN}_briefing_lookup"
+BUTLER_LOOKUP_API_NAME = "HVAC Butler Home Assistant Lookup"
+
+
 # Canonical Home Assistant state & condition groupings
 DEFAULT_HVAC_MODES: tuple[str, ...] = (
     HVACMode.HEAT_COOL,
@@ -276,6 +312,21 @@ INVALID_ENTITY_STATES: frozenset[str] = frozenset(
     {STATE_UNKNOWN, STATE_UNAVAILABLE, "none", ""}
 )
 ACTIVE_PRESENCE_STATES: frozenset[str] = frozenset({STATE_ON, MediaPlayerState.PLAYING})
+SUPPLEMENTAL_PRESENCE_DOMAINS: frozenset[str] = frozenset(
+    {
+        Platform.LIGHT,
+        Platform.SWITCH,
+        Platform.MEDIA_PLAYER,
+    }
+)
+WATCHABLE_AREA_DOMAINS: frozenset[str] = frozenset(
+    {
+        Platform.LIGHT,
+        Platform.SWITCH,
+        Platform.MEDIA_PLAYER,
+        Platform.BINARY_SENSOR,
+    }
+)
 
 # Baked-in operational defaults (intentionally not exposed as UI knobs in MVP)
 NIGHTLY_PLAN_HOUR = 21
@@ -299,6 +350,24 @@ INTRADAY_COOLDOWN_PERIOD = timedelta(minutes=INTRADAY_COOLDOWN_MINUTES)
 PLAN_MAX_AGE = timedelta(hours=30)
 AI_OUTAGE_REPAIR_THRESHOLD = timedelta(hours=6)
 AI_OUTAGE_ISSUE_ID = "ai_outage"
+
+# Ephemeral watch engine & signal hygiene defaults
+DEFAULT_WATCH_TTL = timedelta(hours=4)
+MAX_WATCH_TTL = timedelta(hours=12)
+MIN_WATCH_RECHECK = timedelta(minutes=1)
+MAX_WATCH_TRIGGERS = 10
+MAX_ALL_OF_LEAVES = 4
+MAX_WATCH_FOR_MINUTES = 720
+CERTAINTY_CONTRADICTION_THRESHOLD = 50
+UNAVAILABLE_GRACE_PERIOD = timedelta(hours=1)
+STATE_CHANGE_COALESCE_PERIOD = timedelta(seconds=5)
+REGISTRY_REFRESH_DEBOUNCE = timedelta(seconds=2)
+RECENT_TRANSITIONS_WINDOW = timedelta(minutes=60)
+MAX_RECENT_TRANSITIONS = 12
+AI_FAILED_RETRY_LEASE = timedelta(minutes=15)
+BASELINE_SCHEDULE_POLL_INTERVAL = timedelta(minutes=5)
+TEMP_DRIFT_INDOOR_F = 2.0
+TEMP_DRIFT_OUTDOOR_F = 5.0
 
 # External calendar scanning & proactive Q&A defaults
 BUTLER_CALENDAR_ENTITY_ID = "calendar.hvac_butler_notes"
