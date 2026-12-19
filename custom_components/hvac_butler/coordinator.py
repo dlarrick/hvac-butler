@@ -76,6 +76,7 @@ from .const import (
     PLAN_MAX_AGE,
     TEMP_DRIFT_INDOOR_F,
     TEMP_DRIFT_OUTDOOR_F,
+    TIMER_COALESCE_WINDOW_SECONDS,
     BriefingEntityCategory,
     BriefingSessionStatus,
     ButlerStatus,
@@ -282,6 +283,8 @@ class HvacButlerCoordinator:
         self._baseline_poll_lock = asyncio.Lock()
         self._entity_listeners: list[Callable[[], None]] = []
         self._calendar_boundary_cancel: Callable[[], None] | None = None
+        self._calendar_boundary_token: int = 0
+        self._next_calendar_boundary_utc: datetime | None = None
         self._schedule_write_lock = asyncio.Lock()
         self._ai_outage_started_utc: datetime | None = None
         self._ai_outage_issue_active: bool = False
@@ -455,61 +458,162 @@ class HvacButlerCoordinator:
             self._ai_outage_issue_active = True
             self._ai_issue_verified_clear = False
 
+    def _is_calendar_boundary_covered(
+        self, ev: ButlerCalendarEvent, boundary_utc: datetime, now_utc: datetime
+    ) -> bool:
+        """Return True if a valid non-heuristic AI run already incorporated this event version."""
+        entries = self.journal.entries
+        if not entries:
+            return False
+
+        configured_spaces = set(self._get_spaces_by_id().keys())
+        ev_spaces = ev.affected_space_ids()
+        required_spaces = set(ev_spaces) if ev_spaces is not None else configured_spaces
+        ev_mod_utc = ev.last_modified_utc()
+        boundary_local = dt_util.as_local(boundary_utc)
+        if (
+            boundary_local.hour == 0
+            and boundary_local.minute == 0
+            and boundary_local.second == 0
+            and boundary_local.microsecond == 0
+        ):
+            effective_date = (boundary_local - timedelta(microseconds=1)).date()
+        else:
+            effective_date = boundary_local.date()
+
+        for entry in entries:
+            kind = entry.get("kind")
+            if kind not in (JournalKind.PLAN, JournalKind.INTRADAY):
+                continue
+            if (
+                entry.get("heuristic") is True
+                or entry.get("status") == ButlerStatus.ERROR
+            ):
+                continue
+            raw_ts = entry.get("timestamp")
+            if not isinstance(raw_ts, str) or not raw_ts:
+                continue
+            parsed_ts = dt_util.parse_datetime(raw_ts)
+            if parsed_ts is None:
+                continue
+            if parsed_ts.tzinfo is None:
+                parsed_ts = parsed_ts.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+            entry_utc = dt_util.as_utc(parsed_ts)
+            if (now_utc - entry_utc) > PLAN_MAX_AGE or entry_utc > boundary_utc:
+                continue
+            if ev_mod_utc is not None and entry_utc < ev_mod_utc:
+                continue
+
+            entry_local = dt_util.as_local(entry_utc)
+            if kind == JournalKind.PLAN:
+                covered_dates = {
+                    entry_local.date(),
+                    (entry_local + timedelta(days=1)).date(),
+                }
+            else:
+                covered_dates = {entry_local.date()}
+            if effective_date not in covered_dates:
+                continue
+
+            entry_spaces = entry.get("spaces")
+            if not isinstance(entry_spaces, dict):
+                continue
+            if kind == JournalKind.INTRADAY:
+                # A no-op run woken by an unrelated sensor never reasoned about this
+                # event; only runs triggered by calendar/notebook changes, or that
+                # actually changed a required space's schedule, count as covering.
+                trig = entry.get("trigger")
+                trig_type = trig.get("type") if isinstance(trig, dict) else None
+                reasoned_about_events = trig_type in (
+                    TriggerType.CALENDAR_EVENT,
+                    TriggerType.NOTEBOOK_UPDATED,
+                ) or any(
+                    isinstance(entry_spaces.get(sid), dict)
+                    and entry_spaces[sid].get("changed")
+                    for sid in (required_spaces or entry_spaces.keys())
+                )
+                if not reasoned_about_events:
+                    continue
+            if required_spaces:
+                if not required_spaces.issubset(entry_spaces.keys()):
+                    continue
+                if any(
+                    isinstance(entry_spaces[sid], dict)
+                    and entry_spaces[sid].get("fallback")
+                    for sid in required_spaces
+                ):
+                    continue
+            return True
+        return False
+
+    def _get_uncovered_future_boundaries(
+        self, after_utc: datetime, *, reference_now_utc: datetime | None = None
+    ) -> list[tuple[datetime, str, ButlerCalendarEvent]]:
+        """Return future timed boundaries not already covered by an active valid plan."""
+        now_ref = reference_now_utc or datetime.now(UTC)
+        return [
+            (ts_utc, phase, ev)
+            for ts_utc, phase, ev in self.calendar_store.get_future_boundaries(
+                after_utc
+            )
+            if not self._is_calendar_boundary_covered(ev, ts_utc, now_ref)
+        ]
+
     def reschedule_calendar_boundary(self, *, after: datetime | None = None) -> None:
-        """Schedule a single point-in-time trigger for the next timed calendar event boundary."""
+        """Schedule a single point-in-time trigger for the next uncovered timed calendar boundary."""
         if self._calendar_boundary_cancel is not None:
             self._calendar_boundary_cancel()
             self._calendar_boundary_cancel = None
+        self._calendar_boundary_token += 1
+        self._next_calendar_boundary_utc = None
 
         if self._unloaded:
             return
 
-        nxt = self.calendar_store.get_next_boundaries(after or datetime.now(UTC))
-        if nxt is None:
+        now_utc = datetime.now(UTC)
+        uncovered = self._get_uncovered_future_boundaries(
+            after or now_utc, reference_now_utc=now_utc
+        )
+        if not uncovered:
             return
-        boundary_utc, boundary_items = nxt
+        boundary_utc = uncovered[0][0]
+        boundary_items = [
+            (phase, ev) for ts_utc, phase, ev in uncovered if ts_utc == boundary_utc
+        ]
+        token = self._calendar_boundary_token
+        self._next_calendar_boundary_utc = boundary_utc
 
         @callback
         def _on_boundary(
             _now: datetime,
             _bdt_utc: datetime = boundary_utc,
             _items: list[tuple[str, ButlerCalendarEvent]] = boundary_items,
+            _tok: int = token,
         ) -> None:
+            if self._unloaded or self._calendar_boundary_token != _tok:
+                return
             self._calendar_boundary_cancel = None
+            self._calendar_boundary_token += 1
+            self._next_calendar_boundary_utc = None
+
             eval_utc = max(datetime.now(UTC), _bdt_utc)
-            if len(_items) == 1:
-                _phase, _ev = _items[0]
-                trigger: dict[str, Any] = {
-                    "type": TriggerType.CALENDAR_EVENT.value,
-                    "phase": _phase,
-                    "summary": _ev.summary,
-                    "event_uid": _ev.uid,
-                }
-            else:
-                trigger = {
-                    "type": TriggerType.CALENDAR_EVENT.value,
-                    "phase": CalendarBoundaryPhase.MULTIPLE.value,
-                    "summary": ", ".join(ev.summary for _ph, ev in _items),
-                    "events": [
-                        {"phase": ph, "summary": ev.summary, "event_uid": ev.uid}
-                        for ph, ev in _items
-                    ],
-                }
-            affected_lists = [ev.affected_space_ids() for _ph, ev in _items]
-            if any(sids is None for sids in affected_lists):
-                target_spaces: list[str] | None = None
-            else:
-                target_spaces = sorted(
-                    {sid for sids in affected_lists if sids for sid in sids}
+            window_end_utc = eval_utc + timedelta(seconds=TIMER_COALESCE_WINDOW_SECONDS)
+            extra_cal = [
+                (phase, ev)
+                for ts_utc, phase, ev in self._get_uncovered_future_boundaries(
+                    _bdt_utc, reference_now_utc=eval_utc
                 )
-            self._spawn_task(
-                self.async_run_intraday_revision(
-                    trigger_event=trigger,
-                    target_space_ids=target_spaces,
-                    bypass_cooldown=True,
-                )
+                if ts_utc <= window_end_utc
+            ]
+            all_cal_items = [*_items, *extra_cal]
+            swept_rechecks = self.watch_manager.sweep_due_rechecks(
+                window_end_utc, now_utc=eval_utc
             )
-            self.reschedule_calendar_boundary(after=eval_utc)
+            self._dispatch_batched_timer_intraday(
+                recheck_wakes=swept_rechecks,
+                calendar_items=all_cal_items,
+            )
+            self.reschedule_calendar_boundary(after=window_end_utc)
             self._notify_entities()
 
         self._calendar_boundary_cancel = async_track_point_in_time(
@@ -1553,6 +1657,8 @@ class HvacButlerCoordinator:
         if self._calendar_boundary_cancel is not None:
             self._calendar_boundary_cancel()
             self._calendar_boundary_cancel = None
+        self._calendar_boundary_token += 1
+        self._next_calendar_boundary_utc = None
 
         if self._background_tasks:
             pending = list(self._background_tasks)
@@ -1969,6 +2075,118 @@ class HvacButlerCoordinator:
         return max(0.0, INTRADAY_COOLDOWN_PERIOD.total_seconds() - elapsed)
 
     @callback
+    def _dispatch_batched_timer_intraday(
+        self,
+        *,
+        recheck_wakes: list[WatchWakeEvent],
+        calendar_items: list[tuple[str, ButlerCalendarEvent]],
+    ) -> None:
+        """Coalesce timer-driven recheck_at and calendar boundary wakes into one evaluation."""
+        recheck_sids = sorted({w.space_id for w in recheck_wakes})
+        for sid in recheck_sids:
+            if prev_def := self._deferred_cancels.pop(sid, None):
+                prev_def()
+
+        if calendar_items:
+            if len(calendar_items) == 1:
+                _phase, _ev = calendar_items[0]
+                trigger: dict[str, Any] = {
+                    "type": TriggerType.CALENDAR_EVENT.value,
+                    "phase": _phase,
+                    "summary": _ev.summary,
+                    "event_uid": _ev.uid,
+                }
+            else:
+                trigger = {
+                    "type": TriggerType.CALENDAR_EVENT.value,
+                    "phase": CalendarBoundaryPhase.MULTIPLE.value,
+                    "summary": ", ".join(ev.summary for _ph, ev in calendar_items),
+                    "events": [
+                        {"phase": ph, "summary": ev.summary, "event_uid": ev.uid}
+                        for ph, ev in calendar_items
+                    ],
+                }
+            if recheck_wakes:
+                trigger["coalesced_rechecks"] = [
+                    {
+                        "space_id": w.space_id,
+                        "matched_trigger": w.matched_trigger,
+                        "watching_summary": w.watch.watching_summary,
+                    }
+                    for w in recheck_wakes
+                ]
+            affected_lists = [ev.affected_space_ids() for _ph, ev in calendar_items]
+            if any(sids is None for sids in affected_lists):
+                target_spaces: list[str] | None = None
+            else:
+                target_spaces = sorted(
+                    {
+                        *recheck_sids,
+                        *(sid for sids in affected_lists if sids for sid in sids),
+                    }
+                )
+        elif len(recheck_wakes) == 1:
+            w0 = recheck_wakes[0]
+            trigger = {
+                "type": TriggerType.WATCH_TRIGGERED.value,
+                "space_id": w0.space_id,
+                "reason": w0.reason.value,
+                "matched_trigger": w0.matched_trigger,
+                "watching_summary": w0.watch.watching_summary,
+            }
+            target_spaces = [w0.space_id]
+        else:
+            trigger = {
+                "type": TriggerType.WATCH_TRIGGERED.value,
+                "reason": WatchWakeReason.RECHECK_AT.value,
+                "spaces": recheck_sids,
+                "watching_summary": "; ".join(
+                    f"{w.space_id}: {w.watch.watching_summary}"
+                    for w in recheck_wakes
+                    if w.watch.watching_summary
+                ),
+                "rechecks": [
+                    {
+                        "space_id": w.space_id,
+                        "matched_trigger": w.matched_trigger,
+                        "watching_summary": w.watch.watching_summary,
+                    }
+                    for w in recheck_wakes
+                ],
+            }
+            target_spaces = recheck_sids
+
+        self._spawn_task(
+            self._async_dispatch_batched_timer_intraday(
+                trigger=trigger,
+                target_space_ids=target_spaces,
+                recheck_space_ids=recheck_sids,
+            )
+        )
+
+    async def _async_dispatch_batched_timer_intraday(
+        self,
+        *,
+        trigger: dict[str, Any],
+        target_space_ids: list[str] | None,
+        recheck_space_ids: list[str],
+    ) -> None:
+        """Run batched timer-driven intraday revision and keep swept spaces armed."""
+        try:
+            await self.async_run_intraday_revision(
+                trigger_event=trigger,
+                target_space_ids=target_space_ids,
+                bypass_cooldown=True,
+            )
+        finally:
+            if not self._unloaded:
+                for sid in recheck_space_ids:
+                    if sid not in self._deferred_cancels:
+                        self.watch_manager.ensure_timer_armed(
+                            sid, renew_expired_as_ceiling=True
+                        )
+
+    @callback
     def _handle_watch_wake(self, wake_event: WatchWakeEvent) -> None:
         """Dispatch an ephemeral watch wake event (applying anti-spam & cooldown guards)."""
         if self._unloaded:
@@ -1979,14 +2197,47 @@ class HvacButlerCoordinator:
             self._spawn_task(self._async_handle_lease_expired(wake_event))
             return
 
+        if wake_event.reason == WatchWakeReason.RECHECK_AT:
+            now_utc = datetime.now(UTC)
+            window_end_utc = now_utc + timedelta(seconds=TIMER_COALESCE_WINDOW_SECONDS)
+            swept_rechecks = self.watch_manager.sweep_due_rechecks(
+                window_end_utc, now_utc=now_utc
+            )
+            recheck_wakes = [
+                wake_event,
+                *[w for w in swept_rechecks if w.space_id != s_id],
+            ]
+            cal_items: list[tuple[str, ButlerCalendarEvent]] = []
+            if self._calendar_boundary_cancel is not None:
+                cal_after = (
+                    min(
+                        now_utc,
+                        self._next_calendar_boundary_utc - timedelta(microseconds=1),
+                    )
+                    if self._next_calendar_boundary_utc is not None
+                    else now_utc
+                )
+                uncovered_in_win = [
+                    (phase, ev)
+                    for ts_utc, phase, ev in self._get_uncovered_future_boundaries(
+                        cal_after, reference_now_utc=now_utc
+                    )
+                    if ts_utc <= window_end_utc
+                ]
+                if uncovered_in_win:
+                    cal_items = uncovered_in_win
+                    self.reschedule_calendar_boundary(after=window_end_utc)
+            self._dispatch_batched_timer_intraday(
+                recheck_wakes=recheck_wakes,
+                calendar_items=cal_items,
+            )
+            return
+
         if prev_def := self._deferred_cancels.pop(s_id, None):
             prev_def()
 
-        # Arrival-oriented wakes and explicit Butler recheck_at bypass intraday cooldown
-        bypass = (
-            wake_event.reason == WatchWakeReason.RECHECK_AT
-            or wake_event.certainty.occupied >= 50
-        )
+        # Arrival-oriented wakes bypass intraday cooldown
+        bypass = wake_event.certainty.occupied >= 50
         if not bypass:
             remaining = self._cooldown_remaining_seconds(s_id)
             if remaining > 0:
@@ -2315,7 +2566,7 @@ class HvacButlerCoordinator:
         *,
         reference_utc: datetime | None = None,
     ) -> list[str]:
-        """Validate AI-emitted per-space `watch` objects (enforcing mandatory `recheck_at`)."""
+        """Validate AI-emitted per-space `watch` objects (optional `recheck_at`)."""
         ai_spaces = parsed.get("spaces")
         if not isinstance(ai_spaces, dict):
             return [
@@ -2964,6 +3215,8 @@ class HvacButlerCoordinator:
                 "raw_response": ai_json,
             }
         )
+        if not self._unloaded:
+            self.reschedule_calendar_boundary()
         self._notify_entities()
 
     async def async_run_intraday_revision(
@@ -3448,5 +3701,7 @@ class HvacButlerCoordinator:
                 "raw_response": ai_json,
             }
         )
+        if not self._unloaded:
+            self.reschedule_calendar_boundary()
         self._notify_entities()
         return not ai_failed

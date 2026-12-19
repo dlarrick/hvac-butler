@@ -346,3 +346,23 @@ def test_stage4_prompts_include_watch_capabilities_speaker_and_certainty() -> No
     assert "Sensor Visibility Blind Spot" not in brief
     for kind in WatchTriggerKind:
         assert f"`{kind.value}`" in brief
+
+    # Fix 4: Watch guidance enforces exceptions-only, multi-sensor hygiene, optional recheck_at, and baked calendar events
+    from custom_components.hvac_butler.prompts import (
+        get_intraday_instruction_prose,
+        get_nightly_instruction_prose,
+    )
+
+    for prompt_txt in (nightly, intraday, brief):
+        assert "Exceptions Only" in prompt_txt
+        assert "Optional Expiration (`recheck_at`)" in prompt_txt
+        assert "Never** set `recheck_at` for future block transitions" in prompt_txt
+        assert "all_of" in prompt_txt
+        assert "for_minutes" in prompt_txt
+    assert "do not wake you at start/end" in get_intraday_instruction_prose(
+        include_calendar_events=True
+    )
+    assert "do not wake you at start/end" in get_nightly_instruction_prose(
+        GuardrailConfig(), include_calendar_events=True
+    )
+    assert "baked into the active schedule at Nightly Plan" in brief

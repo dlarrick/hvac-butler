@@ -22,3 +22,4 @@ frontend/dist/
 
 # Local planning symlinks
 ROADMAP.md
+tmp/

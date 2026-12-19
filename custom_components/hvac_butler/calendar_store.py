@@ -128,6 +128,7 @@ class ButlerCalendarEvent:
     spaces: dict[str, str] = field(default_factory=dict)
     people: dict[str, str] = field(default_factory=dict)
     created_at: str = ""
+    updated_at: str = ""
     rrule: str | None = None
     exdates: list[str] = field(default_factory=list)
     playbook: str | None = None
@@ -156,6 +157,18 @@ class ButlerCalendarEvent:
         if not self.spaces or self.people:
             return None
         return sorted(self.spaces.keys())
+
+    def last_modified_utc(self) -> datetime | None:
+        """Return UTC timestamp of last creation/modification, if recorded."""
+        raw = self.updated_at or self.created_at
+        if not raw:
+            return None
+        parsed = dt_util.parse_datetime(raw)
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        return dt_util.as_utc(parsed)
 
     def start_dt(self) -> datetime:
         """Return timezone-aware local start datetime for range comparisons."""
@@ -259,6 +272,7 @@ class ButlerCalendarEvent:
                         spaces=dict(self.spaces),
                         people=dict(self.people),
                         created_at=self.created_at,
+                        updated_at=self.updated_at,
                         rrule=self.rrule,
                         exdates=list(self.exdates),
                         playbook=self.playbook,
@@ -519,6 +533,7 @@ class ButlerCalendarStore:
                             spaces=normalize_event_spaces(raw.get("spaces")),
                             people=normalize_event_people(raw.get("people")),
                             created_at=str(raw.get("created_at", "")),
+                            updated_at=str(raw.get("updated_at", "")),
                             rrule=(
                                 str(raw["rrule"]).strip() if raw.get("rrule") else None
                             ),
@@ -621,14 +636,15 @@ class ButlerCalendarStore:
             return active[0]
         return upcoming[0]
 
-    def get_next_boundaries(
-        self, now: datetime
-    ) -> tuple[datetime, list[tuple[str, ButlerCalendarEvent]]] | None:
-        """Return the earliest future UTC timestamp and ALL (phase, event) boundaries at it."""
+    def get_future_boundaries(
+        self, now: datetime, *, horizon_days: int = 366
+    ) -> list[tuple[datetime, str, ButlerCalendarEvent]]:
+        """Return all future timed (utc_ts, phase, event) boundaries sorted chronologically."""
         now_utc = dt_util.as_utc(now)
-        best_ts: datetime | None = None
-        events_at_best: list[tuple[str, ButlerCalendarEvent]] = []
-        for ev in self.get_events_in_range(now_utc, now_utc + timedelta(days=366)):
+        boundaries: list[tuple[datetime, str, ButlerCalendarEvent]] = []
+        for ev in self.get_events_in_range(
+            now_utc, now_utc + timedelta(days=horizon_days)
+        ):
             if ev.all_day:
                 continue
             try:
@@ -640,15 +656,22 @@ class ButlerCalendarStore:
                 (s_utc, CalendarBoundaryPhase.START.value),
                 (e_utc, CalendarBoundaryPhase.END.value),
             ):
-                if ts_utc <= now_utc:
-                    continue
-                if best_ts is None or ts_utc < best_ts:
-                    best_ts = ts_utc
-                    events_at_best = [(phase, ev)]
-                elif ts_utc == best_ts:
-                    events_at_best.append((phase, ev))
-        if best_ts is None:
+                if ts_utc > now_utc:
+                    boundaries.append((ts_utc, phase, ev))
+        boundaries.sort(key=lambda item: (item[0], item[1], item[2].summary))
+        return boundaries
+
+    def get_next_boundaries(
+        self, now: datetime
+    ) -> tuple[datetime, list[tuple[str, ButlerCalendarEvent]]] | None:
+        """Return the earliest future UTC timestamp and ALL (phase, event) boundaries at it."""
+        boundaries = self.get_future_boundaries(now)
+        if not boundaries:
             return None
+        best_ts = boundaries[0][0]
+        events_at_best = [
+            (phase, ev) for ts_utc, phase, ev in boundaries if ts_utc == best_ts
+        ]
         return best_ts, events_at_best
 
     def get_event(self, uid: str) -> ButlerCalendarEvent | None:
@@ -663,6 +686,7 @@ class ButlerCalendarStore:
         day_str = exdate[:10]
         if day_str not in target.exdates:
             target.exdates.append(day_str)
+            target.updated_at = dt_util.now().isoformat()
             await self._async_save()
             return True
         return False
@@ -686,10 +710,12 @@ class ButlerCalendarStore:
             )
         except ValueError:
             return None
+        now_local = dt_util.as_local(now) if now is not None else dt_util.now()
         target.start = norm_start
         target.end = norm_end
         target.all_day = norm_all_day
-        self._prune_and_sort(now or datetime.now(UTC))
+        target.updated_at = now_local.isoformat()
+        self._prune_and_sort(now_local)
         await self._async_save()
         return target
 
@@ -753,6 +779,7 @@ class ButlerCalendarStore:
                 target.source_summary = clean_src_sum
             if clean_src_uid:
                 target.source_uid = clean_src_uid
+            target.updated_at = now_local.isoformat()
             ev = target
         else:
             ev = ButlerCalendarEvent(
@@ -765,6 +792,7 @@ class ButlerCalendarStore:
                 spaces=clean_spaces,
                 people=clean_people,
                 created_at=now_local.isoformat(),
+                updated_at=now_local.isoformat(),
                 rrule=clean_rrule,
                 playbook=clean_pb,
                 source_calendar=source_calendar,
@@ -791,6 +819,7 @@ class ButlerCalendarStore:
             if target is not None and target.rrule:
                 if recurrence_id not in target.exdates:
                     target.exdates.append(recurrence_id)
+                    target.updated_at = dt_util.now().isoformat()
                     await self._async_save()
                 return True
 
@@ -889,6 +918,7 @@ class ButlerCalendarStore:
                     existing.people = people
                 existing.rrule = rrule
                 existing.playbook = playbook
+                existing.updated_at = now_dt.isoformat()
                 counts["updated"] += 1
                 affected.append(existing)
                 if question_links is not None and raw.get("question_id"):
@@ -905,6 +935,7 @@ class ButlerCalendarStore:
                 spaces=spaces,
                 people=people,
                 created_at=now_dt.isoformat(),
+                updated_at=now_dt.isoformat(),
                 rrule=rrule,
                 playbook=playbook,
             )

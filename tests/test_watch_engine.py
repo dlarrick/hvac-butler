@@ -445,17 +445,47 @@ def test_parse_space_watch_fail_open_and_warnings() -> None:
     assert capped.watch.is_safety_ceiling is True
     assert any("capped" in w for w in capped.warnings)
 
-    # Empty triggers WITHOUT valid recheck_at fails open so space isn't silenced
+    # Empty triggers with omitted/null recheck_at is a valid quiet safety-ceiling hold
     empty_no_recheck = parse_space_watch(
-        {"triggers": []},
+        {"triggers": [], "recheck_at": None},
         space_id="first_floor",
         now_utc=now,
         known_entities=known_entities,
         known_areas=known_areas,
         default_watch=default_watch,
     )
-    assert empty_no_recheck.used_fallback is True
-    assert empty_no_recheck.watch.is_default is True
+    assert empty_no_recheck.used_fallback is False
+    assert empty_no_recheck.watch.is_default is False
+    assert empty_no_recheck.watch.is_safety_ceiling is True
+    assert empty_no_recheck.watch.triggers == ()
+    assert empty_no_recheck.watch.recheck_at_utc == now + DEFAULT_WATCH_TTL
+    assert empty_no_recheck.warnings == ()
+
+    # Empty triggers paired with an INVALID non-null recheck_at fails open to default watch
+    empty_bad_recheck = parse_space_watch(
+        {"triggers": [], "recheck_at": "not-an-iso-timestamp"},
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=known_entities,
+        known_areas=known_areas,
+        default_watch=default_watch,
+    )
+    assert empty_bad_recheck.used_fallback is True
+    assert empty_bad_recheck.watch.is_default is True
+
+    # Valid triggers with omitted recheck_at install with is_safety_ceiling=True and zero warnings
+    triggers_no_recheck = parse_space_watch(
+        {"triggers": [{"entity": "binary_sensor.ecobee_ff", "state": "on"}]},
+        space_id="first_floor",
+        now_utc=now,
+        known_entities=known_entities,
+        known_areas=known_areas,
+        default_watch=default_watch,
+    )
+    assert triggers_no_recheck.used_fallback is False
+    assert triggers_no_recheck.watch.is_safety_ceiling is True
+    assert triggers_no_recheck.watch.recheck_at_utc == now + DEFAULT_WATCH_TTL
+    assert triggers_no_recheck.warnings == ()
 
 
 # ---------------------------------------------------------------------------
@@ -1272,10 +1302,12 @@ def test_next_certainty_change_dedup_axis_alarm_and_key_precision() -> None:
 
 
 def test_watch_capabilities_export_and_emission_remediation() -> None:
-    """Capabilities export covers every WatchTriggerKind; emission validator enforces mandatory recheck_at."""
+    """Capabilities export covers every WatchTriggerKind; emission validator allows optional recheck_at."""
     caps = get_watch_capabilities()
     expected_kinds = {k.value for k in WatchTriggerKind}
     assert set(caps["triggers"].keys()) == expected_kinds
+    assert "recheck_at" in caps["optional_fields"]
+    assert "recheck_at" not in caps["required_fields"]
     for kind in expected_kinds:
         entry = caps["triggers"][kind]
         assert entry["provides"]
@@ -1285,6 +1317,7 @@ def test_watch_capabilities_export_and_emission_remediation() -> None:
     for kind in expected_kinds:
         assert f"`{kind}`" in prompt_text
     assert "recheck_at" in prompt_text
+    assert "Optional Expiration" in prompt_text
 
     now = _utc(2026, 12, 16, 14, 0)
 
@@ -1305,15 +1338,41 @@ def test_watch_capabilities_export_and_emission_remediation() -> None:
     assert len(missing_watch) == 1
     assert "watch is required" in missing_watch[0]
 
-    # Missing recheck_at -> rejected for remediation
-    missing_recheck = validate_watch_emission(
-        {"triggers": [{"entity": "person.doug", "state": "Train Station"}]},
+    # Omitted or null recheck_at -> accepted cleanly without remediation!
+    assert (
+        validate_watch_emission(
+            {"triggers": [{"entity": "person.doug", "state": "Train Station"}]},
+            space_id="first_floor",
+            now_utc=now,
+            known_entities=_known_ent,
+            known_areas=_known_area,
+        )
+        == []
+    )
+    assert (
+        validate_watch_emission(
+            {
+                "triggers": [],
+                "recheck_at": None,
+                "watching_summary": "Quiet safety-ceiling hold.",
+            },
+            space_id="first_floor",
+            now_utc=now,
+            known_entities=_known_ent,
+            known_areas=_known_area,
+        )
+        == []
+    )
+
+    # Empty string recheck_at -> rejected for remediation
+    empty_str_recheck = validate_watch_emission(
+        {"triggers": [], "recheck_at": ""},
         space_id="first_floor",
         now_utc=now,
         known_entities=_known_ent,
         known_areas=_known_area,
     )
-    assert any("recheck_at is required" in e for e in missing_recheck)
+    assert any("recheck_at" in e for e in empty_str_recheck)
 
     # >12h recheck_at + unknown entity -> both reported clearly
     bad_combo = validate_watch_emission(

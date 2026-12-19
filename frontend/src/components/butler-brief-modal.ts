@@ -456,6 +456,7 @@ export class ButlerBriefModal extends LitElement {
     } finally {
       if (seq === this._sendSeq) {
         this._sending = false;
+        this._focusComposer();
       }
     }
   }
