@@ -1593,3 +1593,555 @@ async def test_briefing_emission_time_validation_kicks_back_invalid_values(
     assert "invalid HA weather slug" in prompts_seen[1]
     assert res["note_actions"][0]["triggers"]["conditions"] == ["snowy", "snowy-rainy"]
     await coord.async_unload()
+
+
+@pytest.mark.asyncio
+async def test_timer_coalescing_batches_rechecks_and_calendar_boundary(
+    hass: HomeAssistant,
+) -> None:
+    """Fix 1: Coincident & near-coincident recheck_at + calendar boundaries coalesce into ONE intraday call."""
+    from unittest.mock import patch
+
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+    from custom_components.hvac_butler.watch_manager import SpaceWatchConfig
+
+    hass.states.async_set(
+        "climate.first_floor_space",
+        "heat_cool",
+        {"space_id": "first_floor", "friendly_name": "First Floor"},
+    )
+    hass.states.async_set(
+        "climate.loft_space",
+        "heat_cool",
+        {"space_id": "loft", "friendly_name": "Loft"},
+    )
+    hass.states.async_set(
+        "climate.office_space",
+        "heat_cool",
+        {"space_id": "office", "friendly_name": "Office"},
+    )
+
+    coord = HvacButlerCoordinator(
+        hass,
+        "coalesce_timer_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.first_floor_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.ff_occ",
+                },
+                {
+                    CONF_CLIMATE_ENTITY: "climate.loft_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.loft_occ",
+                },
+                {
+                    CONF_CLIMATE_ENTITY: "climate.office_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.office_occ",
+                },
+            ],
+        },
+    )
+    await coord.journal.async_load()
+    await coord.calendar_store.async_load()
+
+    now_utc = datetime.now(UTC)
+    now_local = dt_util.as_local(now_utc)
+    # Add an uncovered calendar event starting in 10 minutes (within 5m of first_floor's 8m recheck)
+    cal_start = (now_local + timedelta(minutes=10)).replace(microsecond=0)
+    await coord.calendar_store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Meet Barbara",
+                "description": "Outing",
+                "start": cal_start.isoformat(),
+                "end": (cal_start + timedelta(hours=2)).isoformat(),
+                "all_day": False,
+                "spaces": ["office"],
+            }
+        ],
+        now=now_local,
+    )
+
+    wm_timers: dict[str, tuple[datetime, Any]] = {}
+    coord_timers: list[tuple[datetime, Any]] = []
+
+    def _fake_wm_pit(_h: Any, action: Any, target: datetime) -> Any:
+        # Capture latest armed timer by callback defaults
+        wm_timers[str(target)] = (target, action)
+        return lambda: None
+
+    def _fake_coord_pit(_h: Any, action: Any, target: datetime) -> Any:
+        coord_timers.append((target, action))
+        return lambda: None
+
+    intraday_calls: list[tuple[dict[str, Any], list[str] | None, bool]] = []
+
+    async def _fake_intraday(
+        *,
+        trigger_event: dict[str, Any],
+        target_space_ids: list[str] | None = None,
+        bypass_cooldown: bool = False,
+    ) -> bool:
+        intraday_calls.append((trigger_event, target_space_ids, bypass_cooldown))
+        return True
+
+    with (
+        patch(
+            "custom_components.hvac_butler.watch_manager.async_track_point_in_time",
+            side_effect=_fake_wm_pit,
+        ),
+        patch(
+            "custom_components.hvac_butler.coordinator.async_track_point_in_time",
+            side_effect=_fake_coord_pit,
+        ),
+        patch.object(coord, "async_run_intraday_revision", side_effect=_fake_intraday),
+    ):
+        coord.watch_manager.configure(
+            [
+                SpaceWatchConfig("first_floor", [], has_unoccupied_schedule=True),
+                SpaceWatchConfig("loft", [], has_unoccupied_schedule=True),
+                SpaceWatchConfig("office", [], has_unoccupied_schedule=True),
+            ]
+        )
+        wm_timers.clear()
+        # first_floor recheck at +8m, loft recheck at +11m (within 5m window), office at +30m (outside)
+        t_ff = now_utc + timedelta(minutes=8)
+        t_loft = now_utc + timedelta(minutes=11)
+        t_off = now_utc + timedelta(minutes=30)
+        coord.watch_manager.install_watch(
+            "first_floor",
+            {"triggers": [], "recheck_at": t_ff.isoformat(), "watching_summary": "FF"},
+            now_utc=now_utc,
+        )
+        ff_cb = list(wm_timers.values())[-1][1]
+        coord.watch_manager.install_watch(
+            "loft",
+            {
+                "triggers": [],
+                "recheck_at": t_loft.isoformat(),
+                "watching_summary": "Loft",
+            },
+            now_utc=now_utc,
+        )
+        loft_cb = list(wm_timers.values())[-1][1]
+        coord.watch_manager.install_watch(
+            "office",
+            {
+                "triggers": [],
+                "recheck_at": t_off.isoformat(),
+                "watching_summary": "Office",
+            },
+            now_utc=now_utc,
+        )
+        coord.reschedule_calendar_boundary(after=now_utc)
+        assert len(coord_timers) == 1
+        cal_cb = coord_timers[0][1]
+
+        # Fire first_floor's recheck at +8m -> sweeps loft (+11m) AND Meet Barbara start (+10m)!
+        with patch("custom_components.hvac_butler.coordinator.datetime") as mock_dt:
+            mock_dt.now.return_value = t_ff
+            mock_dt.fromisoformat = datetime.fromisoformat
+            with patch(
+                "custom_components.hvac_butler.watch_manager.datetime"
+            ) as mock_wm_dt:
+                mock_wm_dt.now.return_value = t_ff
+                ff_cb(t_ff)
+                await hass.async_block_till_done()
+
+        assert len(intraday_calls) == 1
+        trig, target_spaces, bypass = intraday_calls[0]
+        assert bypass is True
+        assert trig["type"] == "calendar_event"
+        assert trig["summary"] == "Meet Barbara"
+        assert {r["space_id"] for r in trig["coalesced_rechecks"]} == {
+            "first_floor",
+            "loft",
+        }
+        assert target_spaces == ["first_floor", "loft", "office"]
+
+        # Swept loft & calendar callbacks must NOT fire a second intraday call
+        loft_cb(t_loft)
+        cal_cb(dt_util.as_utc(cal_start))
+        await hass.async_block_till_done()
+        assert len(intraday_calls) == 1
+
+        # Calendar boundary was advanced past the 5m window (to Meet Barbara end)
+        assert dt_util.as_local(coord_timers[-1][0]) == cal_start + timedelta(hours=2)
+
+    await coord.async_unload()
+
+
+@pytest.mark.asyncio
+async def test_skip_baked_calendar_boundaries_across_restart_and_wake_on_uncovered(
+    hass: HomeAssistant,
+) -> None:
+    """Fix 3: Calendar events already baked into a valid plan skip boundary wakes (restart-safe); uncovered/modified events still wake."""
+    from unittest.mock import patch
+
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+
+    hass.states.async_set(
+        "climate.living_room_space",
+        "heat_cool",
+        {"space_id": "living_room", "friendly_name": "Living Room"},
+    )
+    coord = HvacButlerCoordinator(
+        hass,
+        "baked_cal_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                }
+            ],
+        },
+    )
+    await coord.journal.async_load()
+    await coord.calendar_store.async_load()
+
+    now_local = dt_util.now().replace(hour=9, minute=0, second=0, microsecond=0)
+    now_utc = dt_util.as_utc(now_local)
+    plan_ts = now_local - timedelta(hours=12)  # Last night's 21:00 plan
+    ev_created = now_local - timedelta(days=2)
+    ev_start = now_local + timedelta(hours=2)
+    ev_end = now_local + timedelta(hours=5)
+
+    _, added = await coord.calendar_store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "WFH Friday",
+                "description": "Baked into nightly plan",
+                "start": ev_start.isoformat(),
+                "end": ev_end.isoformat(),
+                "all_day": False,
+                "spaces": ["living_room"],
+            }
+        ],
+        now=ev_created,
+        valid_space_ids={"living_room"},
+    )
+    ev_uid = added[0].uid
+
+    # 1. With valid non-heuristic Nightly Plan covering today -> NO boundary timer armed!
+    await coord.journal.async_append(
+        {
+            "timestamp": plan_ts.isoformat(),
+            "kind": "plan",
+            "status": "ok",
+            "heuristic": False,
+            "spaces": {"living_room": {"changed": True, "fallback": False}},
+        }
+    )
+
+    armed: list[datetime] = []
+    with patch(
+        "custom_components.hvac_butler.coordinator.async_track_point_in_time",
+        side_effect=lambda _h, _cb, pt: armed.append(pt) or (lambda: None),
+    ):
+        with patch("custom_components.hvac_butler.coordinator.datetime") as mock_dt:
+            mock_dt.now.return_value = now_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            coord.reschedule_calendar_boundary(after=now_utc)
+        assert armed == []
+
+        # Restart simulation: fresh coordinator loads persisted journal + calendar_store -> still 0 boundaries!
+        coord_restarted = HvacButlerCoordinator(
+            hass,
+            "baked_cal_test",
+            {
+                CONF_NAME: "HVAC Butler",
+                CONF_SPACES: [
+                    {
+                        CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                        CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                    }
+                ],
+            },
+        )
+        await coord_restarted.journal.async_load()
+        await coord_restarted.calendar_store.async_load()
+        with patch("custom_components.hvac_butler.coordinator.datetime") as mock_dt:
+            mock_dt.now.return_value = now_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            coord_restarted.reschedule_calendar_boundary(after=now_utc)
+        assert armed == []
+        await coord_restarted.async_unload()
+
+        # 2. Event modified AFTER last plan -> MUST arm boundary wake!
+        await coord.calendar_store.async_update_event_times(
+            ev_uid,
+            start=(ev_start + timedelta(minutes=30)).isoformat(),
+            end=ev_end.isoformat(),
+            all_day=False,
+            now=now_local,
+        )
+        with patch("custom_components.hvac_butler.coordinator.datetime") as mock_dt:
+            mock_dt.now.return_value = now_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            coord.reschedule_calendar_boundary(after=now_utc)
+        assert armed == [dt_util.as_utc(ev_start + timedelta(minutes=30))]
+
+        # 3. Heuristic fallback plan does NOT suppress boundary wakes!
+        armed.clear()
+        coord2 = HvacButlerCoordinator(
+            hass,
+            "heuristic_cal_test",
+            {
+                CONF_NAME: "HVAC Butler",
+                CONF_SPACES: [
+                    {
+                        CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                        CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                    }
+                ],
+            },
+        )
+        coord2.calendar_store = coord.calendar_store
+        coord2.journal._entries = [
+            {
+                "timestamp": (now_local - timedelta(minutes=5)).isoformat(),
+                "kind": "plan",
+                "status": "fallback",
+                "heuristic": True,
+                "spaces": {"living_room": {"changed": False, "fallback": False}},
+            }
+        ]
+        coord2.journal._loaded = True
+        with patch("custom_components.hvac_butler.coordinator.datetime") as mock_dt:
+            mock_dt.now.return_value = now_utc
+            mock_dt.fromisoformat = datetime.fromisoformat
+            coord2.reschedule_calendar_boundary(after=now_utc)
+        assert len(armed) == 1
+        await coord2.async_unload()
+
+    await coord.async_unload()
+
+
+@pytest.mark.asyncio
+async def test_optional_recheck_at_installs_silent_safety_ceiling_and_renews_with_zero_ai_calls(
+    hass: HomeAssistant,
+) -> None:
+    """Fix 2: Omitting recheck_at (null) succeeds with 0 remediation retries and renews silently on unchanged lease expiry."""
+    from unittest.mock import patch
+
+    collection = FakeScheduleStorageCollection()
+    _wire_fake_schedule_storage(hass, collection)
+
+    hass.states.async_set(
+        "climate.living_room_space",
+        "heat_cool",
+        {
+            "friendly_name": "Living Room Space",
+            "space_id": "living_room",
+            "current_temperature": 68.0,
+            "preset_mode": "Butler",
+            "hvac_modes": ["heat_cool"],
+            "schedule_editing": False,
+        },
+    )
+    occ_week = _baseline_week(68.0, 74.0)
+
+    async def _handle_get_schedule(call: ServiceCall) -> dict[str, Any]:
+        return {call.data["entity_id"]: occ_week}
+
+    ai_calls = 0
+
+    async def _handle_generate_data(call: ServiceCall) -> dict[str, Any]:
+        nonlocal ai_calls
+        ai_calls += 1
+        import re
+
+        m = re.search(r'"now_time": "(\d\d:\d\d:\d\d)"', call.data["instructions"])
+        now_str = m.group(1) if m else "10:00:00"
+        return {
+            "data": json.dumps(
+                {
+                    "spaces": {
+                        "living_room": {
+                            "schedule_updates": None,
+                            "comfort_boost": None,
+                            "intraday_explanation": f"Steady at {now_str}.",
+                            "watch": {
+                                "triggers": [],
+                                "recheck_at": None,
+                                "watching_summary": "Relying on active schedule.",
+                            },
+                        }
+                    }
+                }
+            )
+        }
+
+    hass.services.async_register(
+        "schedule",
+        "get_schedule",
+        _handle_get_schedule,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _handle_generate_data,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.gemini",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                    CONF_DEFAULT_MODE: MODE_OCCUPIED,
+                    CONF_PRESENCE_SENSORS: [],
+                }
+            ],
+        },
+        options={},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coord = hass.data[DOMAIN][entry.entry_id]
+    with patch(
+        "custom_components.hvac_butler.coordinator.async_write_butler_schedule",
+        new=AsyncMock(return_value=True),
+    ):
+        await coord.async_run_manual_intraday(space_id="living_room")
+    await hass.async_block_till_done()
+
+    # 1 AI call (no remediation retry!) and watch installed with is_safety_ceiling=True
+    assert ai_calls == 1
+    watch = coord.watch_manager.get_space_watch("living_room")
+    assert watch is not None
+    assert watch.is_safety_ceiling is True
+    assert watch.triggers == ()
+
+    # When safety ceiling expires with unchanged context -> 0 extra AI calls!
+    from custom_components.hvac_butler.const import WatchWakeReason
+    from custom_components.hvac_butler.watch_manager import WatchWakeEvent
+
+    await coord._async_handle_lease_expired(
+        WatchWakeEvent(
+            space_id="living_room",
+            reason=WatchWakeReason.LEASE_EXPIRED,
+            matched_trigger="safety lease expired",
+            watch=watch,
+            certainty=coord.watch_manager.get_space_certainty("living_room"),
+        )
+    )
+    assert ai_calls == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_noop_sensor_intraday_does_not_cover_calendar_boundary(
+    hass: HomeAssistant,
+) -> None:
+    """A no-op sensor-triggered Intraday run must not suppress a single-space calendar boundary."""
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.hvac_butler.const import (
+        ButlerStatus,
+        JournalKind,
+        TriggerType,
+    )
+    from custom_components.hvac_butler.coordinator import HvacButlerCoordinator
+
+    hass.states.async_set(
+        "climate.office_space",
+        "heat_cool",
+        {"space_id": "office", "friendly_name": "Office"},
+    )
+    coord = HvacButlerCoordinator(
+        hass,
+        "cal_coverage_noop_test",
+        {
+            CONF_NAME: "HVAC Butler",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.office_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.office_occ",
+                }
+            ],
+        },
+    )
+    await coord.journal.async_load()
+    await coord.calendar_store.async_load()
+
+    now_utc = datetime.now(UTC)
+    now_local = dt_util.as_local(now_utc)
+    ev_created = now_local - timedelta(hours=2)
+    cal_start = (now_local + timedelta(hours=1)).replace(microsecond=0)
+    await coord.calendar_store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Office Call",
+                "description": "Keep office comfortable",
+                "start": cal_start.isoformat(),
+                "end": (cal_start + timedelta(hours=1)).isoformat(),
+                "all_day": False,
+                "spaces": {"office": "Occupied"},
+            }
+        ],
+        now=ev_created,
+    )
+    ev = coord.calendar_store.events[0]
+    boundary_utc = dt_util.as_utc(cal_start)
+    run_ts = (now_local - timedelta(minutes=15)).isoformat()
+
+    # 1. No-op watch_triggered Intraday does NOT cover the event
+    await coord.journal.async_append(
+        {
+            "kind": JournalKind.INTRADAY.value,
+            "status": ButlerStatus.OK.value,
+            "heuristic": False,
+            "timestamp": run_ts,
+            "trigger": {"type": TriggerType.WATCH_TRIGGERED.value},
+            "spaces": {"office": {"changed": False, "fallback": False}},
+        }
+    )
+    assert coord._is_calendar_boundary_covered(ev, boundary_utc, now_utc) is False
+
+    # 2. A calendar_event Intraday (even no-op) DOES cover the event
+    await coord.journal.async_append(
+        {
+            "kind": JournalKind.INTRADAY.value,
+            "status": ButlerStatus.OK.value,
+            "heuristic": False,
+            "timestamp": run_ts,
+            "trigger": {"type": TriggerType.CALENDAR_EVENT.value},
+            "spaces": {"office": {"changed": False, "fallback": False}},
+        }
+    )
+    assert coord._is_calendar_boundary_covered(ev, boundary_utc, now_utc) is True
+
+    # 3. A sensor-triggered Intraday that actually changed the schedule DOES cover it
+    coord.journal._entries.clear()
+    await coord.journal.async_append(
+        {
+            "kind": JournalKind.INTRADAY.value,
+            "status": ButlerStatus.OK.value,
+            "heuristic": False,
+            "timestamp": run_ts,
+            "trigger": {"type": TriggerType.WATCH_TRIGGERED.value},
+            "spaces": {"office": {"changed": True, "fallback": False}},
+        }
+    )
+    assert coord._is_calendar_boundary_covered(ev, boundary_utc, now_utc) is True
+    await coord.async_unload()

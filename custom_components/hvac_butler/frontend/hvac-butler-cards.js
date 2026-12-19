@@ -2045,6 +2045,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
     } finally {
       if (seq === this._sendSeq) {
         this._sending = false;
+        this._focusComposer();
       }
     }
   }

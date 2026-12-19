@@ -1203,3 +1203,121 @@ async def test_calendar_people_normalization_persistence_updates_and_display(
     assert migrated is not None
     assert migrated.spaces == {"loft": ""}
     assert migrated.description == "Original desc"
+
+
+@pytest.mark.asyncio
+async def test_calendar_mutation_paths_advance_updated_at(
+    hass: HomeAssistant,
+) -> None:
+    """Every ButlerCalendarStore mutation path must stamp updated_at so boundary coverage detects edits."""
+    from unittest.mock import patch
+
+    store = ButlerCalendarStore(hass)
+    await store.async_load()
+    tz = dt_util.DEFAULT_TIME_ZONE
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=tz)
+    t1 = t0 + timedelta(minutes=10)
+    t2 = t0 + timedelta(minutes=20)
+    t3 = t0 + timedelta(minutes=30)
+
+    # 1. async_apply_actions add -> stamps created_at & updated_at
+    await store.async_apply_actions(
+        [
+            {
+                "action": "add",
+                "summary": "Recurring Sync",
+                "description": "Initial",
+                "start": "2026-12-19T10:00:00",
+                "end": "2026-12-19T11:00:00",
+                "all_day": False,
+                "rrule": "FREQ=DAILY;COUNT=4",
+            }
+        ],
+        now=t0,
+    )
+    ev = store.events[0]
+    mod0 = ev.last_modified_utc()
+    assert mod0 == dt_util.as_utc(t0)
+
+    # 2. async_apply_actions update -> advances updated_at
+    await store.async_apply_actions(
+        [
+            {
+                "action": "update",
+                "uid": ev.uid,
+                "summary": "Recurring Sync Edited",
+                "description": "Updated",
+                "start": "2026-12-19T10:00:00",
+                "end": "2026-12-19T11:00:00",
+                "all_day": False,
+                "rrule": "FREQ=DAILY;COUNT=4",
+            }
+        ],
+        now=t1,
+    )
+    mod1 = ev.last_modified_utc()
+    assert mod1 is not None and mod1 > mod0
+
+    # 3. async_update_event_times -> advances updated_at
+    await store.async_update_event_times(
+        ev.uid,
+        start="2026-12-19T11:00:00",
+        end="2026-12-19T12:00:00",
+        all_day=False,
+        now=t2,
+    )
+    mod2 = ev.last_modified_utc()
+    assert mod2 is not None and mod2 > mod1
+
+    # 4. async_add_exdate -> advances updated_at
+    with patch(
+        "custom_components.hvac_butler.calendar_store.dt_util.now",
+        return_value=t3,
+    ):
+        assert await store.async_add_exdate(ev.uid, "2026-12-20") is True
+    mod3 = ev.last_modified_utc()
+    assert mod3 is not None and mod3 > mod2
+
+    # 5. async_delete_event single occurrence (recurrence_id) -> advances updated_at
+    t4 = t3 + timedelta(minutes=10)
+    with patch(
+        "custom_components.hvac_butler.calendar_store.dt_util.now",
+        return_value=t4,
+    ):
+        assert (
+            await store.async_delete_event(ev.uid, recurrence_id="2026-12-21T11:00:00")
+            is True
+        )
+    mod4 = ev.last_modified_utc()
+    assert mod4 is not None and mod4 > mod3
+
+    # 6. async_upsert_external_event create & update -> stamps & advances updated_at
+    ext = await store.async_upsert_external_event(
+        existing_uid=None,
+        summary="External Event",
+        description="Away",
+        start="2026-12-19T14:00:00",
+        end="2026-12-19T15:00:00",
+        all_day=False,
+        source_calendar="calendar.doug",
+        source_event_key="k_updated_at",
+        now=t1,
+    )
+    assert ext is not None
+    ext_mod1 = ext.last_modified_utc()
+    assert ext_mod1 == dt_util.as_utc(t1)
+
+    ext2 = await store.async_upsert_external_event(
+        existing_uid=ext.uid,
+        summary="External Event Updated",
+        description="Home",
+        start="2026-12-19T14:00:00",
+        end="2026-12-19T15:00:00",
+        all_day=False,
+        source_calendar="calendar.doug",
+        source_event_key="k_updated_at",
+        now=t2,
+    )
+    assert ext2 is not None
+    ext_mod2 = ext2.last_modified_utc()
+    assert ext_mod2 is not None and ext_mod2 > ext_mod1

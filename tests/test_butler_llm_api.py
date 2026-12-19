@@ -231,7 +231,7 @@ async def test_o1_entity_and_area_existence_and_on_demand_area_resolution(
 async def test_coordinator_uses_direct_ai_task_with_lookup_api_and_remediation(
     hass: HomeAssistant,
 ) -> None:
-    """Coordinator passes ButlerLookupAPI (with history for Call Butler) & kicks back missing recheck_at."""
+    """Coordinator passes ButlerLookupAPI, allows omitted recheck_at, and kicks back invalid non-null recheck_at."""
     coord = HvacButlerCoordinator(
         hass,
         entry_id="test_lookup_wiring",
@@ -242,7 +242,6 @@ async def test_coordinator_uses_direct_ai_task_with_lookup_api_and_remediation(
     hass.data[fake_comp_key] = object()
     hass.data[fake_pref_key] = object()
 
-    valid_recheck = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
     seen_calls: list[dict] = []
     call_count = 0
 
@@ -251,13 +250,14 @@ async def test_coordinator_uses_direct_ai_task_with_lookup_api_and_remediation(
         call_count += 1
         seen_calls.append(kwargs)
         if call_count == 1:
-            # First emission omits recheck_at -> validator kicks it back for remediation
+            # First emission has an invalid non-null recheck_at -> validator kicks it back
             return SimpleNamespace(
                 as_dict=lambda: {
                     "conversation_id": "c1",
-                    "data": '{"spaces": {"first_floor": {"watch": {"triggers": []}}}}',
+                    "data": '{"spaces": {"first_floor": {"watch": {"triggers": [], "recheck_at": "2026-12-16T18:00:00"}}}}',
                 }
             )
+        # Second emission omits recheck_at (null) -> accepted cleanly with zero remediation!
         return SimpleNamespace(
             as_dict=lambda: {
                 "conversation_id": "c2",
@@ -267,8 +267,8 @@ async def test_coordinator_uses_direct_ai_task_with_lookup_api_and_remediation(
                             "first_floor": {
                                 "watch": {
                                     "triggers": [],
-                                    "recheck_at": valid_recheck,
-                                    "watching_summary": "Quiet hold",
+                                    "recheck_at": None,
+                                    "watching_summary": "Quiet hold (safety ceiling)",
                                 }
                             }
                         }
@@ -297,9 +297,9 @@ async def test_coordinator_uses_direct_ai_task_with_lookup_api_and_remediation(
             ),
             enable_lookup_tools=True,
         )
-        assert res["spaces"]["first_floor"]["watch"]["recheck_at"] == valid_recheck
+        assert res["spaces"]["first_floor"]["watch"]["recheck_at"] is None
         assert call_count == 2
-        assert "recheck_at is required" in seen_calls[1]["instructions"]
+        assert "timezone offset" in seen_calls[1]["instructions"]
         assert seen_calls[0]["llm_api"].id == BUTLER_LOOKUP_API_ID
 
         # Call Butler gets the history-enabled briefing lookup API
@@ -355,7 +355,12 @@ async def test_coordinator_uses_direct_ai_task_with_lookup_api_and_remediation(
             {
                 "spaces": {
                     "first_floor": {
-                        "watch": {"triggers": [], "recheck_at": valid_recheck}
+                        "watch": {
+                            "triggers": [],
+                            "recheck_at": (
+                                datetime.now(UTC) + timedelta(hours=3)
+                            ).isoformat(),
+                        }
                     }
                 }
             },

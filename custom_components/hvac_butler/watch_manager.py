@@ -134,6 +134,7 @@ class _SpaceWatchRuntime:
     watch: SpaceWatch
     sensor_set: frozenset[str] = field(default_factory=frozenset)
     timer_cancel: Callable[[], None] | None = None
+    timer_token: int = 0
     coalesce_cancel: Callable[[], None] | None = None
     previous_warnings: tuple[str, ...] = ()
     cached_area_snapshots: dict[str, AreaSnapshot] = field(default_factory=dict)
@@ -621,14 +622,34 @@ class WatchManager:
         return rt.watch
 
     def ensure_timer_armed(
-        self, space_id: str, *, now_utc: datetime | None = None
+        self,
+        space_id: str,
+        *,
+        now_utc: datetime | None = None,
+        renew_expired_as_ceiling: bool = False,
     ) -> None:
-        """Guarantee `space_id` has an active timer so it can never become unwatched."""
+        """Guarantee `space_id` has an active timer so it can never become unwatched.
+
+        With `renew_expired_as_ceiling`, a still-expired watch (e.g. a space swept into a
+        batched run that did not install a new watch) is renewed as a silent safety
+        ceiling instead of arming an AI-outage retry lease.
+        """
         rt = self._spaces.get(space_id)
         if rt is None or rt.timer_cancel is not None or rt.coalesce_cancel is not None:
             return
         now = now_utc or datetime.now(UTC)
-        if rt.watch.recheck_at_utc <= now:
+        if rt.watch.recheck_at_utc <= now and renew_expired_as_ceiling:
+            rt.watch = SpaceWatch(
+                space_id=rt.watch.space_id,
+                triggers=rt.watch.triggers,
+                recheck_at_utc=now + DEFAULT_WATCH_TTL,
+                watching_summary=rt.watch.watching_summary,
+                is_default=rt.watch.is_default,
+                is_safety_ceiling=True,
+                created_at_utc=now,
+            )
+            self._schedule_initial_timer(space_id, now)
+        elif rt.watch.recheck_at_utc <= now:
             self.arm_retry_lease(space_id, delay=AI_FAILED_RETRY_LEASE, now_utc=now)
         else:
             self._schedule_initial_timer(space_id, now)
@@ -1080,6 +1101,7 @@ class WatchManager:
         if rt.timer_cancel is not None:
             rt.timer_cancel()
             rt.timer_cancel = None
+        rt.timer_token += 1
         if rt.coalesce_cancel is not None:
             rt.coalesce_cancel()
             rt.coalesce_cancel = None
@@ -1112,6 +1134,7 @@ class WatchManager:
         if rt.timer_cancel is not None:
             rt.timer_cancel()
             rt.timer_cancel = None
+        rt.timer_token += 1
         self._refresh_trackers_for_space(space_id, now_utc)
         ctx = self._build_eval_context(space_id, now_utc)
         decision = evaluate_watch(rt.watch, ctx, now_utc)
@@ -1128,15 +1151,54 @@ class WatchManager:
         if rt.timer_cancel is not None:
             rt.timer_cancel()
             rt.timer_cancel = None
+        rt.timer_token += 1
+        token = rt.timer_token
 
         @callback
-        def _on_timer(_now: datetime, _sid: str = rt.config.space_id) -> None:
+        def _on_timer(
+            _now: datetime, _sid: str = rt.config.space_id, _tok: int = token
+        ) -> None:
             r = self._spaces.get(_sid)
-            if r is not None:
-                r.timer_cancel = None
+            if r is None or r.timer_token != _tok:
+                return
+            r.timer_cancel = None
             self.evaluate_space(_sid)
 
         rt.timer_cancel = async_track_point_in_time(self._hass, _on_timer, target_utc)
+
+    @callback
+    def sweep_due_rechecks(
+        self, window_end_utc: datetime, *, now_utc: datetime | None = None
+    ) -> list[WatchWakeEvent]:
+        """Sweep armed explicit `recheck_at` timers due at or before `window_end_utc`."""
+        now = now_utc or datetime.now(UTC)
+        swept: list[WatchWakeEvent] = []
+        for space_id in sorted(self._spaces):
+            rt = self._spaces[space_id]
+            if (
+                rt.timer_cancel is None
+                or rt.watch.is_safety_ceiling
+                or rt.watch.recheck_at_utc > window_end_utc
+            ):
+                continue
+            rt.timer_cancel()
+            rt.timer_cancel = None
+            rt.timer_token += 1
+            if rt.coalesce_cancel is not None:
+                rt.coalesce_cancel()
+                rt.coalesce_cancel = None
+            self._refresh_trackers_for_space(space_id, now)
+            cert = self.get_space_certainty(space_id, now_utc=now)
+            swept.append(
+                WatchWakeEvent(
+                    space_id=space_id,
+                    reason=WatchWakeReason.RECHECK_AT,
+                    matched_trigger=f"scheduled recheck_at ({rt.watch.recheck_at_utc.isoformat()})",
+                    watch=rt.watch,
+                    certainty=cert,
+                )
+            )
+        return swept
 
     @callback
     def evaluate_space(self, space_id: str, *, now_utc: datetime | None = None) -> None:
@@ -1147,6 +1209,7 @@ class WatchManager:
         if rt.timer_cancel is not None:
             rt.timer_cancel()
             rt.timer_cancel = None
+        rt.timer_token += 1
 
         now = now_utc or datetime.now(UTC)
         self._refresh_trackers_for_space(space_id, now)

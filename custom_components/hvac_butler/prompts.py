@@ -193,9 +193,13 @@ def summarize_forecast(
 def _calendar_events_guidance(*, include_sensor_override: bool) -> str:
     """Return shared plain-English Calendar Events guidance for Nightly & Intraday prompts."""
     closing = (
-        "When live sensors (`armed_away`, active presence/lights) disagree with the calendar, trust the sensors."
-        if include_sensor_override
-        else "Follow explicit comfort notes and `playbook` overrides within Strict Guardrails."
+        (
+            "When live sensors (`armed_away`, active presence/lights) disagree with the calendar, trust the sensors. "
+            if include_sensor_override
+            else "Follow explicit comfort notes and `playbook` overrides within Strict Guardrails. "
+        )
+        + "Events already incorporated into the active schedule do not wake you at start/end; "
+        "delegate a `watch` trigger or `recheck_at` only if an event carries genuine uncertainty."
     )
     return (
         "\n- **Calendar Events (`calendar_events`):** Apply only within each event's `start`–`end` window. "
@@ -359,9 +363,9 @@ Output ONLY valid JSON matching this exact structure:
       "tomorrow": [ ...blocks... ],
       "daily_plan_summary": "1 concise sentence if unchanged, or 1-2 sentences if adjusted explaining what changed and why.",
       "watch": {{
-        "triggers": [ ...0 or more watch triggers... ],
-        "recheck_at": "YYYY-MM-DDTHH:MM:SS±HH:MM",
-        "watching_summary": "1 short sentence describing what the sub-butler is waiting for."
+        "triggers": [ ...0 or more exception watch triggers... ],
+        "recheck_at": null,
+        "watching_summary": "1 short sentence describing what the sub-butler is watching for."
       }}
     }}
   }}
@@ -472,7 +476,7 @@ Available Actions per Space:
 1. `schedule_updates`: Replacement blocks covering `{context.now_time}` through `24:00:00`, or `null` if no change is needed. Only emit `hvac_mode` values listed in `supported_hvac_modes` (preferring the baseline schedule's mode).
 2. `comfort_boost`: {{"feeling": "too_cold"|"too_hot", "delta_f": number, "duration_minutes": number}}, or `null` if not needed.
 3. `intraday_explanation`: 1 concise sentence if no change is needed, or 1-2 sentences if adjusted explaining what changed and why.
-4. `watch`: Required ephemeral wake delegation (`triggers`, required timezone-aware `recheck_at`, and concise `watching_summary`) so the sub-butler keeps quiet periods silent until something meaningful changes or `recheck_at` expires.
+4. `watch`: Required ephemeral wake delegation (`triggers`, optional `recheck_at`, and concise `watching_summary`) so quiet periods stay silent until an actionable exception occurs.
 
 Strict Guardrails:
 - Every block must have `from < to`, no overlaps, and cover `{context.now_time}` to `24:00:00` cleanly.
@@ -486,9 +490,9 @@ Output ONLY valid JSON matching this exact structure:
       "comfort_boost": {{ "feeling": "too_cold", "delta_f": 2.0, "duration_minutes": 60 }} | null,
       "intraday_explanation": "1-2 sentence freeform explanation.",
       "watch": {{
-        "triggers": [ ...0 or more watch triggers... ],
-        "recheck_at": "YYYY-MM-DDTHH:MM:SS±HH:MM",
-        "watching_summary": "1 short sentence describing what the sub-butler is waiting for."
+        "triggers": [ ...0 or more exception watch triggers... ],
+        "recheck_at": null,
+        "watching_summary": "1 short sentence describing what the sub-butler is watching for."
       }}
     }}
   }}
@@ -596,7 +600,7 @@ Guidelines:
 - **Trust existing context & don't over-question:** Don't ask about details already covered by `standing_notes` or routine occupancy handled by configured entities. Once you have enough detail, confirm concisely what you will record, set `ready_to_commit: true`, and emit the actions.
 - **Playbooks vs. notes & calendar entries:** Store reusable instructions for named events or weather situations once as `scope: "playbook"` with a clear `name`, and reference it from calendar entries via `"playbook"`. For weather-driven playbooks, set `"triggers"` as a conservative, location-aware inclusion gate (all specified keys must match; `conditions` matches any listed Home Assistant weather slug: {weather_slugs}). Leave `"triggers": null` for calendar-only playbooks.
 - **Household Roster & People (`people`):** Keep the standing household roster (who normally lives in the house, plus who owns each external calendar) as a `scope: "house"` standing note; if missing and relevant, ask once and record it. Record temporary visitors (overnight or multi-day guests, housesitters) as single- or multi-day calendar events with `"people": {{"<guest>": "home"}}` (and any guest room in `"spaces"`). Record an individual's away outing as `"people": {{"<person>": "away"}}` and leave `"spaces"` empty unless a specific room is also affected.
-- **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day or partial-time events, prefer `"all_day": true` with an exclusive `"end"` date (`YYYY-MM-DD`, the day after the last day—spanning multiple days when applicable). Timed events (`"all_day": false`) automatically wake the Intraday Reviser at start and end. Leave `"spaces": {{}}` for whole-house events; only populate `"spaces"` with configured `<space_id>` keys when an event carries room-specific occupancy or comfort guidance (in plain English).
+- **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day or partial-time events, prefer `"all_day": true` with an exclusive `"end"` date (`YYYY-MM-DD`, the day after the last day—spanning multiple days when applicable). Timed events (`"all_day": false`) are baked into the active schedule at Nightly Plan (or immediately when added/updated for today) and rely on runtime `watch` triggers or `recheck_at` when carrying uncertainty. Leave `"spaces": {{}}` for whole-house events; only populate `"spaces"` with configured `<space_id>` keys when an event carries room-specific occupancy or comfort guidance (in plain English).
 - **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` when modifying or removing existing items.{questions_rule}{finalize_rule}
 
 Output ONLY valid JSON matching this exact structure:

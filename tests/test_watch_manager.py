@@ -994,3 +994,198 @@ def test_heuristics_unavailable_sensor_never_triggers_false_setback() -> None:
     )
     res = build_heuristic_intraday_revision(ctx, GuardrailConfig())
     assert res["spaces"]["first_floor"]["schedule_updates"] is None
+
+
+@pytest.mark.asyncio
+async def test_sweep_due_rechecks_cancels_timers_skips_safety_ceilings_and_blocks_stale_callbacks(
+    hass: HomeAssistant,
+    freezer: Any,
+) -> None:
+    """sweep_due_rechecks coalesces near-due explicit rechecks, ignores safety ceilings, and invalidates stale timer callbacks."""
+    wakes: list[WatchWakeEvent] = []
+    armed_timers: list[tuple[datetime, Any]] = []
+    cancelled_count = 0
+
+    def _fake_pit(_hass: Any, action: Any, target: datetime) -> Any:
+        armed_timers.append((target, action))
+
+        def _cancel() -> None:
+            nonlocal cancelled_count
+            cancelled_count += 1
+
+        return _cancel
+
+    now_utc = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+    freezer.move_to(now_utc)
+
+    with patch(
+        "custom_components.hvac_butler.watch_manager.async_track_point_in_time",
+        side_effect=_fake_pit,
+    ):
+        mgr = WatchManager(hass, wakes.append, get_alarm_state=lambda: "disarmed")
+        mgr.configure(
+            [
+                SpaceWatchConfig("s1", [], has_unoccupied_schedule=True),
+                SpaceWatchConfig("s2", [], has_unoccupied_schedule=True),
+                SpaceWatchConfig("s3", [], has_unoccupied_schedule=True),
+                SpaceWatchConfig("s4", [], has_unoccupied_schedule=True),
+            ]
+        )
+        armed_timers.clear()
+        cancelled_count = 0
+
+        # s1: explicit recheck in 10m; s2: explicit recheck in 12m (within 5m window of s1);
+        # s3: safety ceiling (recheck_at=None) in 2m; s4: explicit recheck in 25m (outside window).
+        mgr.install_watch(
+            "s1",
+            {
+                "triggers": [],
+                "recheck_at": (now_utc + timedelta(minutes=10)).isoformat(),
+                "watching_summary": "s1 check",
+            },
+            now_utc=now_utc,
+        )
+        s1_cb = armed_timers[-1][1]
+
+        mgr.install_watch(
+            "s2",
+            {
+                "triggers": [],
+                "recheck_at": (now_utc + timedelta(minutes=12)).isoformat(),
+                "watching_summary": "s2 check",
+            },
+            now_utc=now_utc,
+        )
+        s2_cb = armed_timers[-1][1]
+
+        mgr.install_watch(
+            "s3",
+            {
+                "triggers": [],
+                "recheck_at": None,
+                "watching_summary": "s3 safety ceiling",
+            },
+            next_boundary_utc=now_utc + timedelta(minutes=2),
+            now_utc=now_utc,
+        )
+
+        mgr.install_watch(
+            "s4",
+            {
+                "triggers": [],
+                "recheck_at": (now_utc + timedelta(minutes=25)).isoformat(),
+                "watching_summary": "s4 far check",
+            },
+            now_utc=now_utc,
+        )
+
+        # Simulate s1 firing at +10m; sweep window covers up to +15m
+        eval_utc = now_utc + timedelta(minutes=10)
+        freezer.move_to(eval_utc)
+        window_end = eval_utc + timedelta(minutes=5)
+        s1_cb(eval_utc)
+        assert len(wakes) == 1 and wakes[0].space_id == "s1"
+
+        swept = mgr.sweep_due_rechecks(window_end, now_utc=eval_utc)
+        assert [w.space_id for w in swept] == ["s2"]
+        assert cancelled_count >= 1
+        # Even if s2's same-tick callback was already queued, token guard ignores it!
+        s2_cb(eval_utc)
+        assert len(wakes) == 1
+        assert mgr._spaces["s3"].timer_cancel is not None
+        assert mgr._spaces["s4"].timer_cancel is not None
+        mgr.clear()
+
+
+@pytest.mark.asyncio
+async def test_sweep_due_rechecks_cancels_pending_burst_coalesce_timer(
+    hass: HomeAssistant, freezer: Any
+) -> None:
+    """Sweeping a space's recheck also cancels any pending burst-coalesce timer."""
+    wakes: list[WatchWakeEvent] = []
+    coalesce_cancelled = 0
+
+    def _fake_coalesce() -> None:
+        nonlocal coalesce_cancelled
+        coalesce_cancelled += 1
+
+    now_utc = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+    freezer.move_to(now_utc)
+
+    with patch(
+        "custom_components.hvac_butler.watch_manager.async_track_point_in_time",
+        side_effect=lambda _h, _a, _t: lambda: None,
+    ):
+        mgr = WatchManager(hass, wakes.append, get_alarm_state=lambda: "disarmed")
+        mgr.configure([SpaceWatchConfig("s1", [], has_unoccupied_schedule=True)])
+        mgr.install_watch(
+            "s1",
+            {
+                "triggers": [],
+                "recheck_at": (now_utc + timedelta(minutes=3)).isoformat(),
+                "watching_summary": "s1 check",
+            },
+            now_utc=now_utc,
+        )
+        mgr._spaces["s1"].coalesce_cancel = _fake_coalesce
+
+        swept = mgr.sweep_due_rechecks(now_utc + timedelta(minutes=5), now_utc=now_utc)
+        assert [w.space_id for w in swept] == ["s1"]
+        assert coalesce_cancelled == 1
+        assert mgr._spaces["s1"].coalesce_cancel is None
+        mgr.clear()
+
+
+@pytest.mark.asyncio
+async def test_ensure_timer_armed_renews_expired_swept_space_as_safety_ceiling(
+    hass: HomeAssistant, freezer: Any
+) -> None:
+    """Swept spaces left expired renew as silent safety ceilings when requested, not outage retries."""
+    now_utc = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+    freezer.move_to(now_utc)
+
+    with patch(
+        "custom_components.hvac_butler.watch_manager.async_track_point_in_time",
+        side_effect=lambda _h, _a, _t: lambda: None,
+    ):
+        mgr = WatchManager(hass, lambda _w: None, get_alarm_state=lambda: "disarmed")
+        mgr.configure(
+            [
+                SpaceWatchConfig("swept", [], has_unoccupied_schedule=True),
+                SpaceWatchConfig("failed", [], has_unoccupied_schedule=True),
+            ]
+        )
+        for sid in ("swept", "failed"):
+            mgr.install_watch(
+                sid,
+                {
+                    "triggers": [],
+                    "recheck_at": (now_utc + timedelta(minutes=2)).isoformat(),
+                    "watching_summary": f"Original {sid} summary",
+                },
+                now_utc=now_utc,
+            )
+            mgr._spaces[sid].timer_cancel = None
+
+        later_utc = now_utc + timedelta(minutes=5)
+        freezer.move_to(later_utc)
+
+        # Batched swept space -> silent safety ceiling preserving original summary
+        mgr.ensure_timer_armed(
+            "swept", now_utc=later_utc, renew_expired_as_ceiling=True
+        )
+        swept_watch = mgr.get_space_watch("swept")
+        assert swept_watch is not None
+        assert swept_watch.is_safety_ceiling is True
+        assert swept_watch.watching_summary == "Original swept summary"
+        assert swept_watch.recheck_at_utc > later_utc
+        assert mgr._spaces["swept"].timer_cancel is not None
+
+        # Default behavior -> AI-outage retry lease (explicit wake, non-ceiling)
+        mgr.ensure_timer_armed("failed", now_utc=later_utc)
+        failed_watch = mgr.get_space_watch("failed")
+        assert failed_watch is not None
+        assert failed_watch.is_safety_ceiling is False
+        assert "AI outage" in failed_watch.watching_summary
+        assert mgr._spaces["failed"].timer_cancel is not None
+        mgr.clear()

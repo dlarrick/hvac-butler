@@ -1130,15 +1130,13 @@ def parse_space_watch(
 
     warnings: list[str] = []
 
-    # 1. Parse and clamp recheck_at
+    # 1. Parse and clamp optional recheck_at (omitted/null -> silent safety ceiling)
     raw_recheck = raw_watch.get("recheck_at")
     recheck_at_utc: datetime | None = None
     is_safety_ceiling = False
     explicit_recheck_valid = False
 
-    if raw_recheck is None:
-        warnings.append("recheck_at is required; fell back to safety ceiling")
-    else:
+    if raw_recheck is not None:
         if not isinstance(raw_recheck, str) or not raw_recheck.strip():
             warnings.append(f"recheck_at {raw_recheck!r} must be an ISO-8601 string")
         else:
@@ -1233,11 +1231,16 @@ def parse_space_watch(
             used_fallback=True,
         )
 
-    # Intentional empty triggers (`triggers: []`) is valid when paired with an explicit recheck_at
-    # (e.g. overnight quiet hold); otherwise fall back to default triggers so nothing gets silenced accidentally.
-    if not submitted_non_empty and not explicit_recheck_valid:
+    # Intentional empty triggers (`triggers: []`) is valid with either an explicit
+    # recheck_at or omitted/null recheck_at (silent safety-ceiling hold); only fail open
+    # when an explicit non-null recheck_at failed validation alongside empty triggers.
+    if (
+        not submitted_non_empty
+        and raw_recheck is not None
+        and not explicit_recheck_valid
+    ):
         warnings.append(
-            "empty triggers without valid recheck_at; reverted to default watch triggers"
+            "empty triggers with invalid recheck_at; reverted to default watch triggers"
         )
         return WatchParseResult(
             watch=_build_fallback_watch(
@@ -1252,9 +1255,17 @@ def parse_space_watch(
         str(raw_summary).strip()[:_MAX_SUMMARY_LEN]
         if isinstance(raw_summary, str) and raw_summary.strip()
         else (
-            f"Quiet hold until {recheck_at_utc.strftime('%H:%M UTC')}"
+            (
+                "Quiet hold (safety ceiling)."
+                if is_safety_ceiling
+                else f"Quiet hold until {recheck_at_utc.strftime('%H:%M UTC')}"
+            )
             if not valid_triggers
-            else f"Watching {len(valid_triggers)} condition(s) until {recheck_at_utc.strftime('%H:%M UTC')}"
+            else (
+                f"Watching {len(valid_triggers)} condition(s)"
+                if is_safety_ceiling
+                else f"Watching {len(valid_triggers)} condition(s) until {recheck_at_utc.strftime('%H:%M UTC')}"
+            )
         )
     )
 
@@ -1676,14 +1687,15 @@ def get_watch_capabilities() -> dict[str, Any]:
 
     return {
         "semantics": (
-            "Per-space ephemeral wake-only tripwire. Triggers in `triggers` are OR'd "
-            "(any matching trigger wakes Intraday). Every watch MUST include an explicit "
-            "`recheck_at` expiration timestamp ('ask me again if this watch is still "
-            "relevant'); when `recheck_at` fires, Intraday always wakes even if sensors "
-            "did not change. Use `triggers: []` with `recheck_at` for an intentional quiet hold."
+            "Per-space ephemeral wake-only tripwire for exceptions that would change "
+            "the active schedule. Triggers in `triggers` are OR'd (any matching trigger "
+            "wakes Intraday). `recheck_at` is optional: omit or set to `null` to rely "
+            "on the silent safety ceiling (zero AI wakeups if unchanged), and never set "
+            "`recheck_at` for scheduled block transitions already handled by native "
+            "`schedule.*` entities. Use `triggers: []` when no exception triggers apply."
         ),
-        "required_fields": ["triggers", "recheck_at"],
-        "optional_fields": ["watching_summary"],
+        "required_fields": ["triggers"],
+        "optional_fields": ["recheck_at", "watching_summary"],
         "limits": {
             "max_triggers": MAX_WATCH_TRIGGERS,
             "max_all_of_leaves": MAX_ALL_OF_LEAVES,
@@ -1770,13 +1782,20 @@ def format_watch_capabilities_prompt() -> str:
 
     return (
         "Sub-Butler Watch Capabilities (every space MUST emit a `watch` object with "
-        "`triggers`, required `recheck_at`, and `watching_summary`):\n"
-        f"- **Required Expiration (`recheck_at`):** Timezone-aware ISO-8601 timestamp "
-        f"({limits['min_recheck_minutes']}m–{limits['max_recheck_hours']}h ahead) meaning "
-        "'ask me again if this watch is still relevant'. Pick the next meaningful horizon "
-        "(e.g. morning wake time, evening commute start, or 21:00 Nightly Plan); missing "
-        "or invalid `recheck_at` is rejected.\n"
-        f"- **`triggers` (0..{limits['max_triggers']}, OR'd; `[]` + `recheck_at` = quiet hold; "
+        "`triggers`, optional `recheck_at`, and `watching_summary`):\n"
+        "- **Exceptions Only & Multi-Sensor Hygiene:** Emit `triggers` strictly for "
+        "**exceptions** that would change the active schedule—never for states that "
+        "merely confirm the current plan/assumption (e.g. don't watch `== on` while "
+        "already occupied). Prefer `certainty` thresholds or compound `all_of` + "
+        "`for_minutes` over bare single-sensor or un-debounced `person.*` triggers in "
+        "multi-sensor spaces / multi-person homes to prevent GPS bounces and single-sensor false wakes.\n"
+        f"- **Optional Expiration (`recheck_at`):** Omit or set to `null` unless a "
+        "specific unscheduled or uncertain expectation expires (timezone-aware ISO-8601, "
+        f"{limits['min_recheck_minutes']}m–{limits['max_recheck_hours']}h ahead). "
+        "**Never** set `recheck_at` for future block transitions already programmed into "
+        "the active schedule (native HA schedules execute transitions at zero cost); "
+        "omitting `recheck_at` installs a silent safety ceiling that does not wake AI if nothing changed.\n"
+        f"- **`triggers` (0..{limits['max_triggers']}, OR'd; `[]` = quiet hold; "
         f"optional `for_minutes` 0..{limits['max_for_minutes']} on any leaf):**\n"
         '  - `entity`: `{"entity": "<entity_id>", "state"|"not_state": "<val>"|["..."], "for_minutes": 0}` '
         "(works for any HA entity: sensors, lights, locks, `person.*` zone states, `group.*`).\n"
@@ -1798,53 +1817,50 @@ def validate_watch_emission(
 ) -> list[str]:
     """Strict emission-time validator for AI-emitted `watch` objects (triggers remediation retry).
 
-    Unlike fail-open `parse_space_watch`, this rejects missing/invalid `watch` or
-    `recheck_at` and any invalid trigger so `_async_call_ai_task` kicks it back
-    for immediate self-correction before falling back to a default watch.
+    Unlike fail-open `parse_space_watch`, this rejects missing/invalid `watch`,
+    invalid non-null `recheck_at`, and any invalid trigger so `_async_call_ai_task`
+    kicks it back for immediate self-correction before falling back to a default watch.
     """
     now = _ensure_utc(now_utc)
     prefix = f"spaces[{space_id!r}].watch"
     if not isinstance(raw_watch, dict):
         return [
-            f"{prefix} is required (object with 'triggers', required 'recheck_at', and 'watching_summary')"
+            f"{prefix} is required (object with 'triggers', optional 'recheck_at', and 'watching_summary')"
         ]
 
     errors: list[str] = []
     min_min = int(MIN_WATCH_RECHECK.total_seconds() // 60)
     max_hr = int(MAX_WATCH_TTL.total_seconds() // 3600)
 
-    # 1. Mandatory expiration (`recheck_at`)
+    # 1. Optional expiration (`recheck_at`) — omit or null for silent safety ceiling
     raw_recheck = raw_watch.get("recheck_at")
-    if (
-        raw_recheck is None
-        or not isinstance(raw_recheck, str)
-        or not raw_recheck.strip()
-    ):
-        errors.append(
-            f"{prefix}.recheck_at is required: set an explicit timezone-aware ISO-8601 "
-            f"expiration timestamp ({min_min}m–{max_hr}h ahead) for when to re-check if "
-            "this watch is still relevant"
-        )
-    else:
-        try:
-            parsed_dt = datetime.fromisoformat(raw_recheck.strip())
-        except ValueError:
-            errors.append(f"{prefix}.recheck_at {raw_recheck!r} is not valid ISO-8601")
+    if raw_recheck is not None:
+        if not isinstance(raw_recheck, str) or not raw_recheck.strip():
+            errors.append(
+                f"{prefix}.recheck_at {raw_recheck!r} must be a timezone-aware ISO-8601 string (or null/omitted)"
+            )
         else:
-            if parsed_dt.tzinfo is None:
+            try:
+                parsed_dt = datetime.fromisoformat(raw_recheck.strip())
+            except ValueError:
                 errors.append(
-                    f"{prefix}.recheck_at {raw_recheck!r} must include a timezone offset or 'Z'"
+                    f"{prefix}.recheck_at {raw_recheck!r} is not valid ISO-8601"
                 )
             else:
-                parsed_utc = parsed_dt.astimezone(UTC)
-                if parsed_utc < now + MIN_WATCH_RECHECK:
+                if parsed_dt.tzinfo is None:
                     errors.append(
-                        f"{prefix}.recheck_at {raw_recheck!r} must be at least {min_min}m in the future"
+                        f"{prefix}.recheck_at {raw_recheck!r} must include a timezone offset or 'Z'"
                     )
-                elif parsed_utc > now + MAX_WATCH_TTL:
-                    errors.append(
-                        f"{prefix}.recheck_at {raw_recheck!r} exceeds maximum {max_hr}h expiration"
-                    )
+                else:
+                    parsed_utc = parsed_dt.astimezone(UTC)
+                    if parsed_utc < now + MIN_WATCH_RECHECK:
+                        errors.append(
+                            f"{prefix}.recheck_at {raw_recheck!r} must be at least {min_min}m in the future"
+                        )
+                    elif parsed_utc > now + MAX_WATCH_TTL:
+                        errors.append(
+                            f"{prefix}.recheck_at {raw_recheck!r} exceeds maximum {max_hr}h expiration"
+                        )
 
     # 2. Triggers list & per-trigger validation via shared parser
     raw_triggers = raw_watch.get("triggers")
