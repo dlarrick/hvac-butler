@@ -53,6 +53,7 @@ from .const import (
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
+    CONF_WEATHER_FALLBACK_ENTITIES,
     DAYS_OF_WEEK,
     DEFAULT_HVAC_MODES,
     DEFAULT_MAX_AI_DELTA_F,
@@ -77,6 +78,9 @@ from .const import (
     TEMP_DRIFT_INDOOR_F,
     TEMP_DRIFT_OUTDOOR_F,
     TIMER_COALESCE_WINDOW_SECONDS,
+    WEATHER_OUTAGE_ISSUE_ID,
+    WEATHER_OUTAGE_REPAIR_THRESHOLD,
+    WEATHER_RECOVERY_DEBOUNCE,
     BriefingEntityCategory,
     BriefingSessionStatus,
     ButlerStatus,
@@ -91,6 +95,8 @@ from .const import (
     TriageDecision,
     TriggerType,
     WatchWakeReason,
+    WeatherSource,
+    WeatherStatus,
 )
 from .external_calendars import (
     ExternalCalendarStore,
@@ -289,6 +295,14 @@ class HvacButlerCoordinator:
         self._ai_outage_started_utc: datetime | None = None
         self._ai_outage_issue_active: bool = False
         self._ai_issue_verified_clear: bool = False
+        self._weather_source: WeatherSource = WeatherSource.UNAVAILABLE
+        self._weather_active_entity: str | None = None
+        self._weather_degraded: bool = False
+        self._weather_outage_started_utc: datetime | None = None
+        self._weather_outage_issue_active: bool = False
+        self._weather_issue_verified_clear: bool = False
+        self._weather_recovery_unsub: Callable[[], None] | None = None
+        self._weather_recovery_debounce_cancel: Callable[[], None] | None = None
         self._lookup_api = ButlerLookupAPI(hass, include_history=False)
         self._briefing_lookup_api = ButlerLookupAPI(hass, include_history=True)
         self.watch_manager = WatchManager(
@@ -339,6 +353,22 @@ class HvacButlerCoordinator:
             for c in (self.config.get(CONF_CALENDARS) or [])
             if c and str(c).strip() not in own_calendars
         ]
+
+    @property
+    def configured_weather_entities(self) -> list[str]:
+        """Return deduplicated ordered list of configured weather.* entities."""
+        entities: list[str] = []
+        primary = str(self.config.get(CONF_WEATHER_ENTITY) or "").strip()
+        if primary:
+            entities.append(primary)
+        raw_fallbacks = self.config.get(CONF_WEATHER_FALLBACK_ENTITIES) or []
+        if isinstance(raw_fallbacks, str):
+            raw_fallbacks = [raw_fallbacks]
+        for eid in raw_fallbacks:
+            cleaned = str(eid or "").strip()
+            if cleaned and cleaned not in entities:
+                entities.append(cleaned)
+        return entities
 
     def get_pending_questions_payload(self) -> list[dict[str, Any]]:
         """Return serialized pending external calendar questions sorted soonest-first."""
@@ -457,6 +487,126 @@ class HvacButlerCoordinator:
             )
             self._ai_outage_issue_active = True
             self._ai_issue_verified_clear = False
+
+    def get_weather_status(self) -> dict[str, Any]:
+        """Return current weather failover & outage tracking state for diagnostics."""
+        issue_active = (
+            self._weather_outage_issue_active
+            or ir.async_get(self.hass).async_get_issue(DOMAIN, WEATHER_OUTAGE_ISSUE_ID)
+            is not None
+        )
+        return {
+            "configured_entities": self.configured_weather_entities,
+            "source": self._weather_source.value,
+            "active_entity": self._weather_active_entity,
+            "degraded": self._weather_degraded,
+            "recovery_listener_armed": self._weather_recovery_unsub is not None,
+            "outage_started_at_utc": (
+                self._weather_outage_started_utc.isoformat()
+                if self._weather_outage_started_utc is not None
+                else None
+            ),
+            "repair_issue_raised": issue_active,
+        }
+
+    def _record_weather_success(self) -> None:
+        """Clear any active continuous weather outage state and HA Repair Issue."""
+        had_outage = self._weather_outage_started_utc is not None
+        self._weather_outage_started_utc = None
+        if (
+            had_outage
+            or self._weather_outage_issue_active
+            or not self._weather_issue_verified_clear
+        ):
+            ir.async_delete_issue(self.hass, DOMAIN, WEATHER_OUTAGE_ISSUE_ID)
+            self._weather_outage_issue_active = False
+            self._weather_issue_verified_clear = True
+
+    def _record_weather_failure(self) -> None:
+        """Track continuous weather outage duration and raise an HA Repair Issue past threshold."""
+        now_utc = datetime.now(UTC)
+        if self._weather_outage_started_utc is None:
+            self._weather_outage_started_utc = now_utc
+        elapsed = now_utc - self._weather_outage_started_utc
+        if elapsed >= WEATHER_OUTAGE_REPAIR_THRESHOLD and not self._unloaded:
+            minutes = max(1, int(elapsed.total_seconds() // 60))
+            entities_str = ", ".join(self.configured_weather_entities) or "none"
+            linked_entry_id = (
+                self.entry_id
+                if (
+                    self.entry_id
+                    and self.hass.config_entries.async_get_entry(self.entry_id)
+                    is not None
+                )
+                else None
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                WEATHER_OUTAGE_ISSUE_ID,
+                config_entry_id=linked_entry_id,
+                is_fixable=False,
+                is_persistent=True,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="weather_outage",
+                translation_placeholders={
+                    "minutes": str(minutes),
+                    "entities": entities_str,
+                },
+            )
+            self._weather_outage_issue_active = True
+            self._weather_issue_verified_clear = False
+
+    def _disarm_weather_recovery_listener(self) -> None:
+        """Cancel any armed one-shot weather recovery listener and debounce timer."""
+        if self._weather_recovery_unsub is not None:
+            self._weather_recovery_unsub()
+            self._weather_recovery_unsub = None
+        if self._weather_recovery_debounce_cancel is not None:
+            self._weather_recovery_debounce_cancel()
+            self._weather_recovery_debounce_cancel = None
+
+    def _arm_weather_recovery_listener(self) -> None:
+        """Arm a one-shot listener to re-run the nightly plan when weather recovers."""
+        self._disarm_weather_recovery_listener()
+        weather_entities = self.configured_weather_entities
+        if self._unloaded or not weather_entities:
+            return
+
+        @callback
+        def _on_weather_state(event: Event) -> None:
+            if self._unloaded:
+                return
+            new_state = event.data.get("new_state")
+            if new_state is None:
+                return
+            new_val = str(new_state.state).strip().lower()
+            if new_val in INVALID_ENTITY_STATES:
+                return
+            # Weather entity returned to a valid state: disarm listener and debounce re-plan
+            if self._weather_recovery_unsub is not None:
+                self._weather_recovery_unsub()
+                self._weather_recovery_unsub = None
+            if self._weather_recovery_debounce_cancel is not None:
+                self._weather_recovery_debounce_cancel()
+
+            @callback
+            def _trigger_replan(_now: datetime) -> None:
+                self._weather_recovery_debounce_cancel = None
+                if not self._unloaded and self._weather_degraded:
+                    self._spawn_task(
+                        self.async_run_nightly_plan(weather_recovered=True)
+                    )
+
+            self._weather_recovery_debounce_cancel = async_call_later(
+                self.hass,
+                WEATHER_RECOVERY_DEBOUNCE.total_seconds(),
+                _trigger_replan,
+            )
+
+        self._weather_recovery_unsub = async_track_state_change_event(
+            self.hass, weather_entities, _on_weather_state
+        )
 
     def _is_calendar_boundary_covered(
         self, ev: ButlerCalendarEvent, boundary_utc: datetime, now_utc: datetime
@@ -685,8 +835,7 @@ class HvacButlerCoordinator:
                     entry["preset_mode"] = str(attrs["preset_mode"])
             entities.append(entry)
 
-        weather_eid = str(self.config.get(CONF_WEATHER_ENTITY) or "").strip()
-        if weather_eid:
+        for weather_eid in self.configured_weather_entities:
             _append_entity(
                 weather_eid, BriefingEntityCategory.WEATHER, NotebookScope.HOUSE
             )
@@ -1654,6 +1803,8 @@ class HvacButlerCoordinator:
             self._startup_scan_cancel()
             self._startup_scan_cancel = None
 
+        self._disarm_weather_recovery_listener()
+
         if self._calendar_boundary_cancel is not None:
             self._calendar_boundary_cancel()
             self._calendar_boundary_cancel = None
@@ -2306,11 +2457,18 @@ class HvacButlerCoordinator:
                 else (None, None, list(DEFAULT_HVAC_MODES), False)
             )
             outdoor_temp: float | None = None
-            weather_eid = self.config.get(CONF_WEATHER_ENTITY)
-            if weather_eid and (w_st := self.hass.states.get(weather_eid)) is not None:
-                outdoor_temp = self._parse_finite_float(
-                    w_st.attributes.get("temperature")
-                )
+            for weather_eid in self.configured_weather_entities:
+                w_st = self.hass.states.get(weather_eid)
+                if (
+                    w_st is not None
+                    and str(w_st.state).strip().lower() not in INVALID_ENTITY_STATES
+                ):
+                    parsed_out = self._parse_finite_float(
+                        w_st.attributes.get("temperature")
+                    )
+                    if parsed_out is not None:
+                        outdoor_temp = parsed_out
+                        break
 
             end_of_today = (now_local + timedelta(days=1)).replace(
                 hour=0, minute=0, second=0, microsecond=0
@@ -2366,47 +2524,103 @@ class HvacButlerCoordinator:
     async def _async_get_weather_context(
         self, tomorrow_date_str: str
     ) -> tuple[dict[str, Any], float | None]:
-        """Fetch current weather and condensed forecast from configured weather.* entity."""
-        weather_eid = self.config.get(CONF_WEATHER_ENTITY)
-        if not weather_eid:
+        """Fetch current weather and condensed forecast across ordered weather.* entities."""
+        weather_entities = self.configured_weather_entities
+        if not weather_entities:
+            self._weather_source = WeatherSource.UNAVAILABLE
+            self._weather_active_entity = None
             return {"current": {}}, None
 
-        state = self.hass.states.get(weather_eid)
         current_temp: float | None = None
         current_condition: str | None = None
         current_wind: float | None = None
-        if state is not None:
-            current_condition = state.state
-            current_temp = self._parse_finite_float(state.attributes.get("temperature"))
-            current_wind = self._parse_finite_float(state.attributes.get("wind_speed"))
+        current_eid: str | None = None
+        current_idx: int | None = None
 
         forecast_entries: list[dict[str, Any]] = []
-        for forecast_type in (ForecastType.HOURLY, ForecastType.DAILY):
-            try:
-                resp = await self.hass.services.async_call(
-                    Platform.WEATHER,
-                    "get_forecasts",
-                    {"entity_id": weather_eid, "type": forecast_type.value},
-                    blocking=True,
-                    return_response=True,
+        forecast_eid: str | None = None
+        forecast_idx: int | None = None
+
+        for idx, weather_eid in enumerate(weather_entities):
+            state = self.hass.states.get(weather_eid)
+            state_valid = (
+                state is not None
+                and str(state.state).strip().lower() not in INVALID_ENTITY_STATES
+            )
+            if state_valid and current_eid is None and state is not None:
+                current_eid = weather_eid
+                current_idx = idx
+                current_condition = state.state
+                current_temp = self._parse_finite_float(
+                    state.attributes.get("temperature")
                 )
-                if isinstance(resp, dict):
-                    entity_data = resp.get(weather_eid, resp)
-                    entries = (
-                        entity_data.get("forecast")
-                        if isinstance(entity_data, dict)
-                        else None
-                    )
-                    if entries:
-                        forecast_entries = list(entries)
-                        break
-            except Exception as err:
-                _LOGGER.debug(
-                    "Weather %s forecast (%s) unavailable: %s",
-                    weather_eid,
-                    forecast_type,
-                    err,
+                current_wind = self._parse_finite_float(
+                    state.attributes.get("wind_speed")
                 )
+
+            # Skip forecast calls on entities explicitly marked unavailable/unknown
+            if not forecast_entries and (state is None or state_valid):
+                for forecast_type in (ForecastType.HOURLY, ForecastType.DAILY):
+                    try:
+                        resp = await self.hass.services.async_call(
+                            Platform.WEATHER,
+                            "get_forecasts",
+                            {"entity_id": weather_eid, "type": forecast_type.value},
+                            blocking=True,
+                            return_response=True,
+                        )
+                        if isinstance(resp, dict):
+                            entity_data = resp.get(weather_eid, resp)
+                            entries = (
+                                entity_data.get("forecast")
+                                if isinstance(entity_data, dict)
+                                else None
+                            )
+                            if entries:
+                                forecast_entries = list(entries)
+                                forecast_eid = weather_eid
+                                forecast_idx = idx
+                                break
+                    except Exception as err:
+                        _LOGGER.debug(
+                            "Weather %s forecast (%s) unavailable: %s",
+                            weather_eid,
+                            forecast_type,
+                            err,
+                        )
+
+            if current_eid is not None and forecast_entries:
+                break
+
+        if not forecast_entries and current_eid is None:
+            self._weather_source = WeatherSource.UNAVAILABLE
+            self._weather_active_entity = None
+            self._record_weather_failure()
+            return {
+                "status": WeatherStatus.UNAVAILABLE.value,
+                "note": (
+                    "Live weather and forecast are currently unavailable; do not assume "
+                    "or invent weather conditions—stick to tuned baselines, calendar events, "
+                    "and standing notes."
+                ),
+                "current": {},
+            }, None
+
+        active_idx = forecast_idx if forecast_idx is not None else current_idx
+        active_eid = forecast_eid or current_eid
+        source = WeatherSource.PRIMARY if active_idx == 0 else WeatherSource.FALLBACK
+        if source == WeatherSource.FALLBACK and (
+            self._weather_source != WeatherSource.FALLBACK
+            or self._weather_active_entity != active_eid
+        ):
+            _LOGGER.warning(
+                "Primary weather entity %s unavailable/incomplete; failing over to %s",
+                weather_entities[0],
+                active_eid,
+            )
+        self._weather_source = source
+        self._weather_active_entity = active_eid
+        self._record_weather_success()
 
         summary = summarize_forecast(
             forecast_entries,
@@ -2415,7 +2629,16 @@ class HvacButlerCoordinator:
             current_wind_speed=current_wind,
             tomorrow_date_str=tomorrow_date_str,
         )
-        summary["current"]["entity_id"] = weather_eid
+        summary["current"]["entity_id"] = current_eid or active_eid
+        summary["source"] = source.value
+        if forecast_entries:
+            summary["status"] = WeatherStatus.OK.value
+        else:
+            summary["status"] = WeatherStatus.PARTIAL.value
+            summary["note"] = (
+                "Weather forecast is currently unavailable; only current conditions are "
+                "available—do not assume or invent tomorrow's forecast."
+            )
         return summary, current_temp
 
     @staticmethod
@@ -2768,7 +2991,9 @@ class HvacButlerCoordinator:
         is_locked = bool(attrs.get("schedule_editing", False))
         return curr_temp, str(preset) if preset is not None else None, modes, is_locked
 
-    async def async_run_nightly_plan(self, *, manual: bool = False) -> None:
+    async def async_run_nightly_plan(
+        self, *, manual: bool = False, weather_recovered: bool = False
+    ) -> None:
         """Run the 21:00 Nightly Macro-Planner across all configured spaces."""
         if not self.spaces:
             self.status = ButlerStatus.IDLE
@@ -2793,6 +3018,10 @@ class HvacButlerCoordinator:
 
         weather_summary, outdoor_temp = await self._async_get_weather_context(
             tomorrow_dt.date().isoformat()
+        )
+        weather_degraded = bool(
+            self.configured_weather_entities
+            and weather_summary.get("status") == WeatherStatus.UNAVAILABLE.value
         )
 
         space_contexts: list[SpaceNightlyContext] = []
@@ -3192,19 +3421,29 @@ class HvacButlerCoordinator:
             if (ai_failed or any_guardrail_fallback)
             else ButlerStatus.OK
         )
+        self._weather_degraded = weather_degraded
+        if weather_degraded:
+            self._arm_weather_recovery_listener()
+        else:
+            self._disarm_weather_recovery_listener()
+
+        trigger_type = (
+            TriggerType.WEATHER_RECOVERED.value
+            if weather_recovered
+            else TriggerType.MANUAL_PLAN.value
+            if manual
+            else TriggerType.SCHEDULED_PLAN.value
+        )
         await self.journal.async_append(
             {
                 "timestamp": now_local.isoformat(),
                 "kind": JournalKind.PLAN.value,
                 "status": self.status,
                 "heuristic": bool(ai_failed),
+                "weather_degraded": weather_degraded,
                 "trigger": {
-                    "type": (
-                        TriggerType.MANUAL_PLAN.value
-                        if manual
-                        else TriggerType.SCHEDULED_PLAN.value
-                    ),
-                    "label": "Plan",
+                    "type": trigger_type,
+                    "label": "Weather Recovery Plan" if weather_recovered else "Plan",
                     "manual": manual,
                 },
                 "target_days": [tonight_day, tomorrow_day],

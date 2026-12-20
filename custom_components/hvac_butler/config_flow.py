@@ -29,6 +29,7 @@ from .const import (
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
+    CONF_WEATHER_FALLBACK_ENTITIES,
     DEFAULT_MAX_AI_DELTA_F,
     DEFAULT_MAX_COOL_TEMP,
     DEFAULT_MAX_HEAT_TEMP,
@@ -163,7 +164,15 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         own_calendars = get_own_calendar_entity_ids(self.hass)
         if user_input is not None:
             opts[CONF_AI_TASK_ENTITY] = user_input[CONF_AI_TASK_ENTITY]
-            opts[CONF_WEATHER_ENTITY] = user_input.get(CONF_WEATHER_ENTITY) or ""
+            primary_weather = str(user_input.get(CONF_WEATHER_ENTITY) or "").strip()
+            opts[CONF_WEATHER_ENTITY] = primary_weather
+            raw_fallbacks = user_input.get(CONF_WEATHER_FALLBACK_ENTITIES) or []
+            fallbacks = [
+                str(w).strip()
+                for w in raw_fallbacks
+                if w and str(w).strip() != primary_weather
+            ]
+            opts[CONF_WEATHER_FALLBACK_ENTITIES] = list(dict.fromkeys(fallbacks))
             opts[CONF_ALARM_ENTITY] = user_input.get(CONF_ALARM_ENTITY) or ""
             raw_cals = user_input.get(CONF_CALENDARS) or []
             opts[CONF_CALENDARS] = [
@@ -199,6 +208,21 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 description={"suggested_value": opts.get(CONF_WEATHER_ENTITY) or None},
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain=Platform.WEATHER)
+            ),
+            vol.Optional(
+                CONF_WEATHER_FALLBACK_ENTITIES,
+                default=[
+                    str(w).strip()
+                    for w in (opts.get(CONF_WEATHER_FALLBACK_ENTITIES) or [])
+                    if w
+                    and str(w).strip()
+                    != str(opts.get(CONF_WEATHER_ENTITY) or "").strip()
+                ],
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain=Platform.WEATHER,
+                    multiple=True,
+                )
             ),
             vol.Optional(
                 CONF_ALARM_ENTITY,

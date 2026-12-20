@@ -34,6 +34,7 @@ EVENT_BUTLER_UPDATED = f"{DOMAIN}_updated"
 # Config keys — Global
 CONF_AI_TASK_ENTITY = "ai_task_entity"
 CONF_WEATHER_ENTITY = "weather_entity"
+CONF_WEATHER_FALLBACK_ENTITIES = "weather_fallback_entities"
 CONF_ALARM_ENTITY = "alarm_entity"
 CONF_CALENDARS = "calendars"
 CONF_SPACES = "spaces"
@@ -95,6 +96,7 @@ class TriggerType(StrEnum):
     MANUAL_INTRADAY = "manual_intraday"
     MANUAL_PLAN = "manual_plan"
     SCHEDULED_PLAN = "scheduled_plan"
+    WEATHER_RECOVERED = "weather_recovered"
 
 
 class CrudAction(StrEnum):
@@ -199,6 +201,22 @@ class ForecastType(StrEnum):
 
     HOURLY = "hourly"
     DAILY = "daily"
+
+
+class WeatherSource(StrEnum):
+    """Provenance of the currently active weather/forecast provider."""
+
+    PRIMARY = "primary"
+    FALLBACK = "fallback"
+    UNAVAILABLE = "unavailable"
+
+
+class WeatherStatus(StrEnum):
+    """Health classification for weather data passed into planner prompts."""
+
+    OK = "ok"
+    PARTIAL = "partial"
+    UNAVAILABLE = "unavailable"
 
 
 class SpaceMenuAction(StrEnum):
@@ -346,10 +364,13 @@ PRESENCE_OFF_DEBOUNCE_MINUTES = 15
 INTRADAY_COOLDOWN_MINUTES = 5
 INTRADAY_COOLDOWN_PERIOD = timedelta(minutes=INTRADAY_COOLDOWN_MINUTES)
 
-# Runtime resilience & AI outage monitoring
+# Runtime resilience & AI / weather outage monitoring
 PLAN_MAX_AGE = timedelta(hours=30)
 AI_OUTAGE_REPAIR_THRESHOLD = timedelta(hours=6)
 AI_OUTAGE_ISSUE_ID = "ai_outage"
+WEATHER_OUTAGE_REPAIR_THRESHOLD = timedelta(minutes=30)
+WEATHER_OUTAGE_ISSUE_ID = "weather_outage"
+WEATHER_RECOVERY_DEBOUNCE = timedelta(seconds=10)
 
 # Ephemeral watch engine & signal hygiene defaults
 DEFAULT_WATCH_TTL = timedelta(hours=4)
