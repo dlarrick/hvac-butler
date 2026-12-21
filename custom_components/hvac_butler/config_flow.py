@@ -7,6 +7,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.schedule.const import DOMAIN as SCHEDULE_DOMAIN
 from homeassistant.const import CONF_NAME, Platform
 from homeassistant.core import HomeAssistant, callback
@@ -29,6 +30,7 @@ from .const import (
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
+    CONF_WEATHER_FALLBACK_ENTITIES,
     DEFAULT_MAX_AI_DELTA_F,
     DEFAULT_MAX_COOL_TEMP,
     DEFAULT_MAX_HEAT_TEMP,
@@ -38,10 +40,23 @@ from .const import (
     DOMAIN,
     MODE_OCCUPIED,
     MODE_UNOCCUPIED,
+    SUPPLEMENTAL_PRESENCE_DOMAINS,
     SpaceMenuAction,
 )
 from .coordinator import derive_space_id_and_name
 from .external_calendars import get_own_calendar_entity_ids
+
+_PRESENCE_SENSOR_FILTERS: list[selector.EntityFilterSelectorConfig] = [
+    selector.EntityFilterSelectorConfig(
+        domain=Platform.BINARY_SENSOR,
+        device_class=[
+            BinarySensorDeviceClass.OCCUPANCY,
+            BinarySensorDeviceClass.PRESENCE,
+            BinarySensorDeviceClass.MOTION,
+        ],
+    ),
+    selector.EntityFilterSelectorConfig(domain=sorted(SUPPLEMENTAL_PRESENCE_DOMAINS)),
+]
 
 
 def _discover_hvac_fusion_spaces(hass: HomeAssistant) -> list[dict[str, Any]]:
@@ -163,7 +178,15 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         own_calendars = get_own_calendar_entity_ids(self.hass)
         if user_input is not None:
             opts[CONF_AI_TASK_ENTITY] = user_input[CONF_AI_TASK_ENTITY]
-            opts[CONF_WEATHER_ENTITY] = user_input.get(CONF_WEATHER_ENTITY) or ""
+            primary_weather = str(user_input.get(CONF_WEATHER_ENTITY) or "").strip()
+            opts[CONF_WEATHER_ENTITY] = primary_weather
+            raw_fallbacks = user_input.get(CONF_WEATHER_FALLBACK_ENTITIES) or []
+            fallbacks = [
+                str(w).strip()
+                for w in raw_fallbacks
+                if w and str(w).strip() != primary_weather
+            ]
+            opts[CONF_WEATHER_FALLBACK_ENTITIES] = list(dict.fromkeys(fallbacks))
             opts[CONF_ALARM_ENTITY] = user_input.get(CONF_ALARM_ENTITY) or ""
             raw_cals = user_input.get(CONF_CALENDARS) or []
             opts[CONF_CALENDARS] = [
@@ -199,6 +222,22 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 description={"suggested_value": opts.get(CONF_WEATHER_ENTITY) or None},
             ): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain=Platform.WEATHER)
+            ),
+            vol.Optional(
+                CONF_WEATHER_FALLBACK_ENTITIES,
+                default=[
+                    str(w).strip()
+                    for w in (opts.get(CONF_WEATHER_FALLBACK_ENTITIES) or [])
+                    if w
+                    and str(w).strip()
+                    != str(opts.get(CONF_WEATHER_ENTITY) or "").strip()
+                ],
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain=Platform.WEATHER,
+                    multiple=True,
+                    reorder=True,
+                )
             ),
             vol.Optional(
                 CONF_ALARM_ENTITY,
@@ -417,7 +456,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                     CONF_PRESENCE_SENSORS, default=[]
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(
-                        domain=Platform.BINARY_SENSOR, multiple=True
+                        filter=_PRESENCE_SENSOR_FILTERS, multiple=True
                     )
                 ),
                 vol.Optional("cancel", default=False): selector.BooleanSelector(),
@@ -519,7 +558,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                     default=list(current.get(CONF_PRESENCE_SENSORS) or []),
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(
-                        domain=Platform.BINARY_SENSOR, multiple=True
+                        filter=_PRESENCE_SENSOR_FILTERS, multiple=True
                     )
                 ),
                 vol.Optional("delete_space", default=False): selector.BooleanSelector(),

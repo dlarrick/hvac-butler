@@ -366,3 +366,91 @@ def test_stage4_prompts_include_watch_capabilities_speaker_and_certainty() -> No
         GuardrailConfig(), include_calendar_events=True
     )
     assert "baked into the active schedule at Nightly Plan" in brief
+
+
+def test_degraded_space_temp_context_omitted_when_healthy_and_included_when_degraded() -> (
+    None
+):
+    """Progressive enhancement: degraded temp & range appear ONLY when temp_sensor_degraded=True."""
+    import json
+
+    healthy_nightly = SpaceNightlyContext(
+        space_id="living_room",
+        name="Living Room",
+        default_mode="occupied",
+        current_temp=68.0,
+        active_preset="Butler",
+        occupied_tonight=[],
+        occupied_tomorrow=[],
+        unoccupied_tonight=[],
+        unoccupied_tomorrow=[],
+    )
+    degraded_nightly = SpaceNightlyContext(
+        space_id="guest_room",
+        name="Guest Room",
+        default_mode="unoccupied",
+        current_temp=62.5,
+        active_preset="Butler",
+        occupied_tonight=[],
+        occupied_tomorrow=[],
+        unoccupied_tonight=[],
+        unoccupied_tomorrow=[],
+        temp_sensor_degraded=True,
+        temp_confidence_range=[61.2, 67.1],
+    )
+    nightly_prompt = build_nightly_prompt(
+        NightlyPlanContext(
+            timestamp_iso="2026-12-20T21:00:00-05:00",
+            tonight_day="sunday",
+            tomorrow_day="monday",
+            is_weekend_tomorrow=False,
+            weather_summary={"status": "ok"},
+            spaces=[healthy_nightly, degraded_nightly],
+        ),
+        GuardrailConfig(),
+    )
+    ctx_json = json.loads(nightly_prompt.rsplit("Context:\n", 1)[1])
+    assert "temp_sensor_degraded" not in ctx_json["spaces"]["living_room"]
+    assert "temp_confidence_range" not in ctx_json["spaces"]["living_room"]
+    assert ctx_json["spaces"]["guest_room"]["temp_sensor_degraded"] is True
+    assert ctx_json["spaces"]["guest_room"]["temp_confidence_range"] == [61.2, 67.1]
+    assert "temp_sensor_degraded" in nightly_prompt
+
+    intraday_prompt = build_intraday_prompt(
+        IntradayPlanContext(
+            timestamp_iso="2026-12-20T14:00:00-05:00",
+            current_day="sunday",
+            now_time="14:00:00",
+            trigger_event={"type": "manual_intraday"},
+            current_weather={"status": "ok"},
+            spaces=[
+                SpaceIntradayContext(
+                    space_id="living_room",
+                    name="Living Room",
+                    default_mode="occupied",
+                    current_temp=68.0,
+                    active_preset="Butler",
+                    occupied_remaining=[],
+                    unoccupied_remaining=[],
+                    current_butler_remaining=[],
+                ),
+                SpaceIntradayContext(
+                    space_id="guest_room",
+                    name="Guest Room",
+                    default_mode="unoccupied",
+                    current_temp=62.5,
+                    active_preset="Butler",
+                    occupied_remaining=[],
+                    unoccupied_remaining=[],
+                    current_butler_remaining=[],
+                    temp_sensor_degraded=True,
+                    temp_confidence_range=[61.2, 67.1],
+                ),
+            ],
+        ),
+        GuardrailConfig(),
+    )
+    intra_json = json.loads(intraday_prompt.rsplit("Context:\n", 1)[1])
+    assert "temp_sensor_degraded" not in intra_json["spaces"]["living_room"]
+    assert intra_json["spaces"]["guest_room"]["temp_sensor_degraded"] is True
+    assert intra_json["spaces"]["guest_room"]["temp_confidence_range"] == [61.2, 67.1]

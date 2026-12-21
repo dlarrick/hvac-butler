@@ -42,6 +42,8 @@ class SpaceNightlyContext:
         default_factory=lambda: list(DEFAULT_HVAC_MODES)
     )
     space_notes: str = ""
+    temp_sensor_degraded: bool = False
+    temp_confidence_range: list[float] | None = None
 
 
 @dataclass(slots=True)
@@ -81,6 +83,8 @@ class SpaceIntradayContext:
     presence_sensors: dict[str, Any] = field(default_factory=dict)
     occupancy_certainty: dict[str, Any] | None = None
     previous_watch_warnings: list[str] = field(default_factory=list)
+    temp_sensor_degraded: bool = False
+    temp_confidence_range: list[float] | None = None
 
 
 @dataclass(slots=True)
@@ -235,6 +239,8 @@ Produce a clean, thoughtful schedule for each space that balances occupant comfo
 
 Domain Context:
 - **Baselines & Restraint:** `default_mode` selects each space's active baseline (`occupied_schedule` vs. `unoccupied_schedule`, unless notes indicate otherwise). On ordinary, seasonable days for this location and date, the baseline is already well-tuned—prefer leaving it unchanged. When conditions are genuinely unseasonable or notes call for it, use your judgment across thermal pre-conditioning timing (clean shifts rather than noisy micro-steps), operative comfort/solar gain, and mild-weather coasting.
+- **Unavailable Weather:** If `weather.status` is `"unavailable"` (or `"partial"` with no forecast), do not assume or invent weather conditions—plan strictly from tuned baselines, `calendar_events`, and standing notes.
+- **Degraded Space Temperature:** If a space reports `temp_sensor_degraded: true`, its `current_temp` is unreliable (e.g., an off exterior-wall emitter) and true room temperature likely lies within `temp_confidence_range`—do not overreact to that reading alone.
 - **Freeze Protection:** `min_heat_temp` already enforces freeze protection, so there is no need to raise an unoccupied space's setback floor solely for cold weather.
 - **Modes & Deadband:** Only emit `hvac_mode` values listed in `supported_hvac_modes`, preferring the baseline schedule's mode (`"heat_cool"` when supported, unless a baseline block uses `"off"`). In `"heat_cool"`, keep at least `min_deadband` ({guardrails.min_deadband}°F) between `heat_to` and `cool_to`.
 - **On-Demand HA Lookups:** If a standing note references an unconfigured entity, HA group, room/area, or zone—or if you need extra attributes from `weather.current.entity_id`—query them on demand with your read-only HA tools rather than guessing.{calendar_guideline}{playbooks_guideline}"""
@@ -268,7 +274,8 @@ Domain Context:
 - **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `recheck_at` expirations or ambiguous occupancy scores. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `calendar_events`, and `reference_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
 - **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. On an `armed_away` → `disarmed` (or `armed_home`) arrival transition, room presence sensors naturally still show prior vacancy until they react—transition each space to its `default_mode` baseline (preserving any applicable planned/calendar adjustments) rather than treating pre-arrival sensor vacancy as proof nobody is home. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
 - **Dual-Axis Occupancy Certainty & `default_mode`:** `default_mode` is each space's default bias—normally-occupied spaces assume someone is home unless clear evidence says otherwise, while normally-unoccupied spaces assume vacancy unless sustained occupancy or a calendar/note says otherwise. `occupancy_certainty` scores `occupied` (0–100) and `unoccupied` (0–100) independently: lights/switches are capped at 70 occupied (playing `media_player` can score higher, e.g. 75), none of lights/switches/media players can prove vacancy alone, and `contradiction: true` flags conflicting signals (e.g., `armed_away` while a light is on)—inspect context rather than blindly trusting either axis. If `previous_watch_warnings` is present on a space, fix those issues in your new `watch`.
-- **On-Demand HA Lookups:** If a standing note references an unconfigured entity, HA group, room/area, or zone—or if you need extra attributes from `current_weather.entity_id`—query them on demand with your read-only HA tools rather than guessing.{calendar_bullet}{playbooks_bullet}
+- **On-Demand HA Lookups:** If a standing note references an unconfigured entity, HA group, room/area, or zone—or if you need extra attributes from `current_weather.entity_id`—query them on demand with your read-only HA tools rather than guessing. If `current_weather.status` is `"unavailable"`, do not assume or invent weather conditions.{calendar_bullet}{playbooks_bullet}
+- **Degraded Space Temperature:** If a space reports `temp_sensor_degraded: true`, its `current_temp` is unreliable (e.g., an off exterior-wall emitter) and true room temperature likely lies within `temp_confidence_range`—do not issue a `comfort_boost` or schedule shift solely from that reading.
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
 
 
@@ -303,6 +310,18 @@ def build_nightly_prompt(
                 "default_mode": s.default_mode,
                 "supported_hvac_modes": s.supported_hvac_modes,
                 "current_temp": s.current_temp,
+                **(
+                    {
+                        "temp_sensor_degraded": True,
+                        **(
+                            {"temp_confidence_range": list(s.temp_confidence_range)}
+                            if s.temp_confidence_range is not None
+                            else {}
+                        ),
+                    }
+                    if s.temp_sensor_degraded
+                    else {}
+                ),
                 "active_preset": s.active_preset,
                 "space_notes": s.space_notes,
                 "occupied_schedule": {
@@ -407,6 +426,18 @@ def build_intraday_prompt(
                 "default_mode": s.default_mode,
                 "supported_hvac_modes": s.supported_hvac_modes,
                 "current_temp": s.current_temp,
+                **(
+                    {
+                        "temp_sensor_degraded": True,
+                        **(
+                            {"temp_confidence_range": list(s.temp_confidence_range)}
+                            if s.temp_confidence_range is not None
+                            else {}
+                        ),
+                    }
+                    if s.temp_sensor_degraded
+                    else {}
+                ),
                 "active_preset": s.active_preset,
                 "space_notes": s.space_notes,
                 **(

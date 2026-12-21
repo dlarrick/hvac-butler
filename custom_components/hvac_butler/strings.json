@@ -34,11 +34,13 @@
         "description": "Configure global entities and hard temperature safety bounds. Standing house & space guidance is managed conversationally via Call Butler.",
         "data": {
           "ai_task_entity": "AI Task Entity",
-          "weather_entity": "Weather Entity",
+          "weather_entity": "Primary Weather Entity",
+          "weather_fallback_entities": "Fallback Weather Entities (optional, in priority order)",
           "alarm_entity": "Alarm Control Panel (optional)",
           "calendars": "Household Calendars (optional)"
         },
         "data_description": {
+          "weather_fallback_entities": "Ordered backup weather entities used automatically if the primary weather provider is offline or returns no forecast.",
           "calendars": "Read-only calendars HVAC Butler monitors for upcoming plans and clarifies when ambiguous."
         },
         "sections": {
@@ -131,6 +133,10 @@
     "ai_outage": {
       "title": "HVAC Butler AI task unavailable",
       "description": "HVAC Butler has been unable to reach its AI task for {hours} hours and is running in deterministic fallback mode. Last error: {error}. Check your AI integration's API key, billing, or network connectivity; this issue will clear automatically once an AI call succeeds."
+    },
+    "weather_outage": {
+      "title": "HVAC Butler weather forecast unavailable",
+      "description": "HVAC Butler has been unable to obtain weather data from its configured weather entities ({entities}) for {minutes} minutes. Plans are sticking to baselines and calendar/notes without assuming weather, and will automatically re-plan once weather recovers. Check your weather integration or add a fallback weather entity in Global Settings; this issue will clear automatically once valid weather data returns."
     }
   }
 }
