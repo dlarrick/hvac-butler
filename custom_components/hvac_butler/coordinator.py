@@ -292,6 +292,7 @@ class HvacButlerCoordinator:
         self._calendar_boundary_token: int = 0
         self._next_calendar_boundary_utc: datetime | None = None
         self._schedule_write_lock = asyncio.Lock()
+        self._nightly_plan_lock = asyncio.Lock()
         self._ai_outage_started_utc: datetime | None = None
         self._ai_outage_issue_active: bool = False
         self._ai_issue_verified_clear: bool = False
@@ -548,7 +549,7 @@ class HvacButlerCoordinator:
                 is_fixable=False,
                 is_persistent=True,
                 severity=ir.IssueSeverity.WARNING,
-                translation_key="weather_outage",
+                translation_key=WEATHER_OUTAGE_ISSUE_ID,
                 translation_placeholders={
                     "minutes": str(minutes),
                     "entities": entities_str,
@@ -593,10 +594,25 @@ class HvacButlerCoordinator:
             @callback
             def _trigger_replan(_now: datetime) -> None:
                 self._weather_recovery_debounce_cancel = None
-                if not self._unloaded and self._weather_degraded:
-                    self._spawn_task(
-                        self.async_run_nightly_plan(weather_recovered=True)
+                if self._unloaded or not self._weather_degraded:
+                    return
+                still_valid = any(
+                    (st := self.hass.states.get(eid)) is not None
+                    and str(st.state).strip().lower() not in INVALID_ENTITY_STATES
+                    for eid in self.configured_weather_entities
+                )
+                if not still_valid:
+                    self._arm_weather_recovery_listener()
+                    return
+                self._spawn_task(
+                    self.async_replan_and_reconcile(
+                        trigger_event={
+                            "type": TriggerType.WEATHER_RECOVERED.value,
+                            "summary": "Weather forecast recovered",
+                        },
+                        weather_recovered=True,
                     )
+                )
 
             self._weather_recovery_debounce_cancel = async_call_later(
                 self.hass,
@@ -833,6 +849,11 @@ class HvacButlerCoordinator:
                     entry["current_temperature"] = attrs["current_temperature"]
                 if attrs.get("preset_mode") is not None:
                     entry["preset_mode"] = str(attrs["preset_mode"])
+                temp_degraded, temp_range = self._get_climate_temp_quality(entity_id)
+                if temp_degraded:
+                    entry["temp_sensor_degraded"] = True
+                    if temp_range is not None:
+                        entry["temp_confidence_range"] = temp_range
             entities.append(entry)
 
         for weather_eid in self.configured_weather_entities:
@@ -855,19 +876,23 @@ class HvacButlerCoordinator:
                 continue
             space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
             curr_temp, preset, modes, _is_locked = self._get_climate_info(climate_eid)
-            spaces_info.append(
-                {
-                    "space_id": space_id,
-                    "name": space_name,
-                    "default_mode": space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
-                    "has_unoccupied_schedule": bool(
-                        space_conf.get(CONF_UNOCCUPIED_SCHEDULE)
-                    ),
-                    "supported_hvac_modes": modes,
-                    "current_temp": curr_temp,
-                    "active_preset": preset,
-                }
-            )
+            temp_degraded, temp_range = self._get_climate_temp_quality(climate_eid)
+            space_info: dict[str, Any] = {
+                "space_id": space_id,
+                "name": space_name,
+                "default_mode": space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
+                "has_unoccupied_schedule": bool(
+                    space_conf.get(CONF_UNOCCUPIED_SCHEDULE)
+                ),
+                "supported_hvac_modes": modes,
+                "current_temp": curr_temp,
+                "active_preset": preset,
+            }
+            if temp_degraded:
+                space_info["temp_sensor_degraded"] = True
+                if temp_range is not None:
+                    space_info["temp_confidence_range"] = temp_range
+            spaces_info.append(space_info)
             _append_entity(climate_eid, BriefingEntityCategory.CLIMATE, space_id)
             for sensor_eid in space_conf.get(CONF_PRESENCE_SENSORS) or []:
                 s_eid = str(sensor_eid or "").strip()
@@ -962,14 +987,18 @@ class HvacButlerCoordinator:
         }
 
     async def async_replan_and_reconcile(
-        self, *, trigger_event: dict[str, Any]
+        self,
+        *,
+        trigger_event: dict[str, Any],
+        weather_recovered: bool = False,
     ) -> None:
         """Re-run the macro-planner to refresh the Plan, then immediately reconcile live intraday state."""
-        await self.async_run_nightly_plan()
-        await self.async_run_intraday_revision(
-            trigger_event=trigger_event,
-            bypass_cooldown=True,
-        )
+        ran = await self.async_run_nightly_plan(weather_recovered=weather_recovered)
+        if ran and not self._unloaded:
+            await self.async_run_intraday_revision(
+                trigger_event=trigger_event,
+                bypass_cooldown=True,
+            )
 
     async def async_delete_calendar_event(
         self,
@@ -2062,6 +2091,7 @@ class HvacButlerCoordinator:
         outdoor_temp: float | None,
         now_utc: datetime,
         planned_tomorrow: tuple[str, list[ScheduleBlock]] | None = None,
+        indoor_temp_degraded: bool = False,
     ) -> dict[str, Any]:
         """Build a per-space context fingerprint for anti-spam lease checks."""
         planned_schedules: dict[str, tuple[Any, ...]] = {
@@ -2090,6 +2120,7 @@ class HvacButlerCoordinator:
                 space_id, now_utc=now_utc
             ),
             "indoor_temp": indoor_temp,
+            "indoor_temp_degraded": bool(indoor_temp_degraded),
             "outdoor_temp": outdoor_temp,
         }
 
@@ -2115,14 +2146,22 @@ class HvacButlerCoordinator:
             if prev.get(key) != curr.get(key):
                 return False
 
-        prev_in, curr_in = prev.get("indoor_temp"), curr.get("indoor_temp")
-        if (prev_in is None) != (curr_in is None):
+        prev_deg = bool(prev.get("indoor_temp_degraded", False))
+        curr_deg = bool(curr.get("indoor_temp_degraded", False))
+        if prev_deg != curr_deg:
             return False
-        if prev_in is not None and curr_in is not None:
-            if not (math.isfinite(float(prev_in)) and math.isfinite(float(curr_in))):
+
+        if not curr_deg:
+            prev_in, curr_in = prev.get("indoor_temp"), curr.get("indoor_temp")
+            if (prev_in is None) != (curr_in is None):
                 return False
-            if abs(float(curr_in) - float(prev_in)) >= TEMP_DRIFT_INDOOR_F:
-                return False
+            if prev_in is not None and curr_in is not None:
+                if not (
+                    math.isfinite(float(prev_in)) and math.isfinite(float(curr_in))
+                ):
+                    return False
+                if abs(float(curr_in) - float(prev_in)) >= TEMP_DRIFT_INDOOR_F:
+                    return False
 
         prev_out, curr_out = prev.get("outdoor_temp"), curr.get("outdoor_temp")
         if (prev_out is None) != (curr_out is None):
@@ -2456,6 +2495,11 @@ class HvacButlerCoordinator:
                 if climate_eid
                 else (None, None, list(DEFAULT_HVAC_MODES), False)
             )
+            curr_temp_degraded, _ = (
+                self._get_climate_temp_quality(climate_eid)
+                if climate_eid
+                else (False, None)
+            )
             outdoor_temp: float | None = None
             for weather_eid in self.configured_weather_entities:
                 w_st = self.hass.states.get(weather_eid)
@@ -2488,6 +2532,7 @@ class HvacButlerCoordinator:
                 indoor_temp=curr_temp,
                 outdoor_temp=outdoor_temp,
                 now_utc=now_utc,
+                indoor_temp_degraded=curr_temp_degraded,
             )
             prev_fp = self._last_ai_fingerprint_by_space.get(s_id)
             if self._is_fingerprint_materially_unchanged(prev_fp, curr_fp):
@@ -2529,6 +2574,9 @@ class HvacButlerCoordinator:
         if not weather_entities:
             self._weather_source = WeatherSource.UNAVAILABLE
             self._weather_active_entity = None
+            self._weather_degraded = False
+            self._disarm_weather_recovery_listener()
+            self._record_weather_success()
             return {"current": {}}, None
 
         current_temp: float | None = None
@@ -2547,16 +2595,24 @@ class HvacButlerCoordinator:
                 state is not None
                 and str(state.state).strip().lower() not in INVALID_ENTITY_STATES
             )
-            if state_valid and current_eid is None and state is not None:
-                current_eid = weather_eid
-                current_idx = idx
-                current_condition = state.state
-                current_temp = self._parse_finite_float(
+            if state_valid and state is not None:
+                parsed_temp = self._parse_finite_float(
                     state.attributes.get("temperature")
                 )
-                current_wind = self._parse_finite_float(
+                parsed_wind = self._parse_finite_float(
                     state.attributes.get("wind_speed")
                 )
+                if current_eid is None:
+                    current_eid = weather_eid
+                    current_idx = idx
+                    current_condition = state.state
+                    current_temp = parsed_temp
+                    current_wind = parsed_wind
+                else:
+                    if current_temp is None and parsed_temp is not None:
+                        current_temp = parsed_temp
+                    if current_wind is None and parsed_wind is not None:
+                        current_wind = parsed_wind
 
             # Skip forecast calls on entities explicitly marked unavailable/unknown
             if not forecast_entries and (state is None or state_valid):
@@ -2576,7 +2632,7 @@ class HvacButlerCoordinator:
                                 if isinstance(entity_data, dict)
                                 else None
                             )
-                            if entries:
+                            if isinstance(entries, (list, tuple)) and entries:
                                 forecast_entries = list(entries)
                                 forecast_eid = weather_eid
                                 forecast_idx = idx
@@ -2589,7 +2645,11 @@ class HvacButlerCoordinator:
                             err,
                         )
 
-            if current_eid is not None and forecast_entries:
+            if (
+                current_eid is not None
+                and current_temp is not None
+                and forecast_entries
+            ):
                 break
 
         if not forecast_entries and current_eid is None:
@@ -2620,7 +2680,10 @@ class HvacButlerCoordinator:
             )
         self._weather_source = source
         self._weather_active_entity = active_eid
-        self._record_weather_success()
+        if forecast_entries:
+            self._record_weather_success()
+        else:
+            self._record_weather_failure()
 
         summary = summarize_forecast(
             forecast_entries,
@@ -2991,15 +3054,48 @@ class HvacButlerCoordinator:
         is_locked = bool(attrs.get("schedule_editing", False))
         return curr_temp, str(preset) if preset is not None else None, modes, is_locked
 
+    def _get_climate_temp_quality(
+        self, climate_eid: str
+    ) -> tuple[bool, list[float] | None]:
+        """Return progressive-enhancement `(temp_sensor_degraded, [low, high])` from climate attrs."""
+        state = self.hass.states.get(climate_eid)
+        if state is None:
+            return False, None
+        attrs = state.attributes
+        if attrs.get("temp_sensor_degraded") is not True:
+            return False, None
+        raw_range = attrs.get("temp_confidence_range")
+        conf_range: list[float] | None = None
+        if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+            low = self._parse_finite_float(raw_range[0])
+            high = self._parse_finite_float(raw_range[1])
+            if low is not None and high is not None:
+                conf_range = [round(min(low, high), 1), round(max(low, high), 1)]
+        return True, conf_range
+
     async def async_run_nightly_plan(
         self, *, manual: bool = False, weather_recovered: bool = False
-    ) -> None:
+    ) -> bool:
         """Run the 21:00 Nightly Macro-Planner across all configured spaces."""
+        async with self._nightly_plan_lock:
+            if self._unloaded:
+                return False
+            if weather_recovered and not self._weather_degraded:
+                return False
+            self._disarm_weather_recovery_listener()
+            return await self._async_run_nightly_plan_locked(
+                manual=manual, weather_recovered=weather_recovered
+            )
+
+    async def _async_run_nightly_plan_locked(
+        self, *, manual: bool = False, weather_recovered: bool = False
+    ) -> bool:
+        """Execute the serialized Nightly Macro-Planner body."""
         if not self.spaces:
             self.status = ButlerStatus.IDLE
             self.daily_plan_summary = "No spaces configured."
             self._notify_entities()
-            return
+            return False
 
         now_local = dt_util.now()
         tonight_day = DAYS_OF_WEEK[now_local.weekday()]
@@ -3021,7 +3117,8 @@ class HvacButlerCoordinator:
         )
         weather_degraded = bool(
             self.configured_weather_entities
-            and weather_summary.get("status") == WeatherStatus.UNAVAILABLE.value
+            and weather_summary.get("status")
+            in (WeatherStatus.UNAVAILABLE.value, WeatherStatus.PARTIAL.value)
         )
 
         space_contexts: list[SpaceNightlyContext] = []
@@ -3036,6 +3133,7 @@ class HvacButlerCoordinator:
 
             space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
             curr_temp, preset, modes, is_locked = self._get_climate_info(climate_eid)
+            temp_degraded, temp_range = self._get_climate_temp_quality(climate_eid)
             default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
 
             occ_week = await async_read_schedule(self.hass, occ_eid)
@@ -3074,12 +3172,15 @@ class HvacButlerCoordinator:
                     unoccupied_tomorrow=unocc_tomorrow,
                     supported_hvac_modes=modes,
                     space_notes=self.notebook_store.format_notes_for_scope(space_id),
+                    temp_sensor_degraded=temp_degraded,
+                    temp_confidence_range=temp_range,
                 )
             )
             space_meta[space_id] = {
                 "name": space_name,
                 "climate_eid": climate_eid,
                 "curr_temp": curr_temp,
+                "temp_degraded": temp_degraded,
                 "default_mode": default_mode,
                 "modes": set(modes),
                 "is_locked": is_locked,
@@ -3105,7 +3206,7 @@ class HvacButlerCoordinator:
             self.status = ButlerStatus.IDLE
             self.daily_plan_summary = "No spaces with baseline schedules configured."
             self._notify_entities()
-            return
+            return False
 
         location_context = self._get_location_context()
 
@@ -3367,6 +3468,7 @@ class HvacButlerCoordinator:
                             outdoor_temp=outdoor_temp,
                             now_utc=post_ai_utc,
                             planned_tomorrow=(tomorrow_day, recorded_tomorrow),
+                            indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
                         )
                     )
             active_watch = self.watch_manager.get_space_watch(space_id)
@@ -3457,6 +3559,7 @@ class HvacButlerCoordinator:
         if not self._unloaded:
             self.reschedule_calendar_boundary()
         self._notify_entities()
+        return True
 
     async def async_run_intraday_revision(
         self,
@@ -3514,6 +3617,7 @@ class HvacButlerCoordinator:
                     continue
 
             curr_temp, preset, modes, is_locked = self._get_climate_info(climate_eid)
+            temp_degraded, temp_range = self._get_climate_temp_quality(climate_eid)
             default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
 
             occ_week = await async_read_schedule(self.hass, occ_eid)
@@ -3611,12 +3715,15 @@ class HvacButlerCoordinator:
                     previous_watch_warnings=list(
                         self.watch_manager.get_previous_watch_warnings(space_id)
                     ),
+                    temp_sensor_degraded=temp_degraded,
+                    temp_confidence_range=temp_range,
                 )
             )
             space_meta[space_id] = {
                 "name": space_name,
                 "climate_eid": climate_eid,
                 "curr_temp": curr_temp,
+                "temp_degraded": temp_degraded,
                 "preset": preset,
                 "modes": set(modes),
                 "is_locked": is_locked,
@@ -3655,6 +3762,8 @@ class HvacButlerCoordinator:
             if raw_trigger_type == TriggerType.BASELINE_SCHEDULE_CHANGED
             else "Manual Check"
             if raw_trigger_type == TriggerType.MANUAL_INTRADAY
+            else "Weather Recovery"
+            if raw_trigger_type == TriggerType.WEATHER_RECOVERED
             else raw_trigger_type.replace("_", " ").title()
         )
         journal_trigger = {
@@ -3676,12 +3785,19 @@ class HvacButlerCoordinator:
         intraday_playbooks = self.notebook_store.get_reference_playbooks(
             active_events=intraday_events, weather_summary=weather_summary
         )
+        intraday_weather: dict[str, Any] = dict(weather_summary.get("current") or {})
+        if weather_summary.get("status") is not None:
+            intraday_weather["status"] = weather_summary["status"]
+        if weather_summary.get("source") is not None:
+            intraday_weather["source"] = weather_summary["source"]
+        if weather_summary.get("note"):
+            intraday_weather["note"] = weather_summary["note"]
         ctx = IntradayPlanContext(
             timestamp_iso=now_local.isoformat(),
             current_day=current_day,
             now_time=now_time_str,
             trigger_event=trigger_event,
-            current_weather=weather_summary.get("current", {}),
+            current_weather=intraday_weather,
             spaces=space_contexts,
             current_alarm_state=current_alarm_state,
             recent_events=recent_events,
@@ -3869,6 +3985,7 @@ class HvacButlerCoordinator:
                             indoor_temp=meta.get("curr_temp"),
                             outdoor_temp=outdoor_temp,
                             now_utc=post_ai_utc,
+                            indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
                         )
                     )
 
@@ -3943,4 +4060,5 @@ class HvacButlerCoordinator:
         if not self._unloaded:
             self.reschedule_calendar_boundary()
         self._notify_entities()
+        return True
         return not ai_failed

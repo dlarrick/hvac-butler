@@ -289,15 +289,20 @@ async def test_weather_all_unavailable_degraded_plan_repair_issue_and_recovery_r
         assert coord.get_weather_status()["recovery_listener_armed"] is False
         assert len(debounce_callbacks) == 1
 
-        # Fire debounce timer -> triggers catch-up re-plan
+        # Fire debounce timer -> triggers catch-up re-plan + immediate intraday reconciliation
         debounce_callbacks[0](datetime.now(UTC))
         await hass.async_block_till_done()
 
-        assert len(captured_prompts) == 2
+        assert len(captured_prompts) == 3
         recovered_plan = coord.journal.get_latest_plan()
         assert recovered_plan is not None
         assert recovered_plan["weather_degraded"] is False
         assert recovered_plan["trigger"]["type"] == TriggerType.WEATHER_RECOVERED.value
+        assert (
+            coord.journal.entries[0]["trigger"]["type"]
+            == TriggerType.WEATHER_RECOVERED.value
+        )
+        assert coord.journal.entries[0]["kind"] == "intraday"
         assert coord.get_weather_status()["degraded"] is False
         assert (
             ir.async_get(hass).async_get_issue(DOMAIN, WEATHER_OUTAGE_ISSUE_ID) is None
@@ -366,3 +371,282 @@ async def test_options_flow_weather_fallback_entities_deduplicated(
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_degraded_space_temp_briefing_inventory_and_fingerprint_drift_skip(
+    hass: HomeAssistant,
+) -> None:
+    """Degraded climate temp surfaces in briefing inventory and skips indoor drift wakeups while degraded."""
+    from datetime import UTC, datetime
+
+    from custom_components.hvac_butler.const import (
+        CONF_CLIMATE_ENTITY,
+        CONF_DEFAULT_MODE,
+        CONF_OCCUPIED_SCHEDULE,
+        CONF_PRESENCE_SENSORS,
+        CONF_UNOCCUPIED_SCHEDULE,
+    )
+
+    hass.states.async_set(
+        "climate.guest_room_space",
+        "heat_cool",
+        {
+            "friendly_name": "Guest Room Space",
+            "current_temperature": 62.5,
+            "preset_mode": "Butler",
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            "temp_sensor_degraded": True,
+            "temp_confidence_range": [61.2, 67.1],
+        },
+    )
+    hass.states.async_set(
+        "climate.living_room_space",
+        "heat_cool",
+        {
+            "friendly_name": "Living Room Space",
+            "current_temperature": 68.0,
+            "preset_mode": "Butler",
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            "temp_sensor_degraded": False,
+            "temp_confidence_range": [67.5, 68.5],
+        },
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.gemini",
+            CONF_WEATHER_ENTITY: "weather.primary",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.guest_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.guest_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "",
+                    CONF_DEFAULT_MODE: "unoccupied",
+                    CONF_PRESENCE_SENSORS: [],
+                },
+                {
+                    CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "",
+                    CONF_DEFAULT_MODE: "occupied",
+                    CONF_PRESENCE_SENSORS: [],
+                },
+            ],
+        },
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coord = hass.data[DOMAIN][entry.entry_id]
+    spaces_info, entities = coord._build_briefing_inventory()
+    by_id = {s["space_id"]: s for s in spaces_info}
+    assert by_id["guest_room"]["temp_sensor_degraded"] is True
+    assert by_id["guest_room"]["temp_confidence_range"] == [61.2, 67.1]
+    assert "temp_sensor_degraded" not in by_id["living_room"]
+
+    ent_by_id = {e["entity_id"]: e for e in entities}
+    assert ent_by_id["climate.guest_room_space"]["temp_sensor_degraded"] is True
+    assert ent_by_id["climate.guest_room_space"]["temp_confidence_range"] == [
+        61.2,
+        67.1,
+    ]
+    assert "temp_sensor_degraded" not in ent_by_id["climate.living_room_space"]
+
+    # Fingerprint check: drifting indoor_temp while degraded stays materially unchanged
+    now_utc = datetime(2026, 12, 20, 18, 0, tzinfo=UTC)
+    fp1 = coord._build_space_fingerprint(
+        space_id="guest_room",
+        current_day="sunday",
+        unsliced_today_blocks=[],
+        alarm_state="disarmed",
+        calendar_events=[],
+        indoor_temp=62.5,
+        outdoor_temp=35.0,
+        now_utc=now_utc,
+        indoor_temp_degraded=True,
+    )
+    fp2 = coord._build_space_fingerprint(
+        space_id="guest_room",
+        current_day="sunday",
+        unsliced_today_blocks=[],
+        alarm_state="disarmed",
+        calendar_events=[],
+        indoor_temp=58.0,  # 4.5°F drop while degraded -> still ignored
+        outdoor_temp=35.0,
+        now_utc=now_utc,
+        indoor_temp_degraded=True,
+    )
+    assert coord._is_fingerprint_materially_unchanged(fp1, fp2) is True
+
+    # Transitioning degraded -> healthy DOES trigger a fresh check
+    fp3 = coord._build_space_fingerprint(
+        space_id="guest_room",
+        current_day="sunday",
+        unsliced_today_blocks=[],
+        alarm_state="disarmed",
+        calendar_events=[],
+        indoor_temp=67.0,
+        outdoor_temp=35.0,
+        now_utc=now_utc,
+        indoor_temp_degraded=False,
+    )
+    assert coord._is_fingerprint_materially_unchanged(fp2, fp3) is False
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_intraday_unavailable_weather_status_partial_degraded_and_flap_guard(
+    hass: HomeAssistant,
+) -> None:
+    """Verify intraday status='unavailable', partial forecast degradation/repair, temp backfill, and flap guard."""
+    import json
+
+    hass.states.async_set("weather.primary", "cloudy", {"temperature": None})
+    hass.states.async_set("weather.backup", "cloudy", {"temperature": 29.5})
+
+    async def _empty_forecasts(call: ServiceCall) -> dict[str, Any]:
+        return {call.data["entity_id"]: {"forecast": []}}
+
+    hass.services.async_register(
+        Platform.WEATHER,
+        "get_forecasts",
+        _empty_forecasts,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    _entry, coord = await _make_coordinator(
+        hass,
+        primary_weather="weather.primary",
+        fallback_weather=["weather.backup"],
+    )
+
+    # 1. Partial weather (valid state, empty forecasts across all providers):
+    #    backfills temperature from backup, sets status='partial', tracks failure for Repair Issue
+    summary, temp = await coord._async_get_weather_context("2026-12-21")
+    assert temp == pytest.approx(29.5)
+    assert summary["status"] == WeatherStatus.PARTIAL.value
+    assert coord._weather_outage_started_utc is not None
+
+    # Past 30 min of forecast-only outage -> raises weather_outage Repair Issue
+    coord._weather_outage_started_utc = datetime.now(UTC) - (
+        WEATHER_OUTAGE_REPAIR_THRESHOLD + timedelta(minutes=5)
+    )
+    await coord._async_get_weather_context("2026-12-21")
+    assert (
+        ir.async_get(hass).async_get_issue(DOMAIN, WEATHER_OUTAGE_ISSUE_ID) is not None
+    )
+
+    # 2. Nightly run with PARTIAL weather marks weather_degraded=True & arms recovery listener
+    captured: list[str] = []
+
+    async def _fake_ai(
+        task_name: str,
+        instructions: str,
+        *,
+        validator: Any = None,
+        enable_lookup_tools: bool = False,
+        include_history_tool: bool = False,
+    ) -> dict[str, Any]:
+        captured.append(instructions)
+        return {
+            "spaces": {
+                "living_room": {
+                    "tonight_remaining": [
+                        {
+                            "from": "00:00:00",
+                            "to": "24:00:00",
+                            "data": {
+                                "hvac_mode": "heat_cool",
+                                "heat_to": 68.0,
+                                "cool_to": 74.0,
+                            },
+                        }
+                    ],
+                    "tomorrow": [
+                        {
+                            "from": "00:00:00",
+                            "to": "24:00:00",
+                            "data": {
+                                "hvac_mode": "heat_cool",
+                                "heat_to": 68.0,
+                                "cool_to": 74.0,
+                            },
+                        }
+                    ],
+                    "schedule_updates": None,
+                    "comfort_boost": None,
+                    "daily_plan_summary": "Kept baseline.",
+                    "intraday_explanation": "No change.",
+                    "watch": {
+                        "triggers": [],
+                        "recheck_at": None,
+                        "watching_summary": "Standing by.",
+                    },
+                }
+            }
+        }
+
+    debounce_cbs: list[Any] = []
+
+    def _fake_call_later(_hass: Any, _delay: float, action: Any) -> Any:
+        debounce_cbs.append(action)
+        return lambda: None
+
+    with (
+        patch(
+            "custom_components.hvac_butler.coordinator.async_read_schedule",
+            new=AsyncMock(return_value=_make_baseline_week()),
+        ),
+        patch(
+            "custom_components.hvac_butler.coordinator.async_write_butler_schedule",
+            new=AsyncMock(return_value=True),
+        ),
+        patch.object(coord, "_async_call_ai_task", side_effect=_fake_ai),
+        patch(
+            "custom_components.hvac_butler.coordinator.async_call_later",
+            side_effect=_fake_call_later,
+        ),
+    ):
+        await coord.async_run_nightly_plan()
+        assert coord.get_weather_status()["degraded"] is True
+        assert coord.get_weather_status()["recovery_listener_armed"] is True
+
+        # 3. Intraday run when all weather is unavailable emits current_weather.status='unavailable'
+        hass.states.async_set("weather.primary", "unavailable")
+        hass.states.async_set("weather.backup", "unavailable")
+        await coord.async_run_intraday_revision(
+            trigger_event={"type": "manual_intraday"}, bypass_cooldown=True
+        )
+        intra_ctx = json.loads(captured[-1].rsplit("Context:\n", 1)[1])
+        assert intra_ctx["current_weather"]["status"] == WeatherStatus.UNAVAILABLE.value
+        assert "note" in intra_ctx["current_weather"]
+
+        # 4. Flapping weather during debounce (unavailable -> cloudy -> unavailable) re-arms instead of calling AI
+        hass.states.async_set("weather.primary", "cloudy", {"temperature": 31.0})
+        await hass.async_block_till_done()
+        assert len(debounce_cbs) == 1
+        hass.states.async_set("weather.primary", "unavailable")
+        await hass.async_block_till_done()
+
+        calls_before = len(captured)
+        debounce_cbs[0](datetime.now(UTC))
+        await hass.async_block_till_done()
+        assert len(captured) == calls_before
+        assert coord.get_weather_status()["recovery_listener_armed"] is True
+
+    # 5. Clearing all configured weather entities clears persisted weather_outage Repair Issue
+    coord.config[CONF_WEATHER_ENTITY] = ""
+    coord.config[CONF_WEATHER_FALLBACK_ENTITIES] = []
+    await coord._async_get_weather_context("2026-12-21")
+    assert ir.async_get(hass).async_get_issue(DOMAIN, WEATHER_OUTAGE_ISSUE_ID) is None
+    assert coord.get_weather_status()["degraded"] is False
+    assert coord.get_weather_status()["recovery_listener_armed"] is False
+
+    await coord.async_unload()

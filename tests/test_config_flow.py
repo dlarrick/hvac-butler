@@ -286,3 +286,84 @@ async def test_single_schedule_space_and_error_preserves_inputs(
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_options_flow_selector_filters_and_weather_reorder(
+    hass: HomeAssistant,
+) -> None:
+    """Weather fallback selector supports reorder and presence selector filters to occupancy/supplemental entities."""
+    from custom_components.hvac_butler.const import (
+        CONF_WEATHER_FALLBACK_ENTITIES,
+        SpaceMenuAction,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.gemini",
+            CONF_WEATHER_ENTITY: "weather.home",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.living_room_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.lr_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "",
+                    CONF_DEFAULT_MODE: "occupied",
+                    CONF_PRESENCE_SENSORS: [],
+                }
+            ],
+        },
+    )
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    def _get_selector_cfg(result: dict, field: str) -> dict:
+        for key, val in result["data_schema"].schema.items():
+            if getattr(key, "schema", key) == field:
+                return val.serialize()["selector"]["entity"]
+        raise AssertionError(f"Field {field} not found in schema")
+
+    # 1. Global Settings fallback weather selector has reorder=True
+    res = await hass.config_entries.options.async_init(entry.entry_id)
+    res_global = await hass.config_entries.options.async_configure(
+        res["flow_id"], {"next_step_id": "global_settings"}
+    )
+    weather_fb = _get_selector_cfg(res_global, CONF_WEATHER_FALLBACK_ENTITIES)
+    assert weather_fb["multiple"] is True
+    assert weather_fb["reorder"] is True
+
+    # 2. Space Add and Space Edit presence sensor selectors filter to occupancy/presence/motion + supplemental
+    expected_filter = [
+        {
+            "domain": ["binary_sensor"],
+            "device_class": ["occupancy", "presence", "motion"],
+        },
+        {"domain": ["light", "media_player", "switch"]},
+    ]
+    res2 = await hass.config_entries.options.async_init(entry.entry_id)
+    res2 = await hass.config_entries.options.async_configure(
+        res2["flow_id"], {"next_step_id": "spaces_menu"}
+    )
+    res2_add = await hass.config_entries.options.async_configure(
+        res2["flow_id"], {"space_action": "add"}
+    )
+    pres_add = _get_selector_cfg(res2_add, CONF_PRESENCE_SENSORS)
+    assert pres_add["filter"] == expected_filter
+    assert pres_add["multiple"] is True
+
+    res3 = await hass.config_entries.options.async_init(entry.entry_id)
+    res3 = await hass.config_entries.options.async_configure(
+        res3["flow_id"], {"next_step_id": "spaces_menu"}
+    )
+    res3_edit = await hass.config_entries.options.async_configure(
+        res3["flow_id"], {"space_action": f"{SpaceMenuAction.EDIT_PREFIX}0"}
+    )
+    pres_edit = _get_selector_cfg(res3_edit, CONF_PRESENCE_SENSORS)
+    assert pres_edit["filter"] == expected_filter
+    assert pres_edit["multiple"] is True
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
