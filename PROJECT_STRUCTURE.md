@@ -24,13 +24,15 @@ hvac-butler/
 │       ├── brand/                      # Brand assets (icon.png, icon@2x.png, logo.png, logo@2x.png)
 │       ├── frontend/                   # Built Lovelace card bundle (hvac-butler-cards.js)
 │       ├── __init__.py                 # Integration entry setup/unload, frontend & WebSocket registration
+│       ├── ai_validation.py            # Pure-logic AI JSON extraction, emission validators & fingerprint comparison
+│       ├── briefing_service.py         # Call Butler conversational briefing, commit & external calendar triage
 │       ├── butler_llm_api.py           # Private read-only HA 2026.11 native LLM lookup API & O(1) registry checks
 │       ├── button.py                   # On-demand "Run nightly plan now" & "Run intraday check now" buttons
 │       ├── calendar.py                 # Standard HA CalendarEntity (calendar.hvac_butler_notes, delete-only UI)
 │       ├── calendar_store.py           # HA Store-backed Butler calendar events, day_notes & boundary triggers
 │       ├── config_flow.py              # Initial onboarding & 2-menu Options Flow (with hvac_fusion auto-discovery)
 │       ├── const.py                    # Domain constants, config keys, and baked-in defaults
-│       ├── coordinator.py              # Nightly 21:00 macro-planner, intraday loop & external calendar scanner
+│       ├── coordinator.py              # Core coordinator lifecycle, AI transport, WatchManager dispatch & calendar boundaries
 │       ├── diagnostics.py              # Standard HA Diagnostics download (config, occupancy, notebook, calendars, journal)
 │       ├── external_calendars.py       # Read-only HA calendar.* reader, diffing & clarification tracking store
 │       ├── frontend_loader.py          # Content-hashed auto-registration for hvac-butler-cards.js
@@ -39,6 +41,7 @@ hvac-butler/
 │       ├── journal.py                  # HA Store-backed 7-day versioned rolling activity journal
 │       ├── manifest.json               # Home Assistant integration manifest
 │       ├── notebook_store.py           # HA Store-backed standing house & space guidance (Butler's Notebook)
+│       ├── planner_runner.py           # Nightly Macro-Planner & Intraday Plan-Revision execution loops
 │       ├── prompts.py                  # Pure-Python prompt & compact context builders
 │       ├── schedule_store.py           # Native HA schedule.get_schedule reader & ScheduleStorageCollection writer
 │       ├── schedule_utils.py           # Schedule block parsing, slicing, merging, HA payloads
@@ -48,6 +51,7 @@ hvac-butler/
 │       │   └── en.json                 # English UI translation strings (mirrors strings.json)
 │       ├── watch_engine.py             # Pure-Python dual-axis certainty scorer, ephemeral watch engine & capability export
 │       ├── watch_manager.py            # HA runtime watch manager, signal hygiene & on-demand Area subscriptions
+│       ├── weather_runtime.py          # HA weather adapter: ordered failover, Repair Issues & debounced recovery
 │       └── websocket_api.py            # WebSocket API (hvac_butler/journal, hvac_butler/run_plan, subscribe, brief)
 ├── frontend/                           # Vite + Lit + TypeScript source for custom:hvac-butler-card
 │   ├── package.json
@@ -80,7 +84,8 @@ hvac-butler/
     ├── test_prompts.py                 # Forecast condensation, nightly/intraday/briefing prompt & watch contract tests
     ├── test_schedule_utils.py          # Time parsing, slicing, merging, 7-day payload tests
     ├── test_watch_engine.py            # Pure-Python dual-axis certainty, watch triggers, capabilities & validation tests
-    └── test_watch_manager.py           # WatchManager hygiene, on-demand Area watches, anti-spam & baseline edit tests
+    ├── test_watch_manager.py           # WatchManager hygiene, on-demand Area watches, anti-spam & baseline edit tests
+    └── test_weather_resilience.py      # Weather failover, anti-hallucination, recovery re-plan, degraded temp & Repair Issue tests
 ```
 
 ## 2. Developer Quick Reference

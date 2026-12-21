@@ -1,0 +1,1040 @@
+"""Nightly Macro-Planner and Intraday Plan-Revision execution loops for HVAC Butler."""
+
+from __future__ import annotations
+
+import itertools
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.const import ATTR_ENTITY_ID, STATE_OFF
+from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
+
+if TYPE_CHECKING:
+    from .coordinator import HvacButlerCoordinator
+
+from .const import (
+    AI_FAILED_RETRY_LEASE,
+    AWAY_ALARM_STATES,
+    BUTLER_PRESET_NAME,
+    CONF_ALARM_ENTITY,
+    CONF_CLIMATE_ENTITY,
+    CONF_DEFAULT_MODE,
+    CONF_OCCUPIED_SCHEDULE,
+    CONF_UNOCCUPIED_SCHEDULE,
+    DAYS_OF_WEEK,
+    INTRADAY_COOLDOWN_PERIOD,
+    INVALID_ENTITY_STATES,
+    MODE_OCCUPIED,
+    NIGHTLY_PLAN_HOUR,
+    ButlerStatus,
+    JournalKind,
+    NotebookScope,
+    TriggerType,
+    WatchWakeReason,
+    WeatherStatus,
+)
+from .guardrails import validate_and_clamp_blocks, validate_comfort_boost
+from .heuristics import (
+    build_heuristic_intraday_revision,
+    build_heuristic_nightly_plan,
+)
+from .prompts import (
+    IntradayPlanContext,
+    NightlyPlanContext,
+    SpaceIntradayContext,
+    SpaceNightlyContext,
+    build_intraday_prompt,
+    build_nightly_prompt,
+)
+from .schedule_store import (
+    async_ensure_butler_schedule,
+    async_read_schedule,
+    async_write_butler_schedule,
+)
+from .schedule_utils import (
+    ScheduleBlock,
+    build_butler_week_payload,
+    merge_intraday_blocks,
+    minutes_to_time_str,
+    parse_ha_blocks,
+    slice_blocks_to_window,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+async def async_run_nightly_plan_locked(
+    coordinator: HvacButlerCoordinator,
+    *,
+    manual: bool = False,
+    weather_recovered: bool = False,
+    derive_space_fn: Callable[[HomeAssistant, str], tuple[str, str]],
+    ensure_schedule_fn: Callable[..., Any] = async_ensure_butler_schedule,
+    read_schedule_fn: Callable[..., Any] = async_read_schedule,
+    write_schedule_fn: Callable[..., Any] = async_write_butler_schedule,
+    now_local_fn: Callable[[], datetime] | None = None,
+    utc_now_fn: Callable[[], datetime] | None = None,
+) -> bool:
+    """Execute the serialized Nightly Macro-Planner body across all configured spaces."""
+    if not coordinator.spaces:
+        coordinator.status = ButlerStatus.IDLE
+        coordinator.daily_plan_summary = "No spaces configured."
+        coordinator._notify_entities()
+        return False
+
+    get_local_now = now_local_fn or dt_util.now
+    get_utc_now = utc_now_fn or (lambda: datetime.now(UTC))
+
+    now_local = get_local_now()
+    tonight_day = DAYS_OF_WEEK[now_local.weekday()]
+    tomorrow_dt = now_local + timedelta(days=1)
+    tomorrow_day = DAYS_OF_WEEK[tomorrow_dt.weekday()]
+    is_weekend_tomorrow = tomorrow_dt.weekday() >= 5
+    # When run before 21:00 (e.g. daytime manual button press), plan full today (00:00–24:00)
+    # plus tomorrow so the current day is populated immediately rather than left blank.
+    tonight_start_min = (
+        NIGHTLY_PLAN_HOUR * 60 if now_local.hour >= NIGHTLY_PLAN_HOUR else 0
+    )
+    today_start_time = minutes_to_time_str(tonight_start_min)
+
+    coordinator.status = ButlerStatus.PLANNING
+    coordinator._notify_entities()
+
+    weather_summary, outdoor_temp = await coordinator._async_get_weather_context(
+        tomorrow_dt.date().isoformat()
+    )
+    weather_degraded = bool(
+        coordinator.configured_weather_entities
+        and weather_summary.get("status")
+        in (WeatherStatus.UNAVAILABLE.value, WeatherStatus.PARTIAL.value)
+    )
+
+    space_contexts: list[SpaceNightlyContext] = []
+    space_meta: dict[str, dict[str, Any]] = {}
+
+    for space_conf in coordinator.spaces:
+        climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
+        occ_eid = space_conf.get(CONF_OCCUPIED_SCHEDULE)
+        unocc_eid = space_conf.get(CONF_UNOCCUPIED_SCHEDULE) or ""
+        if not climate_eid or not occ_eid:
+            continue
+
+        space_id, space_name = derive_space_fn(coordinator.hass, climate_eid)
+        curr_temp, preset, modes, is_locked = coordinator._get_climate_info(climate_eid)
+        temp_degraded, temp_range = coordinator._get_climate_temp_quality(climate_eid)
+        default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
+
+        occ_week = await read_schedule_fn(coordinator.hass, occ_eid)
+        unocc_week = (
+            await read_schedule_fn(coordinator.hass, unocc_eid)
+            if unocc_eid
+            else {day: [] for day in DAYS_OF_WEEK}
+        )
+
+        occ_tonight = slice_blocks_to_window(
+            occ_week[tonight_day], tonight_start_min, 1440
+        )
+        occ_tomorrow = slice_blocks_to_window(occ_week[tomorrow_day], 0, 1440)
+        unocc_tonight = (
+            slice_blocks_to_window(unocc_week[tonight_day], tonight_start_min, 1440)
+            if unocc_eid
+            else []
+        )
+        unocc_tomorrow = (
+            slice_blocks_to_window(unocc_week[tomorrow_day], 0, 1440)
+            if unocc_eid
+            else []
+        )
+
+        use_unocc = default_mode != MODE_OCCUPIED and bool(unocc_eid)
+        space_contexts.append(
+            SpaceNightlyContext(
+                space_id=space_id,
+                name=space_name,
+                default_mode=default_mode if use_unocc else MODE_OCCUPIED,
+                current_temp=curr_temp,
+                active_preset=preset,
+                occupied_tonight=occ_tonight,
+                occupied_tomorrow=occ_tomorrow,
+                unoccupied_tonight=unocc_tonight,
+                unoccupied_tomorrow=unocc_tomorrow,
+                supported_hvac_modes=modes,
+                space_notes=coordinator.notebook_store.format_notes_for_scope(space_id),
+                temp_sensor_degraded=temp_degraded,
+                temp_confidence_range=temp_range,
+            )
+        )
+        space_meta[space_id] = {
+            "name": space_name,
+            "climate_eid": climate_eid,
+            "curr_temp": curr_temp,
+            "temp_degraded": temp_degraded,
+            "default_mode": default_mode,
+            "modes": set(modes),
+            "is_locked": is_locked,
+            "baseline_tonight": unocc_tonight if use_unocc else occ_tonight,
+            "baseline_tomorrow": unocc_tomorrow if use_unocc else occ_tomorrow,
+            "reference_tonight": [*occ_week[tonight_day], *unocc_week[tonight_day]],
+            "reference_tomorrow": [
+                *occ_week[tomorrow_day],
+                *unocc_week[tomorrow_day],
+            ],
+            "baseline_fp": (
+                (
+                    coordinator._serialize_week_schedule(occ_week),
+                    coordinator._serialize_week_schedule(unocc_week),
+                )
+                if any(occ_week.values())
+                and (not unocc_eid or any(unocc_week.values()))
+                else None
+            ),
+        }
+
+    if not space_contexts:
+        coordinator.status = ButlerStatus.IDLE
+        coordinator.daily_plan_summary = "No spaces with baseline schedules configured."
+        coordinator._notify_entities()
+        return False
+
+    location_context = coordinator._get_location_context()
+
+    tonight_start_dt = now_local.replace(
+        hour=tonight_start_min // 60,
+        minute=tonight_start_min % 60,
+        second=0,
+        microsecond=0,
+    )
+    tomorrow_end_dt = (now_local + timedelta(days=2)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    event_window_start = max(tonight_start_dt, now_local)
+    nightly_events = coordinator.calendar_store.get_events_in_range(
+        event_window_start, tomorrow_end_dt
+    )
+    nightly_calendar_events = [ev.to_planner_dict() for ev in nightly_events]
+    nightly_playbooks = coordinator.notebook_store.get_reference_playbooks(
+        active_events=nightly_events, weather_summary=weather_summary
+    )
+
+    ctx = NightlyPlanContext(
+        timestamp_iso=now_local.isoformat(),
+        tonight_day=tonight_day,
+        tomorrow_day=tomorrow_day,
+        is_weekend_tomorrow=is_weekend_tomorrow,
+        weather_summary=weather_summary,
+        spaces=space_contexts,
+        today_start_time=today_start_time,
+        location_context=location_context,
+        house_notes=coordinator.notebook_store.format_notes_for_scope(
+            NotebookScope.HOUSE
+        ),
+        calendar_events=nightly_calendar_events,
+        reference_playbooks=nightly_playbooks,
+    )
+    prompt = build_nightly_prompt(ctx, coordinator.guardrails)
+
+    ai_json: dict[str, Any] | None = None
+    ai_spaces: dict[str, Any] = {}
+    ai_failed = False
+    unlocked_space_ids = [
+        sid for sid, meta in space_meta.items() if not meta["is_locked"]
+    ]
+    nightly_prompt_utc = get_utc_now()
+    try:
+        ai_json = await coordinator._async_call_ai_task(
+            "hvac_butler_nightly_plan",
+            prompt,
+            validator=lambda res: coordinator._validate_spaces_watches(
+                res, unlocked_space_ids, reference_utc=nightly_prompt_utc
+            ),
+            enable_lookup_tools=True,
+        )
+        ai_spaces = ai_json.get("spaces", {}) if isinstance(ai_json, dict) else {}
+        coordinator.last_error = None
+    except Exception as err:  # noqa: BLE001 - AI task failures degrade cleanly to heuristics
+        ai_failed = True
+        coordinator.last_error = str(err).splitlines()[0][:240]
+        _LOGGER.warning(
+            "Nightly plan AI task failed, using deterministic heuristic fallback: %s",
+            err,
+        )
+        ai_json = build_heuristic_nightly_plan(ctx, coordinator.guardrails)
+        ai_spaces = ai_json.get("spaces", {})
+
+    if coordinator._unloaded:
+        return False
+
+    any_guardrail_fallback = False
+    any_write_failed = False
+    summaries: dict[str, str] = {}
+    journal_spaces: dict[str, dict[str, Any]] = {}
+    spaces_modified = 0
+    guardrails = coordinator.guardrails
+
+    for space_id, meta in space_meta.items():
+        if meta["is_locked"]:
+            summaries[space_id] = "Skipped (schedule currently being edited)."
+            journal_spaces[space_id] = {
+                "name": meta["name"],
+                "changed": False,
+                "summary": summaries[space_id],
+                "fallback": False,
+                "locked": True,
+                "comfort_boost": None,
+                "guardrail_notes": [],
+                "before_blocks": {
+                    tonight_day: [b.to_ha_dict() for b in meta["baseline_tonight"]],
+                    tomorrow_day: [b.to_ha_dict() for b in meta["baseline_tomorrow"]],
+                },
+                "after_blocks": {
+                    tonight_day: [b.to_ha_dict() for b in meta["baseline_tonight"]],
+                    tomorrow_day: [b.to_ha_dict() for b in meta["baseline_tomorrow"]],
+                },
+            }
+            continue
+
+        ai_entry = ai_spaces.get(space_id, {}) if isinstance(ai_spaces, dict) else {}
+        tonight_res = validate_and_clamp_blocks(
+            ai_entry.get("tonight_remaining"),
+            meta["baseline_tonight"],
+            tonight_start_min,
+            1440,
+            guardrails,
+            outdoor_temp_f=outdoor_temp,
+            supported_hvac_modes=meta["modes"],
+            reference_blocks=meta["reference_tonight"],
+        )
+        tomorrow_res = validate_and_clamp_blocks(
+            ai_entry.get("tomorrow"),
+            meta["baseline_tomorrow"],
+            0,
+            1440,
+            guardrails,
+            outdoor_temp_f=outdoor_temp,
+            supported_hvac_modes=meta["modes"],
+            reference_blocks=meta["reference_tomorrow"],
+        )
+        used_fallback = tonight_res.used_fallback or tomorrow_res.used_fallback
+        blocks_changed = (
+            tonight_res.blocks != meta["baseline_tonight"]
+            or tomorrow_res.blocks != meta["baseline_tomorrow"]
+        )
+        if used_fallback and not ai_failed:
+            any_guardrail_fallback = True
+
+        butler_schedule_eid = coordinator.butler_schedules.get(space_id)
+        if not butler_schedule_eid:
+            butler_schedule_eid = await ensure_schedule_fn(
+                coordinator.hass, space_id, meta["name"]
+            )
+            if butler_schedule_eid:
+                coordinator.butler_schedules[space_id] = butler_schedule_eid
+
+        write_ok = True
+        post_write_today: list[ScheduleBlock] = tonight_res.blocks
+        if butler_schedule_eid:
+            async with coordinator._schedule_write_lock:
+                if coordinator._unloaded:
+                    return False
+                tonight_write_blocks = tonight_res.blocks
+                if tonight_start_min > 0:
+                    existing_butler_week = await read_schedule_fn(
+                        coordinator.hass, butler_schedule_eid
+                    )
+                    existing_today = existing_butler_week.get(tonight_day, [])
+                    if existing_today:
+                        tonight_write_blocks = merge_intraday_blocks(
+                            existing_today,
+                            tonight_res.blocks,
+                            split_min=tonight_start_min,
+                        )
+                week_payload = build_butler_week_payload(
+                    tonight_day=tonight_day,
+                    tonight_blocks=tonight_write_blocks,
+                    tomorrow_day=tomorrow_day,
+                    tomorrow_blocks=tomorrow_res.blocks,
+                )
+                wrote = await write_schedule_fn(
+                    coordinator.hass,
+                    butler_schedule_eid,
+                    f"{meta['name']} Butler",
+                    week_payload,
+                )
+                write_ok = wrote is not False
+                if write_ok:
+                    post_write_today = tonight_write_blocks
+        if not write_ok:
+            blocks_changed = False
+            any_write_failed = True
+        if blocks_changed and not used_fallback:
+            spaces_modified += 1
+
+        if not write_ok:
+            summaries[space_id] = "Schedule write failed; plan not applied."
+        elif used_fallback:
+            summaries[space_id] = "Fallback to baseline schedule."
+        else:
+            summaries[space_id] = str(
+                ai_entry.get("daily_plan_summary") or "Plan updated."
+            )
+
+        guardrail_notes: list[str] = []
+        if not write_ok:
+            guardrail_notes.append("Schedule write failed; blocks not applied.")
+        if tonight_res.warnings:
+            guardrail_notes.extend(tonight_res.warnings)
+        if tonight_res.fallback_reason:
+            guardrail_notes.append(f"Tonight fallback: {tonight_res.fallback_reason}")
+        if tomorrow_res.warnings:
+            guardrail_notes.extend(tomorrow_res.warnings)
+        if tomorrow_res.fallback_reason:
+            guardrail_notes.append(f"Tomorrow fallback: {tomorrow_res.fallback_reason}")
+
+        recorded_tonight = tonight_res.blocks if write_ok else meta["baseline_tonight"]
+        recorded_tomorrow = (
+            tomorrow_res.blocks if write_ok else meta["baseline_tomorrow"]
+        )
+        if coordinator._unloaded:
+            return False
+        post_ai_utc = get_utc_now()
+        post_ai_local = get_local_now()
+        next_bnd_utc = coordinator._next_schedule_boundary_utc(
+            post_write_today,
+            post_ai_local,
+            tomorrow_blocks=recorded_tomorrow,
+        )
+        if ai_failed:
+            coordinator.watch_manager.arm_retry_lease(
+                space_id, delay=AI_FAILED_RETRY_LEASE, now_utc=post_ai_utc
+            )
+        else:
+            coordinator.watch_manager.install_watch(
+                space_id,
+                ai_entry.get("watch"),
+                next_boundary_utc=next_bnd_utc,
+                now_utc=post_ai_utc,
+            )
+            if write_ok:
+                if meta.get("baseline_fp") is not None:
+                    async with coordinator._baseline_poll_lock:
+                        coordinator._baseline_schedule_fingerprints[space_id] = meta[
+                            "baseline_fp"
+                        ]
+                        if (
+                            coordinator._pending_baseline_fingerprints.get(space_id)
+                            == meta["baseline_fp"]
+                        ):
+                            coordinator._dirty_baseline_spaces.discard(space_id)
+                            coordinator._pending_baseline_fingerprints.pop(
+                                space_id, None
+                            )
+                end_of_today_plan = (post_ai_local + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                today_cal_plan = [
+                    ev.to_planner_dict()
+                    for ev in coordinator.calendar_store.get_events_in_range(
+                        post_ai_local, end_of_today_plan
+                    )
+                ]
+                coordinator._last_ai_fingerprint_by_space[space_id] = (
+                    coordinator._build_space_fingerprint(
+                        space_id=space_id,
+                        current_day=tonight_day,
+                        unsliced_today_blocks=post_write_today,
+                        alarm_state=coordinator._get_current_alarm_state(),
+                        calendar_events=today_cal_plan,
+                        indoor_temp=meta.get("curr_temp"),
+                        outdoor_temp=outdoor_temp,
+                        now_utc=post_ai_utc,
+                        planned_tomorrow=(tomorrow_day, recorded_tomorrow),
+                        indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
+                    )
+                )
+        active_watch = coordinator.watch_manager.get_space_watch(space_id)
+        journal_spaces[space_id] = {
+            "name": meta["name"],
+            "changed": bool(blocks_changed and not used_fallback),
+            "summary": summaries[space_id],
+            "fallback": bool(used_fallback),
+            "locked": False,
+            "comfort_boost": None,
+            "guardrail_notes": guardrail_notes,
+            **({"watch": active_watch.to_dict()} if active_watch is not None else {}),
+            "before_blocks": {
+                tonight_day: [b.to_ha_dict() for b in meta["baseline_tonight"]],
+                tomorrow_day: [b.to_ha_dict() for b in meta["baseline_tomorrow"]],
+            },
+            "after_blocks": {
+                tonight_day: [b.to_ha_dict() for b in recorded_tonight],
+                tomorrow_day: [b.to_ha_dict() for b in recorded_tomorrow],
+            },
+        }
+
+    if coordinator._unloaded:
+        return False
+
+    total_spaces = len(space_meta)
+    if ai_failed:
+        coordinator.daily_plan_headline = (
+            f"Heuristic fallback ({spaces_modified} of {total_spaces} spaces adjusted)"
+            if spaces_modified
+            else f"Heuristic fallback (all {total_spaces} spaces match baseline)"
+        )
+    elif spaces_modified == 0:
+        coordinator.daily_plan_headline = f"All {total_spaces} spaces match baseline"
+    else:
+        coordinator.daily_plan_headline = (
+            f"{spaces_modified} of {total_spaces} spaces differ from baseline"
+        )
+    coordinator.space_daily_summaries = summaries
+    coordinator.daily_plan_summary = " | ".join(
+        f"{space_meta[s]['name']}: {txt}" for s, txt in summaries.items()
+    )
+    coordinator.last_nightly_run = now_local.isoformat()
+    coordinator.status = (
+        ButlerStatus.ERROR
+        if any_write_failed
+        else ButlerStatus.FALLBACK
+        if (ai_failed or any_guardrail_fallback)
+        else ButlerStatus.OK
+    )
+    coordinator._weather_degraded = weather_degraded
+    if weather_degraded:
+        coordinator._arm_weather_recovery_listener()
+    else:
+        coordinator._disarm_weather_recovery_listener()
+
+    trigger_type = (
+        TriggerType.WEATHER_RECOVERED.value
+        if weather_recovered
+        else TriggerType.MANUAL_PLAN.value
+        if manual
+        else TriggerType.SCHEDULED_PLAN.value
+    )
+    await coordinator.journal.async_append(
+        {
+            "timestamp": now_local.isoformat(),
+            "kind": JournalKind.PLAN.value,
+            "status": coordinator.status,
+            "heuristic": bool(ai_failed),
+            "weather_degraded": weather_degraded,
+            "trigger": {
+                "type": trigger_type,
+                "label": "Weather Recovery Plan" if weather_recovered else "Plan",
+                "manual": manual,
+            },
+            "target_days": [tonight_day, tomorrow_day],
+            "weather_snapshot": weather_summary,
+            "headline": coordinator.daily_plan_headline,
+            "error": coordinator.last_error,
+            "spaces": journal_spaces,
+            "raw_response": ai_json,
+        }
+    )
+    if not coordinator._unloaded:
+        coordinator.reschedule_calendar_boundary()
+    coordinator._notify_entities()
+    return True
+
+
+async def async_run_intraday_revision(
+    coordinator: HvacButlerCoordinator,
+    trigger_event: dict[str, Any],
+    target_space_ids: list[str] | None = None,
+    bypass_cooldown: bool = False,
+    *,
+    derive_space_fn: Callable[[HomeAssistant, str], tuple[str, str]],
+    read_schedule_fn: Callable[..., Any] = async_read_schedule,
+    write_schedule_fn: Callable[..., Any] = async_write_butler_schedule,
+    now_local_fn: Callable[[], datetime] | None = None,
+    utc_now_fn: Callable[[], datetime] | None = None,
+) -> bool:
+    """Run event-driven Intraday Plan-Revision for affected space(s)."""
+    get_local_now = now_local_fn or dt_util.now
+    get_utc_now = utc_now_fn or (lambda: datetime.now(UTC))
+
+    now_local = get_local_now()
+    now_utc = dt_util.as_utc(now_local)
+    current_day = DAYS_OF_WEEK[now_local.weekday()]
+    # Quantize now to current minute (clamped < 1440)
+    now_min = min(1439, now_local.hour * 60 + now_local.minute)
+    now_time_str = minutes_to_time_str(now_min)
+
+    weather_summary, outdoor_temp = await coordinator._async_get_weather_context(
+        now_local.date().isoformat()
+    )
+
+    alarm_eid = coordinator.config.get(CONF_ALARM_ENTITY)
+    current_alarm_state: str | None = None
+    if alarm_eid:
+        alarm_st = coordinator.hass.states.get(alarm_eid)
+        if (
+            alarm_st is not None
+            and str(alarm_st.state).lower() not in INVALID_ENTITY_STATES
+        ):
+            current_alarm_state = str(alarm_st.state).lower()
+
+    latest_plan_spaces = coordinator._get_valid_latest_plan_spaces(now_utc)
+
+    space_contexts: list[SpaceIntradayContext] = []
+    space_meta: dict[str, dict[str, Any]] = {}
+
+    for space_conf in coordinator.spaces:
+        climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
+        occ_eid = space_conf.get(CONF_OCCUPIED_SCHEDULE)
+        unocc_eid = space_conf.get(CONF_UNOCCUPIED_SCHEDULE) or ""
+        if not climate_eid or not occ_eid:
+            continue
+
+        space_id, space_name = derive_space_fn(coordinator.hass, climate_eid)
+        if target_space_ids is not None and space_id not in target_space_ids:
+            continue
+
+        if not bypass_cooldown:
+            last_ts = coordinator._last_intraday_by_space.get(space_id)
+            if (
+                last_ts is not None
+                and (now_utc - dt_util.as_utc(last_ts)) < INTRADAY_COOLDOWN_PERIOD
+            ):
+                _LOGGER.debug(
+                    "Skipping intraday revision for %s (cooldown active)", space_id
+                )
+                continue
+
+        curr_temp, preset, modes, is_locked = coordinator._get_climate_info(climate_eid)
+        temp_degraded, temp_range = coordinator._get_climate_temp_quality(climate_eid)
+        default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
+
+        occ_week = await read_schedule_fn(coordinator.hass, occ_eid)
+        unocc_week = (
+            await read_schedule_fn(coordinator.hass, unocc_eid)
+            if unocc_eid
+            else {day: [] for day in DAYS_OF_WEEK}
+        )
+        butler_schedule_eid = coordinator.butler_schedules.get(space_id)
+        butler_week = (
+            await read_schedule_fn(coordinator.hass, butler_schedule_eid)
+            if butler_schedule_eid
+            else {day: [] for day in DAYS_OF_WEEK}
+        )
+
+        occ_rem = slice_blocks_to_window(occ_week[current_day], now_min, 1440)
+        unocc_rem = (
+            slice_blocks_to_window(unocc_week[current_day], now_min, 1440)
+            if unocc_eid
+            else []
+        )
+        butler_rem = slice_blocks_to_window(butler_week[current_day], now_min, 1440)
+        planned_rem = []
+        plan_rec = latest_plan_spaces.get(space_id)
+        if isinstance(plan_rec, dict):
+            raw_plan_day = (plan_rec.get("after_blocks") or {}).get(current_day)
+            if isinstance(raw_plan_day, list) and raw_plan_day:
+                try:
+                    candidate_planned = slice_blocks_to_window(
+                        parse_ha_blocks(raw_plan_day), now_min, 1440
+                    )
+                    if (
+                        candidate_planned
+                        and candidate_planned[0].start_min == now_min
+                        and candidate_planned[-1].end_min == 1440
+                        and all(
+                            a.end_min == b.start_min
+                            for a, b in itertools.pairwise(candidate_planned)
+                        )
+                    ):
+                        planned_rem = candidate_planned
+                except (ValueError, KeyError, TypeError):
+                    planned_rem = []
+
+        live_cert = coordinator.watch_manager.get_space_certainty(
+            space_id, now_utc=now_utc
+        )
+        trigger_type = trigger_event.get("type")
+        if trigger_type in (
+            TriggerType.WATCH_TRIGGERED,
+            TriggerType.PRESENCE_CHANGE,
+            TriggerType.MANUAL_INTRADAY,
+        ):
+            if current_alarm_state in AWAY_ALARM_STATES:
+                wants_unocc = True
+            elif live_cert.occupied >= 55:
+                wants_unocc = False
+            elif (live_cert.unoccupied >= 75 and live_cert.occupied < 50) or (
+                trigger_type == TriggerType.PRESENCE_CHANGE
+                and str(
+                    trigger_event.get("to") or trigger_event.get("state") or ""
+                ).lower()
+                == STATE_OFF
+            ):
+                wants_unocc = True
+            else:
+                wants_unocc = default_mode != MODE_OCCUPIED
+        elif str(trigger_event.get("to") or "").lower() in AWAY_ALARM_STATES or (
+            trigger_type != TriggerType.ALARM_CHANGE
+            and current_alarm_state in AWAY_ALARM_STATES
+        ):
+            wants_unocc = True
+        else:
+            # On disarmed / armed_home, each space reverts to its own default_mode
+            wants_unocc = default_mode != MODE_OCCUPIED
+        space_contexts.append(
+            SpaceIntradayContext(
+                space_id=space_id,
+                name=space_name,
+                default_mode=default_mode,
+                current_temp=curr_temp,
+                active_preset=preset,
+                occupied_remaining=occ_rem,
+                unoccupied_remaining=unocc_rem,
+                current_butler_remaining=butler_rem,
+                planned_remaining=planned_rem,
+                supported_hvac_modes=modes,
+                space_notes=coordinator.notebook_store.format_notes_for_scope(space_id),
+                presence_sensors=coordinator.watch_manager.get_space_sensor_states(
+                    space_id
+                ),
+                occupancy_certainty=live_cert.to_dict(include_contributions=True),
+                previous_watch_warnings=list(
+                    coordinator.watch_manager.get_previous_watch_warnings(space_id)
+                ),
+                temp_sensor_degraded=temp_degraded,
+                temp_confidence_range=temp_range,
+            )
+        )
+        space_meta[space_id] = {
+            "name": space_name,
+            "climate_eid": climate_eid,
+            "curr_temp": curr_temp,
+            "temp_degraded": temp_degraded,
+            "preset": preset,
+            "modes": set(modes),
+            "is_locked": is_locked,
+            "existing_butler_today": butler_week[current_day],
+            "existing_butler_week": butler_week,
+            "current_butler_remaining": butler_rem,
+            "baseline_remaining": (
+                unocc_rem if (wants_unocc and unocc_rem) else occ_rem
+            ),
+            "reference_today": [*occ_week[current_day], *unocc_week[current_day]],
+        }
+
+    if not space_contexts:
+        return True
+
+    coordinator.status = ButlerStatus.REVISING
+    coordinator._notify_entities()
+
+    raw_trigger_type = str(trigger_event.get("type", JournalKind.INTRADAY))
+    deterministic_trigger_label = (
+        (
+            "Recheck"
+            if trigger_event.get("reason") == WatchWakeReason.RECHECK_AT
+            else "Watch"
+        )
+        if raw_trigger_type == TriggerType.WATCH_TRIGGERED
+        else "Presence"
+        if raw_trigger_type == TriggerType.PRESENCE_CHANGE
+        else "Arm/Disarm"
+        if raw_trigger_type == TriggerType.ALARM_CHANGE
+        else "Calendar"
+        if raw_trigger_type == TriggerType.CALENDAR_EVENT
+        else "Notebook"
+        if raw_trigger_type == TriggerType.NOTEBOOK_UPDATED
+        else "Schedule Edit"
+        if raw_trigger_type == TriggerType.BASELINE_SCHEDULE_CHANGED
+        else "Manual Check"
+        if raw_trigger_type == TriggerType.MANUAL_INTRADAY
+        else "Weather Recovery"
+        if raw_trigger_type == TriggerType.WEATHER_RECOVERED
+        else raw_trigger_type.replace("_", " ").title()
+    )
+    journal_trigger = {
+        **trigger_event,
+        "type": raw_trigger_type,
+        "label": deterministic_trigger_label,
+    }
+
+    recent_events = coordinator.journal.get_recent_context_since_keyframe(
+        target_space_ids=list(space_meta.keys())
+    )
+    end_of_today_dt = (now_local + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    intraday_events = coordinator.calendar_store.get_events_in_range(
+        now_local, end_of_today_dt
+    )
+    intraday_calendar_events = [ev.to_planner_dict() for ev in intraday_events]
+    intraday_playbooks = coordinator.notebook_store.get_reference_playbooks(
+        active_events=intraday_events, weather_summary=weather_summary
+    )
+    intraday_weather: dict[str, Any] = dict(weather_summary.get("current") or {})
+    if weather_summary.get("status") is not None:
+        intraday_weather["status"] = weather_summary["status"]
+    if weather_summary.get("source") is not None:
+        intraday_weather["source"] = weather_summary["source"]
+    if weather_summary.get("note"):
+        intraday_weather["note"] = weather_summary["note"]
+    ctx = IntradayPlanContext(
+        timestamp_iso=now_local.isoformat(),
+        current_day=current_day,
+        now_time=now_time_str,
+        trigger_event=trigger_event,
+        current_weather=intraday_weather,
+        spaces=space_contexts,
+        current_alarm_state=current_alarm_state,
+        recent_events=recent_events,
+        house_notes=coordinator.notebook_store.format_notes_for_scope(
+            NotebookScope.HOUSE
+        ),
+        calendar_events=intraday_calendar_events,
+        reference_playbooks=intraday_playbooks,
+    )
+    prompt = build_intraday_prompt(ctx, coordinator.guardrails)
+
+    ai_json: dict[str, Any] | None = None
+    ai_failed = False
+    target_watch_space_ids = list(space_meta.keys())
+    intraday_prompt_utc = get_utc_now()
+    try:
+        ai_json = await coordinator._async_call_ai_task(
+            "hvac_butler_intraday_revision",
+            prompt,
+            validator=lambda res: coordinator._validate_spaces_watches(
+                res, target_watch_space_ids, reference_utc=intraday_prompt_utc
+            ),
+            enable_lookup_tools=True,
+        )
+        ai_spaces = ai_json.get("spaces", {}) if isinstance(ai_json, dict) else {}
+        coordinator.last_error = None
+    except Exception as err:  # noqa: BLE001 - AI task failures degrade cleanly to heuristics
+        ai_failed = True
+        coordinator.last_error = str(err).splitlines()[0][:240]
+        _LOGGER.warning(
+            "Intraday revision AI task failed, using deterministic heuristic fallback: %s",
+            err,
+        )
+        ai_json = build_heuristic_intraday_revision(ctx, coordinator.guardrails)
+        ai_spaces = ai_json.get("spaces", {})
+
+    if coordinator._unloaded:
+        return not ai_failed
+
+    explanations: dict[str, str] = {}
+    journal_spaces: dict[str, dict[str, Any]] = {}
+    spaces_changed = 0
+    any_guardrail_fallback = False
+    any_write_failed = False
+    guardrails = coordinator.guardrails
+    has_comfort_boost = coordinator.hass.services.has_service(
+        "hvac_fusion", "comfort_boost"
+    )
+
+    for space_id, meta in space_meta.items():
+        coordinator._last_intraday_by_space[space_id] = now_utc
+        ai_entry = ai_spaces.get(space_id, {}) if isinstance(ai_spaces, dict) else {}
+        explanations[space_id] = str(
+            ai_entry.get("intraday_explanation") or "No change needed."
+        )
+
+        before_remaining = meta["current_butler_remaining"]
+        after_remaining = before_remaining
+        blocks_changed = False
+        used_fallback = False
+        guardrail_notes: list[str] = []
+
+        # 1. Apply schedule_updates if proposed and not edit-locked
+        raw_updates = ai_entry.get("schedule_updates")
+        post_write_today: list[ScheduleBlock] = meta["existing_butler_today"]
+        write_ok = True
+        if raw_updates and not meta["is_locked"]:
+            res = validate_and_clamp_blocks(
+                raw_updates,
+                meta["baseline_remaining"],
+                now_min,
+                1440,
+                guardrails,
+                outdoor_temp_f=outdoor_temp,
+                supported_hvac_modes=meta["modes"],
+                reference_blocks=meta["reference_today"],
+            )
+            after_remaining = res.blocks
+            used_fallback = bool(res.used_fallback)
+            if res.warnings:
+                guardrail_notes.extend(res.warnings)
+            if res.fallback_reason:
+                guardrail_notes.append(f"Fallback: {res.fallback_reason}")
+            if used_fallback:
+                any_guardrail_fallback = True
+            blocks_changed = after_remaining != before_remaining
+            butler_schedule_eid = coordinator.butler_schedules.get(space_id)
+            merged_today_result: list[ScheduleBlock] = merge_intraday_blocks(
+                meta["existing_butler_today"], res.blocks, split_min=now_min
+            )
+            if butler_schedule_eid:
+                tomorrow_day = DAYS_OF_WEEK[(now_local.weekday() + 1) % 7]
+                async with coordinator._schedule_write_lock:
+                    if coordinator._unloaded:
+                        return not ai_failed
+                    fresh_week = await read_schedule_fn(
+                        coordinator.hass, butler_schedule_eid
+                    )
+                    fresh_today = (
+                        fresh_week.get(current_day) or meta["existing_butler_today"]
+                    )
+                    merged_today_result = merge_intraday_blocks(
+                        fresh_today, res.blocks, split_min=now_min
+                    )
+                    # Preserve tomorrow if already populated (e.g. after 21:00)
+                    tomorrow_existing = fresh_week.get(tomorrow_day) or meta[
+                        "existing_butler_week"
+                    ].get(tomorrow_day, [])
+                    week_payload = build_butler_week_payload(
+                        tonight_day=current_day,
+                        tonight_blocks=merged_today_result,
+                        tomorrow_day=tomorrow_day if tomorrow_existing else None,
+                        tomorrow_blocks=tomorrow_existing
+                        if tomorrow_existing
+                        else None,
+                    )
+                    wrote = await write_schedule_fn(
+                        coordinator.hass,
+                        butler_schedule_eid,
+                        f"{meta['name']} Butler",
+                        week_payload,
+                    )
+                    write_ok = wrote is not False
+            if not write_ok:
+                blocks_changed = False
+                any_write_failed = True
+                after_remaining = before_remaining
+                guardrail_notes.append("Schedule write failed; blocks not applied.")
+            else:
+                post_write_today = merged_today_result
+            if blocks_changed:
+                spaces_changed += 1
+
+        # 2. Progressive enhancement: dispatch hvac_fusion.comfort_boost only if space is on "Butler"
+        boost = validate_comfort_boost(ai_entry.get("comfort_boost"))
+        boost_applied = False
+        if (
+            not coordinator._unloaded
+            and boost
+            and has_comfort_boost
+            and meta["preset"] == BUTLER_PRESET_NAME
+        ):
+            boost_applied = True
+            await coordinator.hass.services.async_call(
+                "hvac_fusion",
+                "comfort_boost",
+                {ATTR_ENTITY_ID: meta["climate_eid"], **boost},
+                blocking=False,
+            )
+
+        if coordinator._unloaded:
+            return not ai_failed
+
+        # 3. Install ephemeral watch (or arm retry lease on AI outage) & update anti-spam fingerprint
+        post_ai_utc = get_utc_now()
+        post_ai_local = get_local_now()
+        tomorrow_day_idx = DAYS_OF_WEEK[(post_ai_local.weekday() + 1) % 7]
+        tomorrow_existing_blocks = meta["existing_butler_week"].get(
+            tomorrow_day_idx, []
+        )
+        next_bnd_utc = coordinator._next_schedule_boundary_utc(
+            post_write_today,
+            post_ai_local,
+            tomorrow_blocks=tomorrow_existing_blocks or None,
+        )
+        if ai_failed:
+            coordinator.watch_manager.arm_retry_lease(
+                space_id, delay=AI_FAILED_RETRY_LEASE, now_utc=post_ai_utc
+            )
+        else:
+            coordinator.watch_manager.install_watch(
+                space_id,
+                ai_entry.get("watch"),
+                next_boundary_utc=next_bnd_utc,
+                now_utc=post_ai_utc,
+            )
+            if not meta["is_locked"] and (not raw_updates or write_ok):
+                coordinator._last_ai_fingerprint_by_space[space_id] = (
+                    coordinator._build_space_fingerprint(
+                        space_id=space_id,
+                        current_day=current_day,
+                        unsliced_today_blocks=post_write_today,
+                        alarm_state=current_alarm_state,
+                        calendar_events=intraday_calendar_events,
+                        indoor_temp=meta.get("curr_temp"),
+                        outdoor_temp=outdoor_temp,
+                        now_utc=post_ai_utc,
+                        indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
+                    )
+                )
+
+        active_watch = coordinator.watch_manager.get_space_watch(space_id)
+        journal_spaces[space_id] = {
+            "name": meta["name"],
+            "changed": bool(blocks_changed or boost_applied),
+            "summary": explanations[space_id],
+            "fallback": bool(used_fallback),
+            "locked": bool(meta["is_locked"]),
+            "comfort_boost": ({**boost, "applied": boost_applied} if boost else None),
+            "guardrail_notes": guardrail_notes,
+            **({"watch": active_watch.to_dict()} if active_watch is not None else {}),
+            "before_blocks": {current_day: [b.to_ha_dict() for b in before_remaining]},
+            "after_blocks": {current_day: [b.to_ha_dict() for b in after_remaining]},
+        }
+
+    if coordinator._unloaded:
+        return not ai_failed
+
+    trigger_label = str(trigger_event.get("type", "event")).replace("_", " ")
+    if ai_failed:
+        coordinator.intraday_headline = (
+            f"Heuristic fallback: {spaces_changed} of {len(space_meta)} spaces revised ({trigger_label})"
+            if spaces_changed
+            else f"Heuristic fallback: no schedule changes ({trigger_label})"
+        )
+    else:
+        coordinator.intraday_headline = (
+            f"{spaces_changed} of {len(space_meta)} spaces revised ({trigger_label})"
+            if spaces_changed
+            else f"No schedule changes ({trigger_label})"
+        )
+    coordinator.space_intraday_explanations = explanations
+    coordinator.intraday_explanation = " | ".join(
+        f"{space_meta[s]['name']}: {txt}" for s, txt in explanations.items()
+    )
+    coordinator.last_trigger = trigger_event
+    coordinator.last_intraday_run = now_local.isoformat()
+    coordinator.status = (
+        ButlerStatus.ERROR
+        if any_write_failed
+        else ButlerStatus.FALLBACK
+        if (ai_failed or any_guardrail_fallback)
+        else ButlerStatus.OK
+    )
+    await coordinator.journal.async_append(
+        {
+            "timestamp": now_local.isoformat(),
+            "kind": JournalKind.INTRADAY.value,
+            "status": coordinator.status,
+            "heuristic": bool(ai_failed),
+            "trigger": journal_trigger,
+            "target_days": [current_day],
+            "weather_snapshot": weather_summary,
+            "headline": coordinator.intraday_headline,
+            "error": coordinator.last_error if ai_failed else None,
+            "spaces": journal_spaces,
+            "raw_response": ai_json,
+        }
+    )
+    if not coordinator._unloaded:
+        coordinator.reschedule_calendar_boundary()
+    coordinator._notify_entities()
+    return True
