@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import itertools
 import json
 import logging
-import math
-import re
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
-from homeassistant.const import STATE_OFF, STATE_UNAVAILABLE, Platform
+from homeassistant.const import ATTR_ENTITY_ID, Platform
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
@@ -27,14 +24,44 @@ from homeassistant.helpers.event import (
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
+from .ai_validation import (
+    extract_json_object,
+    is_fingerprint_materially_unchanged,
+    is_tool_unsupported_error,
+    parse_finite_float,
+    serialize_day_blocks,
+    serialize_week_schedule,
+    validate_briefing_emission,
+    validate_spaces_watches,
+    validate_triage_emission,
+)
+from .briefing_service import (
+    async_brief_butler as _brief_butler_impl,
+)
+from .briefing_service import (
+    async_commit_briefing as _commit_briefing_impl,
+)
+from .briefing_service import (
+    async_delete_calendar_event as _delete_calendar_event_impl,
+)
+from .briefing_service import (
+    async_scan_external_calendars as _scan_external_calendars_impl,
+)
+from .briefing_service import (
+    async_sync_urgent_notification as _sync_urgent_notification_impl,
+)
+from .briefing_service import (
+    build_briefing_inventory as _build_briefing_inventory_impl,
+)
+from .briefing_service import (
+    build_calendar_or_note_trigger as _build_calendar_or_note_trigger_impl,
+)
 from .butler_llm_api import ButlerLookupAPI
 from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
-    AI_FAILED_RETRY_LEASE,
     AI_OUTAGE_ISSUE_ID,
     AI_OUTAGE_REPAIR_THRESHOLD,
     ALARM_TRIGGER_STATES,
-    AWAY_ALARM_STATES,
     BASELINE_SCHEDULE_POLL_INTERVAL,
     BUTLER_PRESET_NAME,
     CONF_AI_TASK_ENTITY,
@@ -52,8 +79,6 @@ from .const import (
     CONF_PRESENCE_SENSORS,
     CONF_SPACES,
     CONF_UNOCCUPIED_SCHEDULE,
-    CONF_WEATHER_ENTITY,
-    CONF_WEATHER_FALLBACK_ENTITIES,
     DAYS_OF_WEEK,
     DEFAULT_HVAC_MODES,
     DEFAULT_MAX_AI_DELTA_F,
@@ -65,9 +90,6 @@ from .const import (
     EVENT_BUTLER_UPDATED,
     EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES,
-    EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS,
-    EXTERNAL_CALENDAR_URGENT_HOURS,
-    HA_WEATHER_CONDITIONS,
     INTRADAY_COOLDOWN_PERIOD,
     INVALID_ENTITY_STATES,
     MIN_DEADBAND_F,
@@ -75,76 +97,36 @@ from .const import (
     NIGHTLY_PLAN_HOUR,
     NIGHTLY_PLAN_MINUTE,
     PLAN_MAX_AGE,
-    TEMP_DRIFT_INDOOR_F,
-    TEMP_DRIFT_OUTDOOR_F,
     TIMER_COALESCE_WINDOW_SECONDS,
-    WEATHER_OUTAGE_ISSUE_ID,
-    WEATHER_OUTAGE_REPAIR_THRESHOLD,
-    WEATHER_RECOVERY_DEBOUNCE,
-    BriefingEntityCategory,
-    BriefingSessionStatus,
     ButlerStatus,
     CalendarBoundaryPhase,
-    ChatRole,
-    CrudAction,
-    ExternalEventState,
-    ForecastType,
     JournalKind,
-    NotebookScope,
-    PersonPresenceStatus,
-    TriageDecision,
     TriggerType,
     WatchWakeReason,
     WeatherSource,
-    WeatherStatus,
 )
-from .external_calendars import (
-    ExternalCalendarStore,
-    async_fetch_external_events,
-    get_own_calendar_entity_ids,
-    mark_recurring_events,
-)
-from .guardrails import (
-    GuardrailConfig,
-    validate_and_clamp_blocks,
-    validate_comfort_boost,
-)
-from .heuristics import (
-    build_heuristic_intraday_revision,
-    build_heuristic_nightly_plan,
-)
+from .external_calendars import ExternalCalendarStore, get_own_calendar_entity_ids
+from .guardrails import GuardrailConfig
 from .journal import HvacButlerJournal
 from .notebook_store import ButlerNotebookStore
-from .prompts import (
-    IntradayPlanContext,
-    NightlyPlanContext,
-    SpaceIntradayContext,
-    SpaceNightlyContext,
-    build_briefing_prompt,
-    build_calendar_triage_prompt,
-    build_intraday_prompt,
-    build_nightly_prompt,
-    summarize_forecast,
+from .planner_runner import (
+    async_run_intraday_revision as _run_intraday_revision_impl,
+)
+from .planner_runner import (
+    async_run_nightly_plan_locked as _run_nightly_plan_locked_impl,
 )
 from .schedule_store import (
     async_ensure_butler_schedule,
     async_read_schedule,
     async_write_butler_schedule,
 )
-from .schedule_utils import (
-    ScheduleBlock,
-    build_butler_week_payload,
-    merge_intraday_blocks,
-    minutes_to_time_str,
-    parse_ha_blocks,
-    slice_blocks_to_window,
-)
-from .watch_engine import validate_watch_emission
+from .schedule_utils import ScheduleBlock
 from .watch_manager import (
     SpaceWatchConfig,
     WatchManager,
     WatchWakeEvent,
 )
+from .weather_runtime import WeatherRuntime
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -197,7 +179,7 @@ async def async_unregister_fusion_presets(
             "hvac_fusion",
             "unregister_space_preset",
             {
-                "entity_id": climate_eid,
+                ATTR_ENTITY_ID: climate_eid,
                 "preset_name": BUTLER_PRESET_NAME,
             },
             blocking=True,
@@ -223,29 +205,7 @@ def derive_space_id_and_name(
     return slugify(raw_slug), raw_slug.replace("_", " ").title()
 
 
-def _extract_json_object(raw_response: Any) -> dict[str, Any]:
-    """Parse structured JSON from ai_task.generate_data response."""
-    data = raw_response.get("data") if isinstance(raw_response, dict) else raw_response
-    if isinstance(data, dict):
-        return data
-    if not isinstance(data, str):
-        raise TypeError(f"Unexpected AI response type: {type(data).__name__}")
-
-    text = data.strip()
-    # Strip optional markdown code fences (```json ... ```)
-    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
-    if fence_match:
-        text = fence_match.group(1)
-    else:
-        first_brace = text.find("{")
-        last_brace = text.rfind("}")
-        if first_brace != -1 and last_brace > first_brace:
-            text = text[first_brace : last_brace + 1]
-
-    parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise TypeError("AI JSON root must be an object")
-    return parsed
+_extract_json_object = extract_json_object
 
 
 class HvacButlerCoordinator:
@@ -296,14 +256,15 @@ class HvacButlerCoordinator:
         self._ai_outage_started_utc: datetime | None = None
         self._ai_outage_issue_active: bool = False
         self._ai_issue_verified_clear: bool = False
-        self._weather_source: WeatherSource = WeatherSource.UNAVAILABLE
-        self._weather_active_entity: str | None = None
-        self._weather_degraded: bool = False
-        self._weather_outage_started_utc: datetime | None = None
-        self._weather_outage_issue_active: bool = False
-        self._weather_issue_verified_clear: bool = False
-        self._weather_recovery_unsub: Callable[[], None] | None = None
-        self._weather_recovery_debounce_cancel: Callable[[], None] | None = None
+        self._weather_runtime = WeatherRuntime(
+            hass,
+            entry_id=entry_id,
+            get_config=lambda: self.config,
+            is_unloaded=lambda: self._unloaded,
+            on_recovery_ready=self._on_weather_recovery_ready,
+            call_later_fn=lambda h, delay, cb: async_call_later(h, delay, cb),
+            utc_now_fn=lambda: datetime.now(UTC),
+        )
         self._lookup_api = ButlerLookupAPI(hass, include_history=False)
         self._briefing_lookup_api = ButlerLookupAPI(hass, include_history=True)
         self.watch_manager = WatchManager(
@@ -358,18 +319,85 @@ class HvacButlerCoordinator:
     @property
     def configured_weather_entities(self) -> list[str]:
         """Return deduplicated ordered list of configured weather.* entities."""
-        entities: list[str] = []
-        primary = str(self.config.get(CONF_WEATHER_ENTITY) or "").strip()
-        if primary:
-            entities.append(primary)
-        raw_fallbacks = self.config.get(CONF_WEATHER_FALLBACK_ENTITIES) or []
-        if isinstance(raw_fallbacks, str):
-            raw_fallbacks = [raw_fallbacks]
-        for eid in raw_fallbacks:
-            cleaned = str(eid or "").strip()
-            if cleaned and cleaned not in entities:
-                entities.append(cleaned)
-        return entities
+        return self._weather_runtime.configured_entities
+
+    @property
+    def _weather_source(self) -> WeatherSource:
+        return self._weather_runtime.source
+
+    @_weather_source.setter
+    def _weather_source(self, value: WeatherSource) -> None:
+        self._weather_runtime.source = value
+
+    @property
+    def _weather_active_entity(self) -> str | None:
+        return self._weather_runtime.active_entity
+
+    @_weather_active_entity.setter
+    def _weather_active_entity(self, value: str | None) -> None:
+        self._weather_runtime.active_entity = value
+
+    @property
+    def _weather_degraded(self) -> bool:
+        return self._weather_runtime.degraded
+
+    @_weather_degraded.setter
+    def _weather_degraded(self, value: bool) -> None:
+        self._weather_runtime.degraded = value
+
+    @property
+    def _weather_outage_started_utc(self) -> datetime | None:
+        return self._weather_runtime.outage_started_utc
+
+    @_weather_outage_started_utc.setter
+    def _weather_outage_started_utc(self, value: datetime | None) -> None:
+        self._weather_runtime.outage_started_utc = value
+
+    @property
+    def _weather_outage_issue_active(self) -> bool:
+        return self._weather_runtime.outage_issue_active
+
+    @_weather_outage_issue_active.setter
+    def _weather_outage_issue_active(self, value: bool) -> None:
+        self._weather_runtime.outage_issue_active = value
+
+    @property
+    def _weather_issue_verified_clear(self) -> bool:
+        return self._weather_runtime.issue_verified_clear
+
+    @_weather_issue_verified_clear.setter
+    def _weather_issue_verified_clear(self, value: bool) -> None:
+        self._weather_runtime.issue_verified_clear = value
+
+    @property
+    def _weather_recovery_unsub(self) -> Callable[[], None] | None:
+        return self._weather_runtime.recovery_unsub
+
+    @_weather_recovery_unsub.setter
+    def _weather_recovery_unsub(self, value: Callable[[], None] | None) -> None:
+        self._weather_runtime.recovery_unsub = value
+
+    @property
+    def _weather_recovery_debounce_cancel(self) -> Callable[[], None] | None:
+        return self._weather_runtime.recovery_debounce_cancel
+
+    @_weather_recovery_debounce_cancel.setter
+    def _weather_recovery_debounce_cancel(
+        self, value: Callable[[], None] | None
+    ) -> None:
+        self._weather_runtime.recovery_debounce_cancel = value
+
+    def _on_weather_recovery_ready(self) -> None:
+        """Spawn catch-up replan + intraday reconciliation when weather recovers."""
+        self._spawn_task(
+            self.async_replan_and_reconcile(
+                trigger_event={
+                    "type": TriggerType.WEATHER_RECOVERED.value,
+                    "summary": "Weather forecast recovered",
+                },
+                weather_recovered=True,
+            )
+        )
 
     def get_pending_questions_payload(self) -> list[dict[str, Any]]:
         """Return serialized pending external calendar questions sorted soonest-first."""
@@ -480,7 +508,7 @@ class HvacButlerCoordinator:
                 is_fixable=False,
                 is_persistent=True,
                 severity=ir.IssueSeverity.WARNING,
-                translation_key="ai_outage",
+                translation_key=AI_OUTAGE_ISSUE_ID,
                 translation_placeholders={
                     "hours": str(hours),
                     "error": short_err,
@@ -491,138 +519,23 @@ class HvacButlerCoordinator:
 
     def get_weather_status(self) -> dict[str, Any]:
         """Return current weather failover & outage tracking state for diagnostics."""
-        issue_active = (
-            self._weather_outage_issue_active
-            or ir.async_get(self.hass).async_get_issue(DOMAIN, WEATHER_OUTAGE_ISSUE_ID)
-            is not None
-        )
-        return {
-            "configured_entities": self.configured_weather_entities,
-            "source": self._weather_source.value,
-            "active_entity": self._weather_active_entity,
-            "degraded": self._weather_degraded,
-            "recovery_listener_armed": self._weather_recovery_unsub is not None,
-            "outage_started_at_utc": (
-                self._weather_outage_started_utc.isoformat()
-                if self._weather_outage_started_utc is not None
-                else None
-            ),
-            "repair_issue_raised": issue_active,
-        }
+        return self._weather_runtime.get_status()
 
     def _record_weather_success(self) -> None:
         """Clear any active continuous weather outage state and HA Repair Issue."""
-        had_outage = self._weather_outage_started_utc is not None
-        self._weather_outage_started_utc = None
-        if (
-            had_outage
-            or self._weather_outage_issue_active
-            or not self._weather_issue_verified_clear
-        ):
-            ir.async_delete_issue(self.hass, DOMAIN, WEATHER_OUTAGE_ISSUE_ID)
-            self._weather_outage_issue_active = False
-            self._weather_issue_verified_clear = True
+        self._weather_runtime.record_success()
 
     def _record_weather_failure(self) -> None:
         """Track continuous weather outage duration and raise an HA Repair Issue past threshold."""
-        now_utc = datetime.now(UTC)
-        if self._weather_outage_started_utc is None:
-            self._weather_outage_started_utc = now_utc
-        elapsed = now_utc - self._weather_outage_started_utc
-        if elapsed >= WEATHER_OUTAGE_REPAIR_THRESHOLD and not self._unloaded:
-            minutes = max(1, int(elapsed.total_seconds() // 60))
-            entities_str = ", ".join(self.configured_weather_entities) or "none"
-            linked_entry_id = (
-                self.entry_id
-                if (
-                    self.entry_id
-                    and self.hass.config_entries.async_get_entry(self.entry_id)
-                    is not None
-                )
-                else None
-            )
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                WEATHER_OUTAGE_ISSUE_ID,
-                config_entry_id=linked_entry_id,
-                is_fixable=False,
-                is_persistent=True,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key=WEATHER_OUTAGE_ISSUE_ID,
-                translation_placeholders={
-                    "minutes": str(minutes),
-                    "entities": entities_str,
-                },
-            )
-            self._weather_outage_issue_active = True
-            self._weather_issue_verified_clear = False
+        self._weather_runtime.record_failure()
 
     def _disarm_weather_recovery_listener(self) -> None:
         """Cancel any armed one-shot weather recovery listener and debounce timer."""
-        if self._weather_recovery_unsub is not None:
-            self._weather_recovery_unsub()
-            self._weather_recovery_unsub = None
-        if self._weather_recovery_debounce_cancel is not None:
-            self._weather_recovery_debounce_cancel()
-            self._weather_recovery_debounce_cancel = None
+        self._weather_runtime.disarm_recovery_listener()
 
     def _arm_weather_recovery_listener(self) -> None:
         """Arm a one-shot listener to re-run the nightly plan when weather recovers."""
-        self._disarm_weather_recovery_listener()
-        weather_entities = self.configured_weather_entities
-        if self._unloaded or not weather_entities:
-            return
-
-        @callback
-        def _on_weather_state(event: Event) -> None:
-            if self._unloaded:
-                return
-            new_state = event.data.get("new_state")
-            if new_state is None:
-                return
-            new_val = str(new_state.state).strip().lower()
-            if new_val in INVALID_ENTITY_STATES:
-                return
-            # Weather entity returned to a valid state: disarm listener and debounce re-plan
-            if self._weather_recovery_unsub is not None:
-                self._weather_recovery_unsub()
-                self._weather_recovery_unsub = None
-            if self._weather_recovery_debounce_cancel is not None:
-                self._weather_recovery_debounce_cancel()
-
-            @callback
-            def _trigger_replan(_now: datetime) -> None:
-                self._weather_recovery_debounce_cancel = None
-                if self._unloaded or not self._weather_degraded:
-                    return
-                still_valid = any(
-                    (st := self.hass.states.get(eid)) is not None
-                    and str(st.state).strip().lower() not in INVALID_ENTITY_STATES
-                    for eid in self.configured_weather_entities
-                )
-                if not still_valid:
-                    self._arm_weather_recovery_listener()
-                    return
-                self._spawn_task(
-                    self.async_replan_and_reconcile(
-                        trigger_event={
-                            "type": TriggerType.WEATHER_RECOVERED.value,
-                            "summary": "Weather forecast recovered",
-                        },
-                        weather_recovered=True,
-                    )
-                )
-
-            self._weather_recovery_debounce_cancel = async_call_later(
-                self.hass,
-                WEATHER_RECOVERY_DEBOUNCE.total_seconds(),
-                _trigger_replan,
-            )
-
-        self._weather_recovery_unsub = async_track_state_change_event(
-            self.hass, weather_entities, _on_weather_state
-        )
+        self._weather_runtime.arm_recovery_listener()
 
     def _is_calendar_boundary_covered(
         self, ev: ButlerCalendarEvent, boundary_utc: datetime, now_utc: datetime
@@ -819,87 +732,9 @@ class HvacButlerCoordinator:
         self,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Build fresh space summaries and uniform live entity inventory for Call Butler."""
-        spaces_info: list[dict[str, Any]] = []
-        entities: list[dict[str, Any]] = []
-
-        def _append_entity(
-            entity_id: str, category: BriefingEntityCategory, scope: str
-        ) -> None:
-            st = self.hass.states.get(entity_id)
-            attrs = st.attributes if st is not None else {}
-            entry: dict[str, Any] = {
-                "entity_id": entity_id,
-                "name": str(attrs.get("friendly_name") or entity_id),
-                "category": category.value,
-                "scope": scope,
-                "current_state": str(st.state) if st is not None else STATE_UNAVAILABLE,
-            }
-            if attrs.get("device_class"):
-                entry["device_class"] = str(attrs["device_class"])
-            unit = attrs.get("unit_of_measurement") or attrs.get("temperature_unit")
-            if unit:
-                entry["unit"] = str(unit)
-            if (
-                category == BriefingEntityCategory.WEATHER
-                and attrs.get("temperature") is not None
-            ):
-                entry["temperature"] = attrs["temperature"]
-            elif category == BriefingEntityCategory.CLIMATE:
-                if attrs.get("current_temperature") is not None:
-                    entry["current_temperature"] = attrs["current_temperature"]
-                if attrs.get("preset_mode") is not None:
-                    entry["preset_mode"] = str(attrs["preset_mode"])
-                temp_degraded, temp_range = self._get_climate_temp_quality(entity_id)
-                if temp_degraded:
-                    entry["temp_sensor_degraded"] = True
-                    if temp_range is not None:
-                        entry["temp_confidence_range"] = temp_range
-            entities.append(entry)
-
-        for weather_eid in self.configured_weather_entities:
-            _append_entity(
-                weather_eid, BriefingEntityCategory.WEATHER, NotebookScope.HOUSE
-            )
-
-        alarm_eid = str(self.config.get(CONF_ALARM_ENTITY) or "").strip()
-        if alarm_eid:
-            _append_entity(alarm_eid, BriefingEntityCategory.ALARM, NotebookScope.HOUSE)
-
-        for cal_eid in self.configured_calendars:
-            _append_entity(
-                cal_eid, BriefingEntityCategory.CALENDAR, NotebookScope.HOUSE
-            )
-
-        for space_conf in self.spaces:
-            climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
-            if not climate_eid:
-                continue
-            space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
-            curr_temp, preset, modes, _is_locked = self._get_climate_info(climate_eid)
-            temp_degraded, temp_range = self._get_climate_temp_quality(climate_eid)
-            space_info: dict[str, Any] = {
-                "space_id": space_id,
-                "name": space_name,
-                "default_mode": space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
-                "has_unoccupied_schedule": bool(
-                    space_conf.get(CONF_UNOCCUPIED_SCHEDULE)
-                ),
-                "supported_hvac_modes": modes,
-                "current_temp": curr_temp,
-                "active_preset": preset,
-            }
-            if temp_degraded:
-                space_info["temp_sensor_degraded"] = True
-                if temp_range is not None:
-                    space_info["temp_confidence_range"] = temp_range
-            spaces_info.append(space_info)
-            _append_entity(climate_eid, BriefingEntityCategory.CLIMATE, space_id)
-            for sensor_eid in space_conf.get(CONF_PRESENCE_SENSORS) or []:
-                s_eid = str(sensor_eid or "").strip()
-                if s_eid:
-                    _append_entity(s_eid, BriefingEntityCategory.PRESENCE, space_id)
-
-        return spaces_info, entities
+        return _build_briefing_inventory_impl(
+            self, derive_space_fn=derive_space_id_and_name
+        )
 
     @staticmethod
     def _get_plan_period_start(now_local: datetime) -> datetime:
@@ -930,61 +765,13 @@ class HvacButlerCoordinator:
         affected_notes: list[Any],
     ) -> dict[str, Any]:
         """Build a descriptive trigger_event for calendar or standing-note re-evaluation."""
-        if (
-            before_today_cal != after_today_cal
-            or before_tomorrow_cal != after_tomorrow_cal
-        ):
-            before_list = (
-                before_today_cal
-                if before_today_cal != after_today_cal
-                else before_tomorrow_cal
-            )
-            after_list = (
-                after_today_cal
-                if before_today_cal != after_today_cal
-                else after_tomorrow_cal
-            )
-            before_by_uid = {ev.get("uid"): ev for ev in before_list}
-            after_by_uid = {ev.get("uid"): ev for ev in after_list}
-            removed = [
-                ev for uid, ev in before_by_uid.items() if uid not in after_by_uid
-            ]
-            changed_or_added = [
-                ev
-                for uid, ev in after_by_uid.items()
-                if uid not in before_by_uid or before_by_uid[uid] != ev
-            ]
-            if changed_or_added:
-                ev0 = changed_or_added[0]
-                return {
-                    "type": TriggerType.CALENDAR_EVENT.value,
-                    "phase": CalendarBoundaryPhase.UPDATED.value,
-                    "summary": str(ev0.get("summary") or "Calendar updated"),
-                }
-            if removed:
-                ev0 = removed[0]
-                return {
-                    "type": TriggerType.CALENDAR_EVENT.value,
-                    "phase": CalendarBoundaryPhase.DELETED.value,
-                    "summary": str(ev0.get("summary") or "Calendar event deleted"),
-                }
-            return {
-                "type": TriggerType.CALENDAR_EVENT.value,
-                "phase": CalendarBoundaryPhase.UPDATED.value,
-                "summary": "Calendar updated",
-            }
-
-        standing_affected = [
-            n for n in affected_notes if n.scope != NotebookScope.PLAYBOOK
-        ]
-        return {
-            "type": TriggerType.NOTEBOOK_UPDATED.value,
-            "summary": (
-                standing_affected[0].text[:80]
-                if standing_affected
-                else "Standing guidance updated"
-            ),
-        }
+        return _build_calendar_or_note_trigger_impl(
+            before_today_cal=before_today_cal,
+            after_today_cal=after_today_cal,
+            before_tomorrow_cal=before_tomorrow_cal,
+            after_tomorrow_cal=after_tomorrow_cal,
+            affected_notes=affected_notes,
+        )
 
     async def async_replan_and_reconcile(
         self,
@@ -1008,40 +795,13 @@ class HvacButlerCoordinator:
         recurrence_range: str | None = None,
     ) -> bool:
         """Delete a Butler calendar event and re-plan+reconcile if it touched the active planning period."""
-        now_local = dt_util.now()
-        plan_period_start = self._get_plan_period_start(now_local)
-        end_of_today = (now_local + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        tomorrow_end = end_of_today + timedelta(days=1)
-        before_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
-        before_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
-
-        deleted = await self.calendar_store.async_delete_event(
+        return await _delete_calendar_event_impl(
+            self,
             uid,
             recurrence_id=recurrence_id,
             recurrence_range=recurrence_range,
+            now_local_fn=dt_util.now,
         )
-        if not deleted:
-            return False
-
-        self.reschedule_calendar_boundary()
-        self._notify_entities()
-
-        after_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
-        after_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
-        today_changed = before_today_cal != after_today_cal
-        tomorrow_changed = before_tomorrow_cal != after_tomorrow_cal
-        if today_changed or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_changed):
-            trigger = self._build_calendar_or_note_trigger(
-                before_today_cal=before_today_cal,
-                after_today_cal=after_today_cal,
-                before_tomorrow_cal=before_tomorrow_cal,
-                after_tomorrow_cal=after_tomorrow_cal,
-                affected_notes=[],
-            )
-            self._spawn_task(self.async_replan_and_reconcile(trigger_event=trigger))
-        return True
 
     async def async_brief_butler(
         self,
@@ -1052,84 +812,14 @@ class HvacButlerCoordinator:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         """Run one conversational briefing turn via ai_task.generate_data."""
-        now_local = dt_util.now()
-        today_day = DAYS_OF_WEEK[now_local.weekday()]
-        spaces_info, entities = self._build_briefing_inventory()
-
-        plan_period_start = self._get_plan_period_start(now_local)
-        upcoming = [
-            ev.to_prompt_dict()
-            for ev in self.calendar_store.get_upcoming_events(
-                plan_period_start, days=31
-            )
-        ]
-        standing_notes = [n.to_prompt_dict() for n in self.notebook_store.notes]
-        pending_questions = [
-            rec.to_question_dict()
-            for rec in self.external_calendars.get_pending_questions(now_local)
-        ]
-        prompt = build_briefing_prompt(
-            now_iso=now_local.isoformat(),
-            today_day=today_day,
-            spaces=spaces_info,
-            entities=entities,
-            guardrails=self.guardrails,
-            standing_notes=standing_notes,
-            upcoming_events=upcoming,
-            pending_calendar_questions=pending_questions,
-            location_context=self._get_location_context(),
-            speaker=user_name,
-            messages=messages,
+        return await _brief_butler_impl(
+            self,
+            messages,
             finalize=finalize,
+            user_name=user_name,
+            session_id=session_id,
+            now_local_fn=dt_util.now,
         )
-        valid_space_ids = {s["space_id"] for s in spaces_info}
-        parsed = await self._async_call_ai_task(
-            "hvac_butler_briefing",
-            prompt,
-            validator=lambda res: self._validate_briefing_emission(
-                res, valid_space_ids
-            ),
-            enable_lookup_tools=True,
-            include_history_tool=True,
-        )
-        reply = str(parsed.get("reply") or "Noted.")
-        ready = bool(parsed.get("ready_to_commit", False))
-        actions = parsed.get("calendar_actions")
-        if not isinstance(actions, list):
-            actions = []
-        note_actions = parsed.get("note_actions")
-        if not isinstance(note_actions, list):
-            note_actions = []
-        question_resolutions = parsed.get("question_resolutions")
-        if not isinstance(question_resolutions, list):
-            question_resolutions = []
-        if not finalize:
-            transcript = [
-                *messages,
-                {"role": ChatRole.ASSISTANT.value, "content": reply},
-            ]
-            await self.journal.async_record_briefing(
-                {
-                    "session_id": session_id,
-                    "timestamp": now_local.isoformat(),
-                    "status": BriefingSessionStatus.OPEN.value,
-                    "user": user_name,
-                    "messages": transcript,
-                    "ready_to_commit": ready,
-                    "proposed": {
-                        "calendar_actions": actions,
-                        "note_actions": note_actions,
-                        "question_resolutions": question_resolutions,
-                    },
-                }
-            )
-        return {
-            "reply": reply,
-            "ready_to_commit": ready,
-            "calendar_actions": actions,
-            "note_actions": note_actions,
-            "question_resolutions": question_resolutions,
-        }
 
     async def async_commit_briefing(
         self,
@@ -1142,536 +832,27 @@ class HvacButlerCoordinator:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         """Finalize and commit calendar, standing notebook & question resolution actions."""
-        actions = list(proposed_actions or [])
-        note_actions = list(proposed_note_actions or [])
-        q_resolutions = list(proposed_question_resolutions or [])
-        summary_reply = ""
-        finalize_ran = False
-        has_user_msg = any(
-            str(m.get("role", "")).lower() == ChatRole.USER
-            and str(m.get("content", "")).strip()
-            for m in messages
+        return await _commit_briefing_impl(
+            self,
+            messages,
+            proposed_actions,
+            proposed_note_actions,
+            proposed_question_resolutions,
+            user_name=user_name,
+            session_id=session_id,
+            derive_space_fn=derive_space_id_and_name,
+            now_local_fn=dt_util.now,
         )
-        if not actions and not note_actions and not q_resolutions and has_user_msg:
-            finalize_ran = True
-            final_res = await self.async_brief_butler(
-                messages,
-                finalize=True,
-                user_name=user_name,
-                session_id=session_id,
-            )
-            actions = list(final_res.get("calendar_actions") or [])
-            note_actions = list(final_res.get("note_actions") or [])
-            q_resolutions = list(final_res.get("question_resolutions") or [])
-            summary_reply = str(final_res.get("reply") or "")
-
-        valid_space_ids = {
-            derive_space_id_and_name(self.hass, str(sc[CONF_CLIMATE_ENTITY]))[0]
-            for sc in self.spaces
-            if sc.get(CONF_CLIMATE_ENTITY)
-        }
-        now_local = dt_util.now()
-        plan_period_start = self._get_plan_period_start(now_local)
-        end_of_today = (now_local + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        tomorrow_end = end_of_today + timedelta(days=1)
-        before_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
-        before_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
-
-        qid_to_butler_uid: dict[str, str] = {}
-        counts, affected = await self.calendar_store.async_apply_actions(
-            actions,
-            now=now_local,
-            valid_space_ids=valid_space_ids,
-            question_links=qid_to_butler_uid,
-        )
-        note_counts, affected_notes = await self.notebook_store.async_apply_actions(
-            note_actions, now=now_local, valid_space_ids=valid_space_ids
-        )
-
-        # Resolve any external calendar questions addressed in the briefing
-        resolved_questions = 0
-        if q_resolutions:
-            for raw_res in q_resolutions:
-                if not isinstance(raw_res, dict):
-                    continue
-                qid = str(raw_res.get("question_id") or "").strip()
-                res_str = str(raw_res.get("resolution") or "").strip().lower()
-                if not qid or res_str not in (
-                    ExternalEventState.IMPORTED,
-                    ExternalEventState.IGNORED,
-                ):
-                    continue
-                rec = self.external_calendars.get_by_question_id(qid)
-                if rec is None:
-                    continue
-                linked_uid: str | None = None
-                if res_str == ExternalEventState.IMPORTED:
-                    linked_uid = qid_to_butler_uid.get(qid)
-                    if linked_uid is None and affected:
-                        # Fallback match by summary similarity
-                        rec_sum = rec.summary.lower()
-                        for ev in affected:
-                            if (
-                                rec_sum in ev.summary.lower()
-                                or ev.summary.lower() in rec_sum
-                            ):
-                                linked_uid = ev.uid
-                                break
-                    if linked_uid:
-                        ev_obj = self.calendar_store.get_event(linked_uid)
-                        if ev_obj is not None:
-                            ev_obj.source_calendar = rec.calendar_entity_id
-                            ev_obj.source_event_key = rec.event_key
-                            ev_obj.source_summary = rec.summary
-                            if rec.source_uid:
-                                ev_obj.source_uid = rec.source_uid
-                            await self.calendar_store._async_save()
-                self.external_calendars.resolve_question(
-                    qid,
-                    resolution=(
-                        ExternalEventState.IMPORTED
-                        if res_str == ExternalEventState.IMPORTED
-                        else ExternalEventState.IGNORED
-                    ),
-                    butler_event_uid=linked_uid,
-                    now=now_local,
-                )
-                resolved_questions += 1
-
-            if resolved_questions:
-                await self.external_calendars.async_save()
-                await self.async_sync_urgent_notification()
-
-        self.reschedule_calendar_boundary()
-        self._notify_entities()
-
-        # Immediate re-plan + intraday reconciliation if standing house/space notes
-        # changed, or if any calendar occurrence changed since yesterday's 21:00 plan
-        # (or tomorrow at/after 21:00).
-        triggered_reeval = False
-        standing_notes_changed = any(
-            n.scope != NotebookScope.PLAYBOOK for n in affected_notes
-        )
-        after_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
-        after_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
-        today_calendar_changed = before_today_cal != after_today_cal
-        tomorrow_calendar_changed = before_tomorrow_cal != after_tomorrow_cal
-        affects_today = standing_notes_changed or today_calendar_changed
-        affects_tomorrow = standing_notes_changed or tomorrow_calendar_changed
-        if affects_today or (now_local.hour >= NIGHTLY_PLAN_HOUR and affects_tomorrow):
-            triggered_reeval = True
-            trigger = self._build_calendar_or_note_trigger(
-                before_today_cal=before_today_cal,
-                after_today_cal=after_today_cal,
-                before_tomorrow_cal=before_tomorrow_cal,
-                after_tomorrow_cal=after_tomorrow_cal,
-                affected_notes=affected_notes,
-            )
-            self._spawn_task(self.async_replan_and_reconcile(trigger_event=trigger))
-
-        await self.journal.async_record_briefing(
-            {
-                "session_id": session_id,
-                "timestamp": now_local.isoformat(),
-                "status": BriefingSessionStatus.COMMITTED.value,
-                "user": user_name,
-                "messages": list(messages),
-                "finalize_ran": finalize_ran,
-                "summary_reply": summary_reply,
-                "proposed": {
-                    "calendar_actions": actions,
-                    "note_actions": note_actions,
-                    "question_resolutions": q_resolutions,
-                },
-                "committed": {
-                    "calendar": counts,
-                    "notes": note_counts,
-                    "questions_resolved": resolved_questions,
-                    "triggered_reeval": triggered_reeval,
-                },
-                "affected_events": [ev.to_prompt_dict() for ev in affected],
-                "affected_notes": [n.to_prompt_dict() for n in affected_notes],
-            }
-        )
-        _LOGGER.info(
-            "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, questions_resolved=%d, triggered_reeval=%s",
-            user_name or "unknown",
-            counts["added"],
-            counts["updated"],
-            counts["deleted"],
-            note_counts["added"],
-            note_counts["updated"],
-            note_counts["deleted"],
-            resolved_questions,
-            triggered_reeval,
-        )
-
-        return {
-            "committed": counts,
-            "notes_committed": note_counts,
-            "questions_resolved": resolved_questions,
-            "summary_reply": summary_reply,
-            "triggered_reeval": triggered_reeval,
-        }
 
     async def async_sync_urgent_notification(self) -> None:
         """Create/update persistent_notification for urgent (<48h) calendar questions, or dismiss when clear."""
-        notif_id = "hvac_butler_questions"
-        urgent = self.external_calendars.get_urgent_questions(
-            dt_util.now(), hours=EXTERNAL_CALENDAR_URGENT_HOURS
-        )
-        if not urgent:
-            if self.hass.services.has_service("persistent_notification", "dismiss"):
-                await self.hass.services.async_call(
-                    "persistent_notification",
-                    "dismiss",
-                    {"notification_id": notif_id},
-                    blocking=False,
-                )
-            return
-
-        if not self.hass.services.has_service("persistent_notification", "create"):
-            return
-
-        lines = [
-            f"- **{rec.summary}** ({rec.start[:16].replace('T', ' ')}): {rec.question}"
-            for rec in urgent[:5]
-        ]
-        if len(urgent) > 5:
-            lines.append(f"- *…and {len(urgent) - 5} more upcoming event(s).*")
-        body = "\n".join(lines)
-        dash_path = self.external_calendars.dashboard_path
-        if dash_path:
-            sep = "&" if "?" in dash_path else "?"
-            body += (
-                f"\n\n[Open Calendar Questions]({dash_path}{sep}hvac_butler=questions)"
-            )
-        else:
-            body += "\n\nOpen your HVAC Butler card and select **Calendar Questions**."
-
-        await self.hass.services.async_call(
-            "persistent_notification",
-            "create",
-            {
-                "notification_id": notif_id,
-                "title": f"HVAC Butler: {len(urgent)} Calendar Question{'s' if len(urgent) != 1 else ''}",
-                "message": body,
-            },
-            blocking=False,
-        )
+        await _sync_urgent_notification_impl(self, now_local_fn=dt_util.now)
 
     async def async_scan_external_calendars(self, *, days: int = 2) -> dict[str, int]:
         """Scan configured external calendars, sync time/delete changes, and AI-triage new/edited events."""
-        calendars = self.configured_calendars
-        stats = {
-            "fetched": 0,
-            "triaged": 0,
-            "imported": 0,
-            "ignored": 0,
-            "asked": 0,
-            "time_updated": 0,
-            "deleted": 0,
-        }
-        if not calendars:
-            return stats
-
-        async with self._calendar_scan_lock:
-            now_local = dt_util.now()
-            window_start = now_local
-            if days <= 2:
-                window_end = (now_local + timedelta(days=2)).replace(
-                    hour=0, minute=0, second=0, microsecond=0
-                )
-                fetch_end = window_end
-            else:
-                window_end = now_local + timedelta(days=days)
-                fetch_end = now_local + timedelta(
-                    days=max(days, EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS)
-                )
-
-            lookahead_fetched, succeeded = await async_fetch_external_events(
-                self.hass, calendars, window_start, fetch_end
-            )
-            window_start_utc = dt_util.as_utc(window_start)
-            window_end_utc = dt_util.as_utc(window_end)
-            fetched = [
-                ev
-                for ev in lookahead_fetched
-                if dt_util.as_utc(ev.end_dt()) > window_start_utc
-                and dt_util.as_utc(ev.start_dt()) < window_end_utc
-            ]
-            mark_recurring_events(
-                fetched, lookahead_fetched, self.external_calendars.records
-            )
-            stats["fetched"] = len(fetched)
-            if not succeeded:
-                return stats
-
-            existing_butler_uids = {ev.uid for ev in self.calendar_store.events}
-            butler_rrule_events = [ev for ev in self.calendar_store.events if ev.rrule]
-            diff = self.external_calendars.reconcile(
-                fetched=fetched,
-                succeeded_calendars=succeeded,
-                window_start=window_start,
-                window_end=window_end,
-                existing_butler_uids=existing_butler_uids,
-                butler_rrule_events=butler_rrule_events,
-            )
-
-            plan_period_start = self._get_plan_period_start(now_local)
-            end_of_today = (now_local + timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            tomorrow_end = end_of_today + timedelta(days=1)
-            before_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
-            before_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
-            today_affected_summaries: list[str] = []
-            butler_calendar_mutated = False
-
-            # 0. Deterministic sync for source-linked recurring (rrule) Butler events
-            for b_uid, exdate in diff.rrule_exdates:
-                b_ev = self.calendar_store.get_event(b_uid)
-                if await self.calendar_store.async_add_exdate(b_uid, exdate):
-                    stats["deleted"] += 1
-                    butler_calendar_mutated = True
-                    if b_ev is not None and exdate == now_local.date().isoformat():
-                        today_affected_summaries.append(b_ev.summary)
-
-            for b_uid, exdate, moved_ev in diff.rrule_time_overrides:
-                b_ev = self.calendar_store.get_event(b_uid)
-                if b_ev is None:
-                    continue
-                await self.calendar_store.async_add_exdate(b_uid, exdate)
-                override = await self.calendar_store.async_upsert_external_event(
-                    existing_uid=None,
-                    summary=b_ev.summary,
-                    description=b_ev.description,
-                    start=moved_ev.start,
-                    end=moved_ev.end,
-                    all_day=moved_ev.all_day,
-                    spaces=dict(b_ev.spaces),
-                    people=dict(b_ev.people),
-                    playbook=b_ev.playbook,
-                    source_calendar=moved_ev.calendar_entity_id,
-                    source_event_key=moved_ev.event_key,
-                    now=now_local,
-                )
-                if override is not None:
-                    self.external_calendars.upsert_record(
-                        moved_ev,
-                        state=ExternalEventState.IMPORTED,
-                        butler_event_uid=override.uid,
-                        now=now_local,
-                    )
-                    stats["time_updated"] += 1
-                    butler_calendar_mutated = True
-                    if override.expand_occurrences(now_local, end_of_today):
-                        today_affected_summaries.append(override.summary)
-
-            # 1. Deterministic time-only sync on tracked imported events (0 AI calls)
-            for rec, ev in diff.time_updates:
-                if rec.butler_event_uid:
-                    updated_ev = await self.calendar_store.async_update_event_times(
-                        rec.butler_event_uid,
-                        start=ev.start,
-                        end=ev.end,
-                        all_day=ev.all_day,
-                        now=now_local,
-                    )
-                    if updated_ev is not None:
-                        stats["time_updated"] += 1
-                        butler_calendar_mutated = True
-                        if updated_ev.expand_occurrences(now_local, end_of_today):
-                            today_affected_summaries.append(updated_ev.summary)
-
-            # 2. Deterministic cleanup for source-deleted events (0 AI calls)
-            for rec in diff.deleted_records:
-                if rec.butler_event_uid:
-                    existing_ev = self.calendar_store.get_event(rec.butler_event_uid)
-                    overlapped_today = bool(
-                        existing_ev
-                        and existing_ev.expand_occurrences(now_local, end_of_today)
-                    )
-                    if await self.calendar_store.async_delete_event(
-                        rec.butler_event_uid
-                    ):
-                        stats["deleted"] += 1
-                        butler_calendar_mutated = True
-                        if overlapped_today and existing_ev is not None:
-                            today_affected_summaries.append(existing_ev.summary)
-
-            # 3. AI triage ONLY for genuinely new or content-modified events
-            if diff.needs_triage:
-                triage_payload: list[dict[str, Any]] = []
-                by_key = {}
-                for ev, existing_rec in diff.needs_triage:
-                    by_key[ev.event_key] = (ev, existing_rec)
-                    item = ev.to_triage_dict()
-                    if existing_rec is not None:
-                        item["previous_state"] = existing_rec.state
-                        if existing_rec.butler_event_uid:
-                            b_ev = self.calendar_store.get_event(
-                                existing_rec.butler_event_uid
-                            )
-                            if b_ev is not None:
-                                item["existing_butler_note"] = b_ev.to_prompt_dict()
-                    triage_payload.append(item)
-
-                spaces_info, _entities = self._build_briefing_inventory()
-                standing_notes = [n.to_prompt_dict() for n in self.notebook_store.notes]
-                existing_butler = [
-                    ev.to_prompt_dict()
-                    for ev in self.calendar_store.get_upcoming_events(
-                        now_local, days=max(days, 14)
-                    )
-                ]
-                prompt = build_calendar_triage_prompt(
-                    now_iso=now_local.isoformat(),
-                    today_day=DAYS_OF_WEEK[now_local.weekday()],
-                    events_to_triage=triage_payload,
-                    spaces=spaces_info,
-                    standing_notes=standing_notes,
-                    existing_butler_events=existing_butler,
-                )
-                valid_space_ids = {s["space_id"] for s in spaces_info}
-                try:
-                    parsed = await self._async_call_ai_task(
-                        "hvac_butler_calendar_triage",
-                        prompt,
-                        validator=lambda res: self._validate_triage_emission(
-                            res, valid_space_ids
-                        ),
-                    )
-                except Exception as err:  # noqa: BLE001 - calendar triage must never crash loop
-                    _LOGGER.warning("External calendar AI triage failed: %s", err)
-                    parsed = {}
-
-                decisions = (
-                    parsed.get("decisions")
-                    if isinstance(parsed, dict)
-                    and isinstance(parsed.get("decisions"), list)
-                    else []
-                )
-
-                for dec in decisions:
-                    if not isinstance(dec, dict):
-                        continue
-                    key = str(dec.get("event_key") or "").strip()
-                    if key not in by_key:
-                        continue
-                    ev, existing_rec = by_key[key]
-                    action = str(dec.get("decision") or "").strip().lower()
-                    stats["triaged"] += 1
-
-                    if action == TriageDecision.IMPORT:
-                        curated_summary = str(dec.get("summary") or ev.summary).strip()
-                        curated_desc = str(dec.get("description") or "").strip()
-                        playbook = dec.get("playbook")
-                        raw_rrule = dec.get("rrule")
-                        upserted = (
-                            await self.calendar_store.async_upsert_external_event(
-                                existing_uid=(
-                                    existing_rec.butler_event_uid
-                                    if existing_rec
-                                    else None
-                                ),
-                                summary=curated_summary,
-                                description=curated_desc,
-                                start=ev.start,
-                                end=ev.end,
-                                all_day=ev.all_day,
-                                spaces=dec.get("spaces"),
-                                people=dec.get("people"),
-                                playbook=str(playbook).strip() if playbook else None,
-                                rrule=str(raw_rrule).strip() if raw_rrule else None,
-                                source_calendar=ev.calendar_entity_id,
-                                source_event_key=ev.event_key,
-                                source_summary=ev.summary,
-                                source_uid=ev.source_uid or None,
-                                valid_space_ids=valid_space_ids,
-                                now=now_local,
-                            )
-                        )
-                        if upserted is not None:
-                            self.external_calendars.upsert_record(
-                                ev,
-                                state=ExternalEventState.IMPORTED,
-                                butler_event_uid=upserted.uid,
-                                now=now_local,
-                            )
-                            stats["imported"] += 1
-                            butler_calendar_mutated = True
-                            if upserted.expand_occurrences(now_local, end_of_today):
-                                today_affected_summaries.append(upserted.summary)
-                    elif action == TriageDecision.ASK:
-                        question = str(dec.get("question") or "").strip()
-                        if not question:
-                            question = f"Does '{ev.summary}' affect home occupancy or HVAC needs?"
-                        self.external_calendars.upsert_record(
-                            ev,
-                            state=ExternalEventState.NEEDS_CLARIFICATION,
-                            question=question,
-                            now=now_local,
-                        )
-                        stats["asked"] += 1
-                    elif action == TriageDecision.IGNORE:
-                        if existing_rec and existing_rec.butler_event_uid:
-                            old_ev = self.calendar_store.get_event(
-                                existing_rec.butler_event_uid
-                            )
-                            if await self.calendar_store.async_delete_event(
-                                existing_rec.butler_event_uid
-                            ):
-                                butler_calendar_mutated = True
-                                if old_ev and old_ev.expand_occurrences(
-                                    now_local, end_of_today
-                                ):
-                                    today_affected_summaries.append(old_ev.summary)
-                        self.external_calendars.upsert_record(
-                            ev,
-                            state=ExternalEventState.IGNORED,
-                            now=now_local,
-                        )
-                        stats["ignored"] += 1
-
-            dirty = bool(
-                diff.user_deleted_keys
-                or diff.time_updates
-                or diff.deleted_records
-                or diff.rrule_exdates
-                or diff.rrule_time_overrides
-                or diff.records_mutated
-                or stats["triaged"]
-            )
-            if dirty:
-                await self.external_calendars.async_save()
-                await self.async_sync_urgent_notification()
-            if butler_calendar_mutated:
-                self.reschedule_calendar_boundary()
-            if dirty or butler_calendar_mutated:
-                self._notify_entities()
-
-            after_today_cal = self._calendar_snapshot(plan_period_start, end_of_today)
-            after_tomorrow_cal = self._calendar_snapshot(end_of_today, tomorrow_end)
-            today_cal_changed = before_today_cal != after_today_cal
-            tomorrow_cal_changed = before_tomorrow_cal != after_tomorrow_cal
-            if (
-                today_cal_changed
-                or bool(today_affected_summaries)
-                or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_cal_changed)
-            ):
-                trigger = self._build_calendar_or_note_trigger(
-                    before_today_cal=before_today_cal,
-                    after_today_cal=after_today_cal,
-                    before_tomorrow_cal=before_tomorrow_cal,
-                    after_tomorrow_cal=after_tomorrow_cal,
-                    affected_notes=[],
-                )
-                self._spawn_task(self.async_replan_and_reconcile(trigger_event=trigger))
-
-            return stats
+        return await _scan_external_calendars_impl(
+            self, days=days, now_local_fn=dt_util.now
+        )
 
     def get_spaces_summary(self) -> list[dict[str, Any]]:
         """Return configured spaces with live preset metadata for dashboard cards."""
@@ -1727,7 +908,7 @@ class HvacButlerCoordinator:
                         "hvac_fusion",
                         "register_space_preset",
                         {
-                            "entity_id": climate_eid,
+                            ATTR_ENTITY_ID: climate_eid,
                             "preset_name": BUTLER_PRESET_NAME,
                             "schedule_entity": butler_schedule_eid,
                         },
@@ -1878,28 +1059,18 @@ class HvacButlerCoordinator:
     @staticmethod
     def _serialize_day_blocks(
         blocks: list[ScheduleBlock],
-    ) -> tuple[tuple[int, int, str, float | None, float | None], ...]:
-        return tuple(
-            (b.start_min, b.end_min, b.hvac_mode, b.heat_to, b.cool_to) for b in blocks
-        )
+    ) -> tuple[Any, ...]:
+        return serialize_day_blocks(blocks)
 
     @classmethod
     def _serialize_week_schedule(
         cls, week: dict[str, list[ScheduleBlock]]
-    ) -> tuple[tuple[str, tuple[Any, ...]], ...]:
-        return tuple(
-            (day, cls._serialize_day_blocks(week.get(day, []))) for day in DAYS_OF_WEEK
-        )
+    ) -> tuple[Any, ...]:
+        return serialize_week_schedule(week)
 
     @staticmethod
     def _parse_finite_float(raw: Any) -> float | None:
-        if raw is None or isinstance(raw, bool):
-            return None
-        try:
-            val = float(raw)
-        except (ValueError, TypeError):
-            return None
-        return val if math.isfinite(val) else None
+        return parse_finite_float(raw)
 
     @staticmethod
     def _next_schedule_boundary_utc(
@@ -2129,50 +1300,7 @@ class HvacButlerCoordinator:
         prev: dict[str, Any] | None, curr: dict[str, Any]
     ) -> bool:
         """Return True if nothing material changed since the space's last successful AI run."""
-        if prev is None:
-            return False
-        curr_day = curr.get("current_day")
-        prev_planned = prev.get("planned_schedules")
-        if isinstance(prev_planned, dict) and curr_day in prev_planned:
-            expected_sched = prev_planned[curr_day]
-        elif prev.get("current_day") == curr_day:
-            expected_sched = prev.get("unsliced_schedule")
-        else:
-            return False
-        if curr.get("unsliced_schedule") != expected_sched:
-            return False
-
-        for key in ("alarm", "calendar", "watched"):
-            if prev.get(key) != curr.get(key):
-                return False
-
-        prev_deg = bool(prev.get("indoor_temp_degraded", False))
-        curr_deg = bool(curr.get("indoor_temp_degraded", False))
-        if prev_deg != curr_deg:
-            return False
-
-        if not curr_deg:
-            prev_in, curr_in = prev.get("indoor_temp"), curr.get("indoor_temp")
-            if (prev_in is None) != (curr_in is None):
-                return False
-            if prev_in is not None and curr_in is not None:
-                if not (
-                    math.isfinite(float(prev_in)) and math.isfinite(float(curr_in))
-                ):
-                    return False
-                if abs(float(curr_in) - float(prev_in)) >= TEMP_DRIFT_INDOOR_F:
-                    return False
-
-        prev_out, curr_out = prev.get("outdoor_temp"), curr.get("outdoor_temp")
-        if (prev_out is None) != (curr_out is None):
-            return False
-        if prev_out is not None and curr_out is not None:
-            if not (math.isfinite(float(prev_out)) and math.isfinite(float(curr_out))):
-                return False
-            if abs(float(curr_out) - float(prev_out)) >= TEMP_DRIFT_OUTDOOR_F:
-                return False
-
-        return True
+        return is_fingerprint_materially_unchanged(prev, curr)
 
     @callback
     def _handle_near_calendar_scan(self, _now: datetime) -> None:
@@ -2570,268 +1698,21 @@ class HvacButlerCoordinator:
         self, tomorrow_date_str: str
     ) -> tuple[dict[str, Any], float | None]:
         """Fetch current weather and condensed forecast across ordered weather.* entities."""
-        weather_entities = self.configured_weather_entities
-        if not weather_entities:
-            self._weather_source = WeatherSource.UNAVAILABLE
-            self._weather_active_entity = None
-            self._weather_degraded = False
-            self._disarm_weather_recovery_listener()
-            self._record_weather_success()
-            return {"current": {}}, None
-
-        current_temp: float | None = None
-        current_condition: str | None = None
-        current_wind: float | None = None
-        current_eid: str | None = None
-        current_idx: int | None = None
-
-        forecast_entries: list[dict[str, Any]] = []
-        forecast_eid: str | None = None
-        forecast_idx: int | None = None
-
-        for idx, weather_eid in enumerate(weather_entities):
-            state = self.hass.states.get(weather_eid)
-            state_valid = (
-                state is not None
-                and str(state.state).strip().lower() not in INVALID_ENTITY_STATES
-            )
-            if state_valid and state is not None:
-                parsed_temp = self._parse_finite_float(
-                    state.attributes.get("temperature")
-                )
-                parsed_wind = self._parse_finite_float(
-                    state.attributes.get("wind_speed")
-                )
-                if current_eid is None:
-                    current_eid = weather_eid
-                    current_idx = idx
-                    current_condition = state.state
-                    current_temp = parsed_temp
-                    current_wind = parsed_wind
-                else:
-                    if current_temp is None and parsed_temp is not None:
-                        current_temp = parsed_temp
-                    if current_wind is None and parsed_wind is not None:
-                        current_wind = parsed_wind
-
-            # Skip forecast calls on entities explicitly marked unavailable/unknown
-            if not forecast_entries and (state is None or state_valid):
-                for forecast_type in (ForecastType.HOURLY, ForecastType.DAILY):
-                    try:
-                        resp = await self.hass.services.async_call(
-                            Platform.WEATHER,
-                            "get_forecasts",
-                            {"entity_id": weather_eid, "type": forecast_type.value},
-                            blocking=True,
-                            return_response=True,
-                        )
-                        if isinstance(resp, dict):
-                            entity_data = resp.get(weather_eid, resp)
-                            entries = (
-                                entity_data.get("forecast")
-                                if isinstance(entity_data, dict)
-                                else None
-                            )
-                            if isinstance(entries, (list, tuple)) and entries:
-                                forecast_entries = list(entries)
-                                forecast_eid = weather_eid
-                                forecast_idx = idx
-                                break
-                    except Exception as err:
-                        _LOGGER.debug(
-                            "Weather %s forecast (%s) unavailable: %s",
-                            weather_eid,
-                            forecast_type,
-                            err,
-                        )
-
-            if (
-                current_eid is not None
-                and current_temp is not None
-                and forecast_entries
-            ):
-                break
-
-        if not forecast_entries and current_eid is None:
-            self._weather_source = WeatherSource.UNAVAILABLE
-            self._weather_active_entity = None
-            self._record_weather_failure()
-            return {
-                "status": WeatherStatus.UNAVAILABLE.value,
-                "note": (
-                    "Live weather and forecast are currently unavailable; do not assume "
-                    "or invent weather conditions—stick to tuned baselines, calendar events, "
-                    "and standing notes."
-                ),
-                "current": {},
-            }, None
-
-        active_idx = forecast_idx if forecast_idx is not None else current_idx
-        active_eid = forecast_eid or current_eid
-        source = WeatherSource.PRIMARY if active_idx == 0 else WeatherSource.FALLBACK
-        if source == WeatherSource.FALLBACK and (
-            self._weather_source != WeatherSource.FALLBACK
-            or self._weather_active_entity != active_eid
-        ):
-            _LOGGER.warning(
-                "Primary weather entity %s unavailable/incomplete; failing over to %s",
-                weather_entities[0],
-                active_eid,
-            )
-        self._weather_source = source
-        self._weather_active_entity = active_eid
-        if forecast_entries:
-            self._record_weather_success()
-        else:
-            self._record_weather_failure()
-
-        summary = summarize_forecast(
-            forecast_entries,
-            current_temp=current_temp,
-            current_condition=current_condition,
-            current_wind_speed=current_wind,
-            tomorrow_date_str=tomorrow_date_str,
-        )
-        summary["current"]["entity_id"] = current_eid or active_eid
-        summary["source"] = source.value
-        if forecast_entries:
-            summary["status"] = WeatherStatus.OK.value
-        else:
-            summary["status"] = WeatherStatus.PARTIAL.value
-            summary["note"] = (
-                "Weather forecast is currently unavailable; only current conditions are "
-                "available—do not assume or invent tomorrow's forecast."
-            )
-        return summary, current_temp
+        return await self._weather_runtime.async_get_weather_context(tomorrow_date_str)
 
     @staticmethod
     def _validate_briefing_emission(
         parsed: dict[str, Any], valid_space_ids: set[str]
     ) -> list[str]:
         """Check deterministic closed-set fields in Call Butler AI output at emission time."""
-        errors: list[str] = []
-        valid_crud = {a.value for a in CrudAction}
-        valid_people = {s.value for s in PersonPresenceStatus}
-        valid_weather = set(HA_WEATHER_CONDITIONS)
-        valid_resolutions = {
-            ExternalEventState.IMPORTED.value,
-            ExternalEventState.IGNORED.value,
-        }
-
-        for idx, act in enumerate(parsed.get("calendar_actions") or []):
-            if not isinstance(act, dict):
-                continue
-            verb = str(act.get("action") or "").strip().lower()
-            if verb and verb not in valid_crud:
-                errors.append(
-                    f"calendar_actions[{idx}].action {verb!r} must be one of {sorted(valid_crud)}"
-                )
-            raw_spaces = act.get("spaces")
-            if valid_space_ids and isinstance(raw_spaces, dict):
-                bad_spaces = [
-                    k
-                    for k in raw_spaces
-                    if isinstance(k, str) and k.strip() not in valid_space_ids
-                ]
-                if bad_spaces:
-                    errors.append(
-                        f"calendar_actions[{idx}].spaces has unknown space_id(s) {bad_spaces} (allowed: {sorted(valid_space_ids)}, or {{}} for whole-house)"
-                    )
-            raw_people = act.get("people")
-            if isinstance(raw_people, dict):
-                for person, status in raw_people.items():
-                    st_val = str(status or "").strip().lower()
-                    if st_val not in valid_people:
-                        errors.append(
-                            f"calendar_actions[{idx}].people[{person!r}] status {status!r} must be one of {sorted(valid_people)}"
-                        )
-
-        for idx, act in enumerate(parsed.get("note_actions") or []):
-            if not isinstance(act, dict):
-                continue
-            verb = str(act.get("action") or "").strip().lower()
-            if verb and verb not in valid_crud:
-                errors.append(
-                    f"note_actions[{idx}].action {verb!r} must be one of {sorted(valid_crud)}"
-                )
-            raw_scope = act.get("scope")
-            if raw_scope is not None and str(raw_scope).strip():
-                scope_str = str(raw_scope).strip()
-                if (
-                    scope_str.lower()
-                    not in (NotebookScope.HOUSE, NotebookScope.PLAYBOOK)
-                    and valid_space_ids
-                    and scope_str not in valid_space_ids
-                ):
-                    errors.append(
-                        f"note_actions[{idx}].scope {scope_str!r} must be 'house', 'playbook', or one of {sorted(valid_space_ids)}"
-                    )
-            triggers = act.get("triggers")
-            if isinstance(triggers, dict) and isinstance(
-                triggers.get("conditions"), list
-            ):
-                bad_conds = [
-                    str(c).strip()
-                    for c in triggers["conditions"]
-                    if str(c or "").strip().lower() not in valid_weather
-                ]
-                if bad_conds:
-                    errors.append(
-                        f"note_actions[{idx}].triggers.conditions has invalid HA weather slug(s) {bad_conds} (allowed: {list(HA_WEATHER_CONDITIONS)})"
-                    )
-
-        for idx, res in enumerate(parsed.get("question_resolutions") or []):
-            if not isinstance(res, dict):
-                continue
-            r_val = str(res.get("resolution") or "").strip().lower()
-            if r_val and r_val not in valid_resolutions:
-                errors.append(
-                    f"question_resolutions[{idx}].resolution {r_val!r} must be one of {sorted(valid_resolutions)}"
-                )
-
-        return errors
+        return validate_briefing_emission(parsed, valid_space_ids)
 
     @staticmethod
     def _validate_triage_emission(
         parsed: dict[str, Any], valid_space_ids: set[str]
     ) -> list[str]:
         """Check deterministic closed-set fields in External Calendar Triage output at emission time."""
-        errors: list[str] = []
-        valid_decisions = {d.value for d in TriageDecision}
-        valid_people = {s.value for s in PersonPresenceStatus}
-
-        for idx, dec in enumerate(parsed.get("decisions") or []):
-            if not isinstance(dec, dict):
-                continue
-            action = str(dec.get("decision") or "").strip().lower()
-            if action not in valid_decisions:
-                errors.append(
-                    f"decisions[{idx}].decision {action!r} must be one of {sorted(valid_decisions)}"
-                )
-                continue
-            if action != TriageDecision.IMPORT:
-                continue
-            raw_spaces = dec.get("spaces")
-            if valid_space_ids and isinstance(raw_spaces, dict):
-                bad_spaces = [
-                    k
-                    for k in raw_spaces
-                    if isinstance(k, str) and k.strip() not in valid_space_ids
-                ]
-                if bad_spaces:
-                    errors.append(
-                        f"decisions[{idx}].spaces has unknown space_id(s) {bad_spaces} (allowed: {sorted(valid_space_ids)}, or {{}} for whole-house)"
-                    )
-            raw_people = dec.get("people")
-            if isinstance(raw_people, dict):
-                for person, status in raw_people.items():
-                    st_val = str(status or "").strip().lower()
-                    if st_val not in valid_people:
-                        errors.append(
-                            f"decisions[{idx}].people[{person!r}] status {status!r} must be one of {sorted(valid_people)}"
-                        )
-
-        return errors
+        return validate_triage_emission(parsed, valid_space_ids)
 
     @property
     def lookup_api_supported(self) -> bool:
@@ -2853,32 +1734,15 @@ class HvacButlerCoordinator:
         reference_utc: datetime | None = None,
     ) -> list[str]:
         """Validate AI-emitted per-space `watch` objects (optional `recheck_at`)."""
-        ai_spaces = parsed.get("spaces")
-        if not isinstance(ai_spaces, dict):
-            return [
-                f"top-level 'spaces' object is required covering {sorted(space_ids)}"
-            ]
-        ref_utc = reference_utc or datetime.now(UTC)
-        errors: list[str] = []
-        for sid in space_ids:
-            entry = ai_spaces.get(sid)
-            if not isinstance(entry, dict):
-                errors.append(
-                    f"spaces[{sid!r}] object is required with a valid 'watch'"
-                )
-                continue
-            errors.extend(
-                validate_watch_emission(
-                    entry.get("watch"),
-                    space_id=sid,
-                    now_utc=ref_utc,
-                    known_entities=lambda eid, _sid=sid: (
-                        self.watch_manager.is_known_entity(eid, space_id=_sid)
-                    ),
-                    known_areas=self.watch_manager.is_known_area,
-                )
-            )
-        return errors
+        return validate_spaces_watches(
+            parsed,
+            space_ids,
+            reference_utc=reference_utc,
+            is_known_entity=lambda eid, sid: self.watch_manager.is_known_entity(
+                eid, space_id=sid
+            ),
+            is_known_area=self.watch_manager.is_known_area,
+        )
 
     async def _async_call_ai_task(
         self,
@@ -2896,7 +1760,7 @@ class HvacButlerCoordinator:
             "instructions": instructions,
         }
         if ai_entity:
-            service_data["entity_id"] = ai_entity
+            service_data[ATTR_ENTITY_ID] = ai_entity
 
         use_direct_api = enable_lookup_tools and self.lookup_api_supported
         active_lookup_api = (
@@ -3017,22 +1881,7 @@ class HvacButlerCoordinator:
     @staticmethod
     def _is_tool_unsupported_error(err: Exception) -> bool:
         """Return True if an AI task provider error indicates tool calling is unsupported."""
-        if isinstance(err, TypeError):
-            return True
-        msg = str(err).lower()
-        return any(
-            phrase in msg
-            for phrase in (
-                "does not support tools",
-                "doesn't support tools",
-                "tools are not supported",
-                "tool calling is not supported",
-                "function calling is not supported",
-                "function calling is not enabled",
-                "function calling is unsupported",
-                "unsupported tool",
-            )
-        )
+        return is_tool_unsupported_error(err)
 
     def _get_climate_info(
         self, climate_eid: str
@@ -3091,475 +1940,17 @@ class HvacButlerCoordinator:
         self, *, manual: bool = False, weather_recovered: bool = False
     ) -> bool:
         """Execute the serialized Nightly Macro-Planner body."""
-        if not self.spaces:
-            self.status = ButlerStatus.IDLE
-            self.daily_plan_summary = "No spaces configured."
-            self._notify_entities()
-            return False
-
-        now_local = dt_util.now()
-        tonight_day = DAYS_OF_WEEK[now_local.weekday()]
-        tomorrow_dt = now_local + timedelta(days=1)
-        tomorrow_day = DAYS_OF_WEEK[tomorrow_dt.weekday()]
-        is_weekend_tomorrow = tomorrow_dt.weekday() >= 5
-        # When run before 21:00 (e.g. daytime manual button press), plan full today (00:00–24:00)
-        # plus tomorrow so the current day is populated immediately rather than left blank.
-        tonight_start_min = (
-            NIGHTLY_PLAN_HOUR * 60 if now_local.hour >= NIGHTLY_PLAN_HOUR else 0
+        return await _run_nightly_plan_locked_impl(
+            self,
+            manual=manual,
+            weather_recovered=weather_recovered,
+            derive_space_fn=derive_space_id_and_name,
+            ensure_schedule_fn=async_ensure_butler_schedule,
+            read_schedule_fn=async_read_schedule,
+            write_schedule_fn=async_write_butler_schedule,
+            now_local_fn=dt_util.now,
+            utc_now_fn=lambda: datetime.now(UTC),
         )
-        today_start_time = minutes_to_time_str(tonight_start_min)
-
-        self.status = ButlerStatus.PLANNING
-        self._notify_entities()
-
-        weather_summary, outdoor_temp = await self._async_get_weather_context(
-            tomorrow_dt.date().isoformat()
-        )
-        weather_degraded = bool(
-            self.configured_weather_entities
-            and weather_summary.get("status")
-            in (WeatherStatus.UNAVAILABLE.value, WeatherStatus.PARTIAL.value)
-        )
-
-        space_contexts: list[SpaceNightlyContext] = []
-        space_meta: dict[str, dict[str, Any]] = {}
-
-        for space_conf in self.spaces:
-            climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
-            occ_eid = space_conf.get(CONF_OCCUPIED_SCHEDULE)
-            unocc_eid = space_conf.get(CONF_UNOCCUPIED_SCHEDULE) or ""
-            if not climate_eid or not occ_eid:
-                continue
-
-            space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
-            curr_temp, preset, modes, is_locked = self._get_climate_info(climate_eid)
-            temp_degraded, temp_range = self._get_climate_temp_quality(climate_eid)
-            default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
-
-            occ_week = await async_read_schedule(self.hass, occ_eid)
-            unocc_week = (
-                await async_read_schedule(self.hass, unocc_eid)
-                if unocc_eid
-                else {day: [] for day in DAYS_OF_WEEK}
-            )
-
-            occ_tonight = slice_blocks_to_window(
-                occ_week[tonight_day], tonight_start_min, 1440
-            )
-            occ_tomorrow = slice_blocks_to_window(occ_week[tomorrow_day], 0, 1440)
-            unocc_tonight = (
-                slice_blocks_to_window(unocc_week[tonight_day], tonight_start_min, 1440)
-                if unocc_eid
-                else []
-            )
-            unocc_tomorrow = (
-                slice_blocks_to_window(unocc_week[tomorrow_day], 0, 1440)
-                if unocc_eid
-                else []
-            )
-
-            use_unocc = default_mode != MODE_OCCUPIED and bool(unocc_eid)
-            space_contexts.append(
-                SpaceNightlyContext(
-                    space_id=space_id,
-                    name=space_name,
-                    default_mode=default_mode if use_unocc else MODE_OCCUPIED,
-                    current_temp=curr_temp,
-                    active_preset=preset,
-                    occupied_tonight=occ_tonight,
-                    occupied_tomorrow=occ_tomorrow,
-                    unoccupied_tonight=unocc_tonight,
-                    unoccupied_tomorrow=unocc_tomorrow,
-                    supported_hvac_modes=modes,
-                    space_notes=self.notebook_store.format_notes_for_scope(space_id),
-                    temp_sensor_degraded=temp_degraded,
-                    temp_confidence_range=temp_range,
-                )
-            )
-            space_meta[space_id] = {
-                "name": space_name,
-                "climate_eid": climate_eid,
-                "curr_temp": curr_temp,
-                "temp_degraded": temp_degraded,
-                "default_mode": default_mode,
-                "modes": set(modes),
-                "is_locked": is_locked,
-                "baseline_tonight": unocc_tonight if use_unocc else occ_tonight,
-                "baseline_tomorrow": unocc_tomorrow if use_unocc else occ_tomorrow,
-                "reference_tonight": [*occ_week[tonight_day], *unocc_week[tonight_day]],
-                "reference_tomorrow": [
-                    *occ_week[tomorrow_day],
-                    *unocc_week[tomorrow_day],
-                ],
-                "baseline_fp": (
-                    (
-                        self._serialize_week_schedule(occ_week),
-                        self._serialize_week_schedule(unocc_week),
-                    )
-                    if any(occ_week.values())
-                    and (not unocc_eid or any(unocc_week.values()))
-                    else None
-                ),
-            }
-
-        if not space_contexts:
-            self.status = ButlerStatus.IDLE
-            self.daily_plan_summary = "No spaces with baseline schedules configured."
-            self._notify_entities()
-            return False
-
-        location_context = self._get_location_context()
-
-        tonight_start_dt = now_local.replace(
-            hour=tonight_start_min // 60,
-            minute=tonight_start_min % 60,
-            second=0,
-            microsecond=0,
-        )
-        tomorrow_end_dt = (now_local + timedelta(days=2)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        event_window_start = max(tonight_start_dt, now_local)
-        nightly_events = self.calendar_store.get_events_in_range(
-            event_window_start, tomorrow_end_dt
-        )
-        nightly_calendar_events = [ev.to_planner_dict() for ev in nightly_events]
-        nightly_playbooks = self.notebook_store.get_reference_playbooks(
-            active_events=nightly_events, weather_summary=weather_summary
-        )
-
-        ctx = NightlyPlanContext(
-            timestamp_iso=now_local.isoformat(),
-            tonight_day=tonight_day,
-            tomorrow_day=tomorrow_day,
-            is_weekend_tomorrow=is_weekend_tomorrow,
-            weather_summary=weather_summary,
-            spaces=space_contexts,
-            today_start_time=today_start_time,
-            location_context=location_context,
-            house_notes=self.notebook_store.format_notes_for_scope(NotebookScope.HOUSE),
-            calendar_events=nightly_calendar_events,
-            reference_playbooks=nightly_playbooks,
-        )
-        prompt = build_nightly_prompt(ctx, self.guardrails)
-
-        ai_json: dict[str, Any] | None = None
-        ai_spaces: dict[str, Any] = {}
-        ai_failed = False
-        unlocked_space_ids = [
-            sid for sid, meta in space_meta.items() if not meta["is_locked"]
-        ]
-        nightly_prompt_utc = datetime.now(UTC)
-        try:
-            ai_json = await self._async_call_ai_task(
-                "hvac_butler_nightly_plan",
-                prompt,
-                validator=lambda res: self._validate_spaces_watches(
-                    res, unlocked_space_ids, reference_utc=nightly_prompt_utc
-                ),
-                enable_lookup_tools=True,
-            )
-            ai_spaces = ai_json.get("spaces", {}) if isinstance(ai_json, dict) else {}
-            self.last_error = None
-        except Exception as err:
-            ai_failed = True
-            self.last_error = str(err).splitlines()[0][:240]
-            _LOGGER.warning(
-                "Nightly plan AI task failed, using deterministic heuristic fallback: %s",
-                err,
-            )
-            ai_json = build_heuristic_nightly_plan(ctx, self.guardrails)
-            ai_spaces = ai_json.get("spaces", {})
-
-        if self._unloaded:
-            return
-
-        any_guardrail_fallback = False
-        any_write_failed = False
-        summaries: dict[str, str] = {}
-        journal_spaces: dict[str, dict[str, Any]] = {}
-        spaces_modified = 0
-        guardrails = self.guardrails
-
-        for space_id, meta in space_meta.items():
-            if meta["is_locked"]:
-                summaries[space_id] = "Skipped (schedule currently being edited)."
-                journal_spaces[space_id] = {
-                    "name": meta["name"],
-                    "changed": False,
-                    "summary": summaries[space_id],
-                    "fallback": False,
-                    "locked": True,
-                    "comfort_boost": None,
-                    "guardrail_notes": [],
-                    "before_blocks": {
-                        tonight_day: [b.to_ha_dict() for b in meta["baseline_tonight"]],
-                        tomorrow_day: [
-                            b.to_ha_dict() for b in meta["baseline_tomorrow"]
-                        ],
-                    },
-                    "after_blocks": {
-                        tonight_day: [b.to_ha_dict() for b in meta["baseline_tonight"]],
-                        tomorrow_day: [
-                            b.to_ha_dict() for b in meta["baseline_tomorrow"]
-                        ],
-                    },
-                }
-                continue
-
-            ai_entry = (
-                ai_spaces.get(space_id, {}) if isinstance(ai_spaces, dict) else {}
-            )
-            tonight_res = validate_and_clamp_blocks(
-                ai_entry.get("tonight_remaining"),
-                meta["baseline_tonight"],
-                tonight_start_min,
-                1440,
-                guardrails,
-                outdoor_temp_f=outdoor_temp,
-                supported_hvac_modes=meta["modes"],
-                reference_blocks=meta["reference_tonight"],
-            )
-            tomorrow_res = validate_and_clamp_blocks(
-                ai_entry.get("tomorrow"),
-                meta["baseline_tomorrow"],
-                0,
-                1440,
-                guardrails,
-                outdoor_temp_f=outdoor_temp,
-                supported_hvac_modes=meta["modes"],
-                reference_blocks=meta["reference_tomorrow"],
-            )
-            used_fallback = tonight_res.used_fallback or tomorrow_res.used_fallback
-            blocks_changed = (
-                tonight_res.blocks != meta["baseline_tonight"]
-                or tomorrow_res.blocks != meta["baseline_tomorrow"]
-            )
-            if used_fallback and not ai_failed:
-                any_guardrail_fallback = True
-
-            butler_schedule_eid = self.butler_schedules.get(space_id)
-            if not butler_schedule_eid:
-                butler_schedule_eid = await async_ensure_butler_schedule(
-                    self.hass, space_id, meta["name"]
-                )
-                if butler_schedule_eid:
-                    self.butler_schedules[space_id] = butler_schedule_eid
-
-            write_ok = True
-            post_write_today: list[ScheduleBlock] = tonight_res.blocks
-            if butler_schedule_eid:
-                async with self._schedule_write_lock:
-                    if self._unloaded:
-                        return
-                    tonight_write_blocks = tonight_res.blocks
-                    if tonight_start_min > 0:
-                        existing_butler_week = await async_read_schedule(
-                            self.hass, butler_schedule_eid
-                        )
-                        existing_today = existing_butler_week.get(tonight_day, [])
-                        if existing_today:
-                            tonight_write_blocks = merge_intraday_blocks(
-                                existing_today,
-                                tonight_res.blocks,
-                                split_min=tonight_start_min,
-                            )
-                    week_payload = build_butler_week_payload(
-                        tonight_day=tonight_day,
-                        tonight_blocks=tonight_write_blocks,
-                        tomorrow_day=tomorrow_day,
-                        tomorrow_blocks=tomorrow_res.blocks,
-                    )
-                    wrote = await async_write_butler_schedule(
-                        self.hass,
-                        butler_schedule_eid,
-                        f"{meta['name']} Butler",
-                        week_payload,
-                    )
-                    write_ok = wrote is not False
-                    if write_ok:
-                        post_write_today = tonight_write_blocks
-            if not write_ok:
-                blocks_changed = False
-                any_write_failed = True
-            if blocks_changed and not used_fallback:
-                spaces_modified += 1
-
-            if not write_ok:
-                summaries[space_id] = "Schedule write failed; plan not applied."
-            elif used_fallback:
-                summaries[space_id] = "Fallback to baseline schedule."
-            else:
-                summaries[space_id] = str(
-                    ai_entry.get("daily_plan_summary") or "Plan updated."
-                )
-
-            guardrail_notes: list[str] = []
-            if not write_ok:
-                guardrail_notes.append("Schedule write failed; blocks not applied.")
-            if tonight_res.warnings:
-                guardrail_notes.extend(tonight_res.warnings)
-            if tonight_res.fallback_reason:
-                guardrail_notes.append(
-                    f"Tonight fallback: {tonight_res.fallback_reason}"
-                )
-            if tomorrow_res.warnings:
-                guardrail_notes.extend(tomorrow_res.warnings)
-            if tomorrow_res.fallback_reason:
-                guardrail_notes.append(
-                    f"Tomorrow fallback: {tomorrow_res.fallback_reason}"
-                )
-
-            recorded_tonight = (
-                tonight_res.blocks if write_ok else meta["baseline_tonight"]
-            )
-            recorded_tomorrow = (
-                tomorrow_res.blocks if write_ok else meta["baseline_tomorrow"]
-            )
-            if self._unloaded:
-                return
-            post_ai_utc = datetime.now(UTC)
-            post_ai_local = dt_util.now()
-            next_bnd_utc = self._next_schedule_boundary_utc(
-                post_write_today,
-                post_ai_local,
-                tomorrow_blocks=recorded_tomorrow,
-            )
-            if ai_failed:
-                self.watch_manager.arm_retry_lease(
-                    space_id, delay=AI_FAILED_RETRY_LEASE, now_utc=post_ai_utc
-                )
-            else:
-                self.watch_manager.install_watch(
-                    space_id,
-                    ai_entry.get("watch"),
-                    next_boundary_utc=next_bnd_utc,
-                    now_utc=post_ai_utc,
-                )
-                if write_ok:
-                    if meta.get("baseline_fp") is not None:
-                        async with self._baseline_poll_lock:
-                            self._baseline_schedule_fingerprints[space_id] = meta[
-                                "baseline_fp"
-                            ]
-                            if (
-                                self._pending_baseline_fingerprints.get(space_id)
-                                == meta["baseline_fp"]
-                            ):
-                                self._dirty_baseline_spaces.discard(space_id)
-                                self._pending_baseline_fingerprints.pop(space_id, None)
-                    end_of_today_plan = (post_ai_local + timedelta(days=1)).replace(
-                        hour=0, minute=0, second=0, microsecond=0
-                    )
-                    today_cal_plan = [
-                        ev.to_planner_dict()
-                        for ev in self.calendar_store.get_events_in_range(
-                            post_ai_local, end_of_today_plan
-                        )
-                    ]
-                    self._last_ai_fingerprint_by_space[space_id] = (
-                        self._build_space_fingerprint(
-                            space_id=space_id,
-                            current_day=tonight_day,
-                            unsliced_today_blocks=post_write_today,
-                            alarm_state=self._get_current_alarm_state(),
-                            calendar_events=today_cal_plan,
-                            indoor_temp=meta.get("curr_temp"),
-                            outdoor_temp=outdoor_temp,
-                            now_utc=post_ai_utc,
-                            planned_tomorrow=(tomorrow_day, recorded_tomorrow),
-                            indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
-                        )
-                    )
-            active_watch = self.watch_manager.get_space_watch(space_id)
-            journal_spaces[space_id] = {
-                "name": meta["name"],
-                "changed": bool(blocks_changed and not used_fallback),
-                "summary": summaries[space_id],
-                "fallback": bool(used_fallback),
-                "locked": False,
-                "comfort_boost": None,
-                "guardrail_notes": guardrail_notes,
-                **(
-                    {"watch": active_watch.to_dict()}
-                    if active_watch is not None
-                    else {}
-                ),
-                "before_blocks": {
-                    tonight_day: [b.to_ha_dict() for b in meta["baseline_tonight"]],
-                    tomorrow_day: [b.to_ha_dict() for b in meta["baseline_tomorrow"]],
-                },
-                "after_blocks": {
-                    tonight_day: [b.to_ha_dict() for b in recorded_tonight],
-                    tomorrow_day: [b.to_ha_dict() for b in recorded_tomorrow],
-                },
-            }
-
-        if self._unloaded:
-            return
-
-        total_spaces = len(space_meta)
-        if ai_failed:
-            self.daily_plan_headline = (
-                f"Heuristic fallback ({spaces_modified} of {total_spaces} spaces adjusted)"
-                if spaces_modified
-                else f"Heuristic fallback (all {total_spaces} spaces match baseline)"
-            )
-        elif spaces_modified == 0:
-            self.daily_plan_headline = f"All {total_spaces} spaces match baseline"
-        else:
-            self.daily_plan_headline = (
-                f"{spaces_modified} of {total_spaces} spaces differ from baseline"
-            )
-        self.space_daily_summaries = summaries
-        self.daily_plan_summary = " | ".join(
-            f"{space_meta[s]['name']}: {txt}" for s, txt in summaries.items()
-        )
-        self.last_nightly_run = now_local.isoformat()
-        self.status = (
-            ButlerStatus.ERROR
-            if any_write_failed
-            else ButlerStatus.FALLBACK
-            if (ai_failed or any_guardrail_fallback)
-            else ButlerStatus.OK
-        )
-        self._weather_degraded = weather_degraded
-        if weather_degraded:
-            self._arm_weather_recovery_listener()
-        else:
-            self._disarm_weather_recovery_listener()
-
-        trigger_type = (
-            TriggerType.WEATHER_RECOVERED.value
-            if weather_recovered
-            else TriggerType.MANUAL_PLAN.value
-            if manual
-            else TriggerType.SCHEDULED_PLAN.value
-        )
-        await self.journal.async_append(
-            {
-                "timestamp": now_local.isoformat(),
-                "kind": JournalKind.PLAN.value,
-                "status": self.status,
-                "heuristic": bool(ai_failed),
-                "weather_degraded": weather_degraded,
-                "trigger": {
-                    "type": trigger_type,
-                    "label": "Weather Recovery Plan" if weather_recovered else "Plan",
-                    "manual": manual,
-                },
-                "target_days": [tonight_day, tomorrow_day],
-                "weather_snapshot": weather_summary,
-                "headline": self.daily_plan_headline,
-                "error": self.last_error,
-                "spaces": journal_spaces,
-                "raw_response": ai_json,
-            }
-        )
-        if not self._unloaded:
-            self.reschedule_calendar_boundary()
-        self._notify_entities()
-        return True
 
     async def async_run_intraday_revision(
         self,
@@ -3568,497 +1959,14 @@ class HvacButlerCoordinator:
         bypass_cooldown: bool = False,
     ) -> bool:
         """Run event-driven Intraday Plan-Revision for affected space(s)."""
-        now_local = dt_util.now()
-        now_utc = dt_util.as_utc(now_local)
-        current_day = DAYS_OF_WEEK[now_local.weekday()]
-        # Quantize now to current minute (clamped < 1440)
-        now_min = min(1439, now_local.hour * 60 + now_local.minute)
-        now_time_str = minutes_to_time_str(now_min)
-
-        weather_summary, outdoor_temp = await self._async_get_weather_context(
-            now_local.date().isoformat()
+        return await _run_intraday_revision_impl(
+            self,
+            trigger_event,
+            target_space_ids=target_space_ids,
+            bypass_cooldown=bypass_cooldown,
+            derive_space_fn=derive_space_id_and_name,
+            read_schedule_fn=async_read_schedule,
+            write_schedule_fn=async_write_butler_schedule,
+            now_local_fn=dt_util.now,
+            utc_now_fn=lambda: datetime.now(UTC),
         )
-
-        alarm_eid = self.config.get(CONF_ALARM_ENTITY)
-        current_alarm_state: str | None = None
-        if alarm_eid:
-            alarm_st = self.hass.states.get(alarm_eid)
-            if (
-                alarm_st is not None
-                and str(alarm_st.state).lower() not in INVALID_ENTITY_STATES
-            ):
-                current_alarm_state = str(alarm_st.state).lower()
-
-        latest_plan_spaces = self._get_valid_latest_plan_spaces(now_utc)
-
-        space_contexts: list[SpaceIntradayContext] = []
-        space_meta: dict[str, dict[str, Any]] = {}
-
-        for space_conf in self.spaces:
-            climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
-            occ_eid = space_conf.get(CONF_OCCUPIED_SCHEDULE)
-            unocc_eid = space_conf.get(CONF_UNOCCUPIED_SCHEDULE) or ""
-            if not climate_eid or not occ_eid:
-                continue
-
-            space_id, space_name = derive_space_id_and_name(self.hass, climate_eid)
-            if target_space_ids is not None and space_id not in target_space_ids:
-                continue
-
-            if not bypass_cooldown:
-                last_ts = self._last_intraday_by_space.get(space_id)
-                if (
-                    last_ts is not None
-                    and (now_utc - dt_util.as_utc(last_ts)) < INTRADAY_COOLDOWN_PERIOD
-                ):
-                    _LOGGER.debug(
-                        "Skipping intraday revision for %s (cooldown active)", space_id
-                    )
-                    continue
-
-            curr_temp, preset, modes, is_locked = self._get_climate_info(climate_eid)
-            temp_degraded, temp_range = self._get_climate_temp_quality(climate_eid)
-            default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
-
-            occ_week = await async_read_schedule(self.hass, occ_eid)
-            unocc_week = (
-                await async_read_schedule(self.hass, unocc_eid)
-                if unocc_eid
-                else {day: [] for day in DAYS_OF_WEEK}
-            )
-            butler_schedule_eid = self.butler_schedules.get(space_id)
-            butler_week = (
-                await async_read_schedule(self.hass, butler_schedule_eid)
-                if butler_schedule_eid
-                else {day: [] for day in DAYS_OF_WEEK}
-            )
-
-            occ_rem = slice_blocks_to_window(occ_week[current_day], now_min, 1440)
-            unocc_rem = (
-                slice_blocks_to_window(unocc_week[current_day], now_min, 1440)
-                if unocc_eid
-                else []
-            )
-            butler_rem = slice_blocks_to_window(butler_week[current_day], now_min, 1440)
-            planned_rem = []
-            plan_rec = latest_plan_spaces.get(space_id)
-            if isinstance(plan_rec, dict):
-                raw_plan_day = (plan_rec.get("after_blocks") or {}).get(current_day)
-                if isinstance(raw_plan_day, list) and raw_plan_day:
-                    try:
-                        candidate_planned = slice_blocks_to_window(
-                            parse_ha_blocks(raw_plan_day), now_min, 1440
-                        )
-                        if (
-                            candidate_planned
-                            and candidate_planned[0].start_min == now_min
-                            and candidate_planned[-1].end_min == 1440
-                            and all(
-                                a.end_min == b.start_min
-                                for a, b in itertools.pairwise(candidate_planned)
-                            )
-                        ):
-                            planned_rem = candidate_planned
-                    except (ValueError, KeyError, TypeError):
-                        planned_rem = []
-
-            live_cert = self.watch_manager.get_space_certainty(
-                space_id, now_utc=now_utc
-            )
-            trigger_type = trigger_event.get("type")
-            if trigger_type in (
-                TriggerType.WATCH_TRIGGERED,
-                TriggerType.PRESENCE_CHANGE,
-                TriggerType.MANUAL_INTRADAY,
-            ):
-                if current_alarm_state in AWAY_ALARM_STATES:
-                    wants_unocc = True
-                elif live_cert.occupied >= 55:
-                    wants_unocc = False
-                elif live_cert.unoccupied >= 75 and live_cert.occupied < 50:
-                    wants_unocc = True
-                elif (
-                    trigger_type == TriggerType.PRESENCE_CHANGE
-                    and str(
-                        trigger_event.get("to") or trigger_event.get("state") or ""
-                    ).lower()
-                    == STATE_OFF
-                ):
-                    wants_unocc = True
-                else:
-                    wants_unocc = default_mode != MODE_OCCUPIED
-            elif str(trigger_event.get("to") or "").lower() in AWAY_ALARM_STATES or (
-                trigger_type != TriggerType.ALARM_CHANGE
-                and current_alarm_state in AWAY_ALARM_STATES
-            ):
-                wants_unocc = True
-            else:
-                # On disarmed / armed_home, each space reverts to its own default_mode
-                wants_unocc = default_mode != MODE_OCCUPIED
-            space_contexts.append(
-                SpaceIntradayContext(
-                    space_id=space_id,
-                    name=space_name,
-                    default_mode=default_mode,
-                    current_temp=curr_temp,
-                    active_preset=preset,
-                    occupied_remaining=occ_rem,
-                    unoccupied_remaining=unocc_rem,
-                    current_butler_remaining=butler_rem,
-                    planned_remaining=planned_rem,
-                    supported_hvac_modes=modes,
-                    space_notes=self.notebook_store.format_notes_for_scope(space_id),
-                    presence_sensors=self.watch_manager.get_space_sensor_states(
-                        space_id
-                    ),
-                    occupancy_certainty=live_cert.to_dict(include_contributions=True),
-                    previous_watch_warnings=list(
-                        self.watch_manager.get_previous_watch_warnings(space_id)
-                    ),
-                    temp_sensor_degraded=temp_degraded,
-                    temp_confidence_range=temp_range,
-                )
-            )
-            space_meta[space_id] = {
-                "name": space_name,
-                "climate_eid": climate_eid,
-                "curr_temp": curr_temp,
-                "temp_degraded": temp_degraded,
-                "preset": preset,
-                "modes": set(modes),
-                "is_locked": is_locked,
-                "existing_butler_today": butler_week[current_day],
-                "existing_butler_week": butler_week,
-                "current_butler_remaining": butler_rem,
-                "baseline_remaining": (
-                    unocc_rem if (wants_unocc and unocc_rem) else occ_rem
-                ),
-                "reference_today": [*occ_week[current_day], *unocc_week[current_day]],
-            }
-
-        if not space_contexts:
-            return True
-
-        self.status = ButlerStatus.REVISING
-        self._notify_entities()
-
-        raw_trigger_type = str(trigger_event.get("type", JournalKind.INTRADAY))
-        deterministic_trigger_label = (
-            (
-                "Recheck"
-                if trigger_event.get("reason") == WatchWakeReason.RECHECK_AT
-                else "Watch"
-            )
-            if raw_trigger_type == TriggerType.WATCH_TRIGGERED
-            else "Presence"
-            if raw_trigger_type == TriggerType.PRESENCE_CHANGE
-            else "Arm/Disarm"
-            if raw_trigger_type == TriggerType.ALARM_CHANGE
-            else "Calendar"
-            if raw_trigger_type == TriggerType.CALENDAR_EVENT
-            else "Notebook"
-            if raw_trigger_type == TriggerType.NOTEBOOK_UPDATED
-            else "Schedule Edit"
-            if raw_trigger_type == TriggerType.BASELINE_SCHEDULE_CHANGED
-            else "Manual Check"
-            if raw_trigger_type == TriggerType.MANUAL_INTRADAY
-            else "Weather Recovery"
-            if raw_trigger_type == TriggerType.WEATHER_RECOVERED
-            else raw_trigger_type.replace("_", " ").title()
-        )
-        journal_trigger = {
-            **trigger_event,
-            "type": raw_trigger_type,
-            "label": deterministic_trigger_label,
-        }
-
-        recent_events = self.journal.get_recent_context_since_keyframe(
-            target_space_ids=list(space_meta.keys())
-        )
-        end_of_today_dt = (now_local + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        intraday_events = self.calendar_store.get_events_in_range(
-            now_local, end_of_today_dt
-        )
-        intraday_calendar_events = [ev.to_planner_dict() for ev in intraday_events]
-        intraday_playbooks = self.notebook_store.get_reference_playbooks(
-            active_events=intraday_events, weather_summary=weather_summary
-        )
-        intraday_weather: dict[str, Any] = dict(weather_summary.get("current") or {})
-        if weather_summary.get("status") is not None:
-            intraday_weather["status"] = weather_summary["status"]
-        if weather_summary.get("source") is not None:
-            intraday_weather["source"] = weather_summary["source"]
-        if weather_summary.get("note"):
-            intraday_weather["note"] = weather_summary["note"]
-        ctx = IntradayPlanContext(
-            timestamp_iso=now_local.isoformat(),
-            current_day=current_day,
-            now_time=now_time_str,
-            trigger_event=trigger_event,
-            current_weather=intraday_weather,
-            spaces=space_contexts,
-            current_alarm_state=current_alarm_state,
-            recent_events=recent_events,
-            house_notes=self.notebook_store.format_notes_for_scope(NotebookScope.HOUSE),
-            calendar_events=intraday_calendar_events,
-            reference_playbooks=intraday_playbooks,
-        )
-        prompt = build_intraday_prompt(ctx, self.guardrails)
-
-        ai_json: dict[str, Any] | None = None
-        ai_failed = False
-        target_watch_space_ids = list(space_meta.keys())
-        intraday_prompt_utc = datetime.now(UTC)
-        try:
-            ai_json = await self._async_call_ai_task(
-                "hvac_butler_intraday_revision",
-                prompt,
-                validator=lambda res: self._validate_spaces_watches(
-                    res, target_watch_space_ids, reference_utc=intraday_prompt_utc
-                ),
-                enable_lookup_tools=True,
-            )
-            ai_spaces = ai_json.get("spaces", {}) if isinstance(ai_json, dict) else {}
-            self.last_error = None
-        except Exception as err:
-            ai_failed = True
-            self.last_error = str(err).splitlines()[0][:240]
-            _LOGGER.warning(
-                "Intraday revision AI task failed, using deterministic heuristic fallback: %s",
-                err,
-            )
-            ai_json = build_heuristic_intraday_revision(ctx, self.guardrails)
-            ai_spaces = ai_json.get("spaces", {})
-
-        if self._unloaded:
-            return not ai_failed
-
-        explanations: dict[str, str] = {}
-        journal_spaces: dict[str, dict[str, Any]] = {}
-        spaces_changed = 0
-        any_guardrail_fallback = False
-        any_write_failed = False
-        guardrails = self.guardrails
-        has_comfort_boost = self.hass.services.has_service(
-            "hvac_fusion", "comfort_boost"
-        )
-
-        for space_id, meta in space_meta.items():
-            self._last_intraday_by_space[space_id] = now_utc
-            ai_entry = (
-                ai_spaces.get(space_id, {}) if isinstance(ai_spaces, dict) else {}
-            )
-            explanations[space_id] = str(
-                ai_entry.get("intraday_explanation") or "No change needed."
-            )
-
-            before_remaining = meta["current_butler_remaining"]
-            after_remaining = before_remaining
-            blocks_changed = False
-            used_fallback = False
-            guardrail_notes: list[str] = []
-
-            # 1. Apply schedule_updates if proposed and not edit-locked
-            raw_updates = ai_entry.get("schedule_updates")
-            post_write_today: list[ScheduleBlock] = meta["existing_butler_today"]
-            if raw_updates and not meta["is_locked"]:
-                res = validate_and_clamp_blocks(
-                    raw_updates,
-                    meta["baseline_remaining"],
-                    now_min,
-                    1440,
-                    guardrails,
-                    outdoor_temp_f=outdoor_temp,
-                    supported_hvac_modes=meta["modes"],
-                    reference_blocks=meta["reference_today"],
-                )
-                after_remaining = res.blocks
-                used_fallback = bool(res.used_fallback)
-                if res.warnings:
-                    guardrail_notes.extend(res.warnings)
-                if res.fallback_reason:
-                    guardrail_notes.append(f"Fallback: {res.fallback_reason}")
-                if used_fallback:
-                    any_guardrail_fallback = True
-                blocks_changed = after_remaining != before_remaining
-                butler_schedule_eid = self.butler_schedules.get(space_id)
-                write_ok = True
-                merged_today_result: list[ScheduleBlock] = merge_intraday_blocks(
-                    meta["existing_butler_today"], res.blocks, split_min=now_min
-                )
-                if butler_schedule_eid:
-                    tomorrow_day = DAYS_OF_WEEK[(now_local.weekday() + 1) % 7]
-                    async with self._schedule_write_lock:
-                        if self._unloaded:
-                            return not ai_failed
-                        fresh_week = await async_read_schedule(
-                            self.hass, butler_schedule_eid
-                        )
-                        fresh_today = (
-                            fresh_week.get(current_day) or meta["existing_butler_today"]
-                        )
-                        merged_today_result = merge_intraday_blocks(
-                            fresh_today, res.blocks, split_min=now_min
-                        )
-                        # Preserve tomorrow if already populated (e.g. after 21:00)
-                        tomorrow_existing = fresh_week.get(tomorrow_day) or meta[
-                            "existing_butler_week"
-                        ].get(tomorrow_day, [])
-                        week_payload = build_butler_week_payload(
-                            tonight_day=current_day,
-                            tonight_blocks=merged_today_result,
-                            tomorrow_day=tomorrow_day if tomorrow_existing else None,
-                            tomorrow_blocks=tomorrow_existing
-                            if tomorrow_existing
-                            else None,
-                        )
-                        wrote = await async_write_butler_schedule(
-                            self.hass,
-                            butler_schedule_eid,
-                            f"{meta['name']} Butler",
-                            week_payload,
-                        )
-                        write_ok = wrote is not False
-                if not write_ok:
-                    blocks_changed = False
-                    any_write_failed = True
-                    after_remaining = before_remaining
-                    guardrail_notes.append("Schedule write failed; blocks not applied.")
-                else:
-                    post_write_today = merged_today_result
-                if blocks_changed:
-                    spaces_changed += 1
-
-            # 2. Progressive enhancement: dispatch hvac_fusion.comfort_boost only if space is on "Butler"
-            boost = validate_comfort_boost(ai_entry.get("comfort_boost"))
-            boost_applied = False
-            if (
-                not self._unloaded
-                and boost
-                and has_comfort_boost
-                and meta["preset"] == BUTLER_PRESET_NAME
-            ):
-                boost_applied = True
-                await self.hass.services.async_call(
-                    "hvac_fusion",
-                    "comfort_boost",
-                    {"entity_id": meta["climate_eid"], **boost},
-                    blocking=False,
-                )
-
-            if self._unloaded:
-                return not ai_failed
-
-            # 3. Install ephemeral watch (or arm retry lease on AI outage) & update anti-spam fingerprint
-            post_ai_utc = datetime.now(UTC)
-            post_ai_local = dt_util.now()
-            tomorrow_day_idx = DAYS_OF_WEEK[(post_ai_local.weekday() + 1) % 7]
-            tomorrow_existing_blocks = meta["existing_butler_week"].get(
-                tomorrow_day_idx, []
-            )
-            next_bnd_utc = self._next_schedule_boundary_utc(
-                post_write_today,
-                post_ai_local,
-                tomorrow_blocks=tomorrow_existing_blocks or None,
-            )
-            if ai_failed:
-                self.watch_manager.arm_retry_lease(
-                    space_id, delay=AI_FAILED_RETRY_LEASE, now_utc=post_ai_utc
-                )
-            else:
-                self.watch_manager.install_watch(
-                    space_id,
-                    ai_entry.get("watch"),
-                    next_boundary_utc=next_bnd_utc,
-                    now_utc=post_ai_utc,
-                )
-                if not meta["is_locked"] and (not raw_updates or write_ok):
-                    self._last_ai_fingerprint_by_space[space_id] = (
-                        self._build_space_fingerprint(
-                            space_id=space_id,
-                            current_day=current_day,
-                            unsliced_today_blocks=post_write_today,
-                            alarm_state=current_alarm_state,
-                            calendar_events=intraday_calendar_events,
-                            indoor_temp=meta.get("curr_temp"),
-                            outdoor_temp=outdoor_temp,
-                            now_utc=post_ai_utc,
-                            indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
-                        )
-                    )
-
-            active_watch = self.watch_manager.get_space_watch(space_id)
-            journal_spaces[space_id] = {
-                "name": meta["name"],
-                "changed": bool(blocks_changed or boost_applied),
-                "summary": explanations[space_id],
-                "fallback": bool(used_fallback),
-                "locked": bool(meta["is_locked"]),
-                "comfort_boost": (
-                    {**boost, "applied": boost_applied} if boost else None
-                ),
-                "guardrail_notes": guardrail_notes,
-                **(
-                    {"watch": active_watch.to_dict()}
-                    if active_watch is not None
-                    else {}
-                ),
-                "before_blocks": {
-                    current_day: [b.to_ha_dict() for b in before_remaining]
-                },
-                "after_blocks": {
-                    current_day: [b.to_ha_dict() for b in after_remaining]
-                },
-            }
-
-        if self._unloaded:
-            return not ai_failed
-
-        trigger_label = str(trigger_event.get("type", "event")).replace("_", " ")
-        if ai_failed:
-            self.intraday_headline = (
-                f"Heuristic fallback: {spaces_changed} of {len(space_meta)} spaces revised ({trigger_label})"
-                if spaces_changed
-                else f"Heuristic fallback: no schedule changes ({trigger_label})"
-            )
-        else:
-            self.intraday_headline = (
-                f"{spaces_changed} of {len(space_meta)} spaces revised ({trigger_label})"
-                if spaces_changed
-                else f"No schedule changes ({trigger_label})"
-            )
-        self.space_intraday_explanations = explanations
-        self.intraday_explanation = " | ".join(
-            f"{space_meta[s]['name']}: {txt}" for s, txt in explanations.items()
-        )
-        self.last_trigger = trigger_event
-        self.last_intraday_run = now_local.isoformat()
-        self.status = (
-            ButlerStatus.ERROR
-            if any_write_failed
-            else ButlerStatus.FALLBACK
-            if (ai_failed or any_guardrail_fallback)
-            else ButlerStatus.OK
-        )
-        await self.journal.async_append(
-            {
-                "timestamp": now_local.isoformat(),
-                "kind": JournalKind.INTRADAY.value,
-                "status": self.status,
-                "heuristic": bool(ai_failed),
-                "trigger": journal_trigger,
-                "target_days": [current_day],
-                "weather_snapshot": weather_summary,
-                "headline": self.intraday_headline,
-                "error": self.last_error if ai_failed else None,
-                "spaces": journal_spaces,
-                "raw_response": ai_json,
-            }
-        )
-        if not self._unloaded:
-            self.reschedule_calendar_boundary()
-        self._notify_entities()
-        return True
-        return not ai_failed
