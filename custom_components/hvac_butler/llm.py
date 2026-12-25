@@ -852,7 +852,9 @@ _ADMIN_TOOLS: tuple[Tool, ...] = (
 
 
 @callback
-def async_get_llm_tools(hass: HomeAssistant, api_id: str) -> LLMTools | None:
+def async_get_tools(
+    hass: HomeAssistant, llm_context: LLMContext, api_id: str
+) -> LLMTools | None:
     """Expose HVAC Butler admin MCP tools strictly on LLM_API_HOME_ASSISTANT."""
     if api_id != LLM_API_HOME_ASSISTANT:
         return None

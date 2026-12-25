@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import probatio
 import pytest
+from homeassistant.components import llm as ha_llm
 from homeassistant.components.schedule.const import DOMAIN as SCHEDULE_DOMAIN
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
@@ -25,6 +26,7 @@ from homeassistant.helpers.llm import (
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.hvac_butler import advisor_store
+from custom_components.hvac_butler import llm as butler_llm
 from custom_components.hvac_butler.advisor_store import (
     _resolve_safe_skill_url,
     async_get_advisor_guide,
@@ -50,7 +52,7 @@ from custom_components.hvac_butler.const import (
     DOMAIN,
     AdvisorGuideSource,
 )
-from custom_components.hvac_butler.llm import async_get_llm_tools
+from custom_components.hvac_butler.llm import async_get_tools
 from custom_components.hvac_butler.ui_structure import (
     _read_strings_sync,
     build_ui_structure,
@@ -123,10 +125,11 @@ def _baseline_week(heat: float = 68.0, cool: float = 74.0) -> dict[str, list[dic
 
 def test_llm_tools_strictly_admin_only_and_openapi_valid(hass: HomeAssistant) -> None:
     """Admin MCP tools register only on LLM_API_HOME_ASSISTANT, never on LLM_API_ASSIST."""
-    assert async_get_llm_tools(hass, LLM_API_ASSIST) is None
-    assert async_get_llm_tools(hass, "other_api") is None
+    ctx = _make_llm_ctx()
+    assert async_get_tools(hass, ctx, LLM_API_ASSIST) is None
+    assert async_get_tools(hass, ctx, "other_api") is None
 
-    llm_tools = async_get_llm_tools(hass, LLM_API_HOME_ASSISTANT)
+    llm_tools = async_get_tools(hass, ctx, LLM_API_HOME_ASSISTANT)
     assert llm_tools is not None
     assert "hvac_butler__get_advisor_guide" in llm_tools.prompt
     assert len(llm_tools.tools) == 13
@@ -173,6 +176,26 @@ def test_llm_tools_strictly_admin_only_and_openapi_valid(hass: HomeAssistant) ->
         ]["maximum"]
         == 7
     )
+
+
+@pytest.mark.asyncio
+async def test_ha_llm_platform_dispatch_protocol(hass: HomeAssistant) -> None:
+    """HA homeassistant.components.llm.async_get_tools dispatches cleanly to butler_llm."""
+
+    class _FakePlatforms:
+        async def async_get_platforms(self) -> dict[str, Any]:
+            return {DOMAIN: butler_llm}
+
+    hass.data[ha_llm.DATA_PLATFORMS] = _FakePlatforms()
+    ctx = _make_llm_ctx()
+
+    admin_res = await ha_llm.async_get_tools(hass, ctx, LLM_API_HOME_ASSISTANT)
+    assert len(admin_res.tools) == 13
+    assert admin_res.prompt and "hvac_butler__get_advisor_guide" in admin_res.prompt
+
+    assist_res = await ha_llm.async_get_tools(hass, ctx, LLM_API_ASSIST)
+    assert assist_res.tools == []
+    assert assist_res.prompt is None
 
 
 def test_ui_structure_matches_strings_json_verbatim() -> None:
@@ -390,7 +413,7 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    llm_tools = async_get_llm_tools(hass, LLM_API_HOME_ASSISTANT)
+    llm_tools = async_get_tools(hass, _make_llm_ctx(), LLM_API_HOME_ASSISTANT)
     assert llm_tools is not None
     tools = {t.name: t for t in llm_tools.tools}
 
