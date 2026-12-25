@@ -35,12 +35,21 @@ days: 2  # optional (1–7 days, default: 2)
   - **Detail Modal:** Click any row for the AI's verbatim commentary, the active per-space **Watching** strip (`watching_summary` + expiration), before/after schedule diffs, and collapsible technical details.
 - **Call Butler & Calendar Questions:** Tap **Call Butler** in the header (or the **Calendar Questions** pill when upcoming external calendar events need clarification) to discuss upcoming events, schedule changes, or house and space preferences. Click **Done** to save Butler's notes to `calendar.hvac_butler_notes` and/or Butler's Notebook (leaving any unaddressed questions pending), or **Cancel** to discard.
 
-To display Butler's standing house & space guidance on any dashboard, add a standard Home Assistant **Markdown** card (the sensor entity ID follows your Butler's configured name, e.g., `sensor.hvac_butler_notebook` or `sensor.basement_hvac_butler_notebook`):
+To display Butler's standing house & space guidance or the durable **House Almanac** on any dashboard, add standard Home Assistant **Markdown** cards (entity IDs follow your Butler's configured name, e.g., `sensor.hvac_butler_notebook` and `sensor.hvac_butler_house_almanac`):
 
 ```yaml
 type: markdown
 title: Butler's Notebook
 content: "{{ state_attr('sensor.hvac_butler_notebook', 'markdown') }}"
+grid_options:
+  columns: full
+  rows: 6
+```
+
+```yaml
+type: markdown
+title: House Almanac
+content: "{{ state_attr('sensor.hvac_butler_house_almanac', 'markdown') }}"
 grid_options:
   columns: full
   rows: 6
@@ -73,7 +82,11 @@ HVAC Butler is configured entirely through the Home Assistant UI (**Settings →
 1. **Initial Setup:** Select your Home Assistant `ai_task` entity, `weather` entity, and optional `alarm_control_panel` entity. If [HVAC Fusion](https://github.com/dlarrick/hvac-fusion) is installed, existing spaces are pre-populated automatically.
 2. **Global Settings & Safety Bounds (Configure):** Configure your AI task, weather, optional alarm panel, and deterministic temperature limits (`min_heat_temp`, `max_heat_temp`, `min_cool_temp`, `max_cool_temp`, and `max_ai_delta_f`).
 3. **Manage Spaces (Configure):** For each space, link its `climate.*` entity, occupied baseline `schedule.*`, optional unoccupied `schedule.*`, default mode, and optional presence sensors.
-4. **Standing Guidance (Call Butler):** Open **Call Butler** on the dashboard card to share house-wide or room-specific preferences, comfort-vs-economy posture, and sensor quirks—the Butler interviews you to make sure every note is grounded and actionable before saving it to its Notebook.
+4. **Standing Guidance (Call Butler):** Open **Call Butler** on the dashboard card to share house-wide or room-specific preferences, comfort-vs-economy posture, and sensor quirks—the Butler interviews you to make sure every note is grounded and actionable before saving it to its Notebook (or the House Almanac for durable structural/historical details).
+5. **Recommended: External AI House Tour & Periodic Tune-Ups (Home Assistant MCP):**
+   - Enable Home Assistant's built-in **Model Context Protocol Server** integration (`Settings → Devices & Services → Add Integration → Model Context Protocol Server`) and connect your preferred external AI assistant (Claude, ChatGPT, Gemini, etc.) using the Home Assistant API.
+   - Start a chat and say *"Give my HVAC Butler a House Tour"* (or *"Run my HVAC Butler seasonal check-in"* / *"Audit my HVAC Butler baseline schedules"*). Your AI automatically discovers HVAC Butler's built-in Advisor guides (`hvac_butler__get_advisor_guide`), interviews you, populates your **House Almanac** and lean **Butler Notebook**, audits weather failover and presence sensors, and tunes 7-day baseline schedules safely (hard temperature safety bounds, `ai_task_entity`, and adding/removing spaces remain strictly GUI-only).
+   - **Calendar-Backed Advisor Check-Ins:** On fresh install, HVAC Butler schedules a single all-day reminder on `calendar.hvac_butler_notes` 3 days after setup (*"HVAC Advisor: Initial House Tour & Setup"*). When a check-in becomes due, HVAC Butler fires a one-shot Home Assistant persistent notification and shows a gentle reminder when you open **Call Butler** (it never injects check-ins into Nightly or Intraday HVAC planners). Delete the calendar event in Home Assistant's Calendar UI (or tell Call Butler to skip/reschedule it) to dismiss it permanently; completing a session via MCP clears it and lets your Advisor schedule the next 30-day tune-up or seasonal changeover check-in with your consent.
 
 HVAC Butler automatically creates and maintains a native `schedule.<space>_butler` helper for each space (and registers a `"Butler"` preset on HVAC Fusion spaces). You can run in **shadow mode** for as long as you like by leaving your thermostats on your existing preset while reviewing Butler's proposed schedules and activity card.
 
@@ -102,8 +115,8 @@ HVAC Butler works standalone with any Home Assistant climate entity, and pairs s
 
 ## Planned Enhancements
 
-- **Indexed Playbooks, House Digest & Paginated Journal Lookup:** Replace deterministic playbook weather-gate pre-filtering with a lightweight playbook index + `get_playbook` tool, add a requestable House Digest for deep Call Butler conversations, and allow paginated lookback into older journal pages on demand.
-- **House Almanac & External AI + HA MCP Advisor Skills:** Add an inspectable **House Almanac** alongside Butler's Notebook plus zero-clone hosted skills for external AI + Home Assistant MCP sessions (guided House Tour / Re-Tour with sensor-gap recommendations, multi-week habit & override review, schedule efficiency audits, and metered `hvac-fusion` calibration).
+- **Cooling-Season Comfort, Weather Humidity/Dewpoint & Proactive Passive-Cooling Advisories:** Factor in outdoor and interior humidity/dewpoint and add an optional deduped notification channel so Butler can proactively advise opening/closing windows or skylights for free passive cooling via ephemeral watches.
+- **Home Assistant Assist / Voice Integration:** Expose safe household comfort, plan Q&A, and conversational briefing tools under Home Assistant's Assist LLM API.
+- **Indexed Bulky Playbooks, House Digest & Paginated Journal Lookup:** Replace deterministic playbook weather-gate pre-filtering with a lightweight index + `get_playbook` tool for rare multi-step playbooks, add a requestable House Digest for deep Call Butler conversations, and allow paginated lookback into older journal pages on demand.
 - **Proximity & Appointment Travel-Time Buffers:** Anticipate arrivals via `person.*` / proximity zones and pad off-site external calendar events with travel-time buffers.
-- **Cooling-Season Comfort & Passive-Cooling Advisories:** Factor in interior humidity/dewpoint and suggest free overnight cooling (*"Tonight is a great night to air out the house"*).
 - **Smart Recovery & Weather-Scaled Setbacks:** Combine modeled recovery rates with empirically calibrated space recovery rules to time pre-conditioning and scale unoccupied setbacks with weather severity.

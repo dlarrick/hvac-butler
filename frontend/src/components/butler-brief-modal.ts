@@ -4,6 +4,7 @@ import type {
   BriefCommitResponse,
   BriefingMessage,
   BriefTurnResponse,
+  DueAdvisorCheckin,
   HomeAssistant,
   PendingCalendarQuestion
 } from '../types';
@@ -36,11 +37,13 @@ function formatQuestionWhen(q: PendingCalendarQuestion): string {
 export class ButlerBriefModal extends LitElement {
   @property({ attribute: false }) hass?: HomeAssistant;
   @property({ attribute: false }) pendingQuestions: PendingCalendarQuestion[] = [];
+  @property({ attribute: false }) dueAdvisorCheckins: DueAdvisorCheckin[] = [];
   @property({ type: String }) initialFocus: 'general' | 'questions' = 'general';
 
   @state() private _messages: BriefingMessage[] = [];
   @state() private _pendingActions: Record<string, unknown>[] = [];
   @state() private _pendingNoteActions: Record<string, unknown>[] = [];
+  @state() private _pendingAlmanacActions: Record<string, unknown>[] = [];
   @state() private _pendingQuestionResolutions: Record<string, unknown>[] = [];
   @state() private _draft = '';
   @state() private _sending = false;
@@ -333,10 +336,20 @@ export class ButlerBriefModal extends LitElement {
           `${lines.join('\n')}\n\n` +
           `Tell me how you'd like me to handle them (or which ones to ignore).`;
       } else {
+        const nudges: string[] = [];
+        if (qCount > 0) {
+          nudges.push(
+            `${qCount} upcoming calendar event${qCount === 1 ? '' : 's'} need${qCount === 1 ? 's' : ''} clarification`
+          );
+        }
+        if (this.dueAdvisorCheckins.length > 0) {
+          const first = this.dueAdvisorCheckins[0].summary;
+          nudges.push(
+            `you're due for "${first}" (ask me how to connect an external AI via MCP, or ask to reschedule/skip it)`
+          );
+        }
         const nudge =
-          qCount > 0
-            ? ` (Also, ${qCount} upcoming calendar event${qCount === 1 ? '' : 's'} need${qCount === 1 ? 's' : ''} clarification whenever you're ready.)`
-            : '';
+          nudges.length > 0 ? ` (By the way: ${nudges.join('; ')}.)` : '';
         opening =
           `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, ` +
           `or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.${nudge}`;
@@ -422,7 +435,8 @@ export class ButlerBriefModal extends LitElement {
       const resp = await this.hass.callWS<BriefTurnResponse>({
         type: 'hvac_butler/brief',
         messages: nextMessages,
-        session_id: this._sessionId
+        session_id: this._sessionId,
+        mode: this.initialFocus
       });
       if (seq !== this._sendSeq) {
         // User pressed Escape to cancel this in-flight turn
@@ -432,17 +446,35 @@ export class ButlerBriefModal extends LitElement {
         ...nextMessages,
         { role: 'assistant', content: resp.reply || 'Noted.' }
       ];
-      if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
-        this._pendingActions = resp.calendar_actions;
-      }
-      if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
-        this._pendingNoteActions = resp.note_actions;
-      }
-      if (
-        Array.isArray(resp.question_resolutions) &&
-        resp.question_resolutions.length > 0
-      ) {
-        this._pendingQuestionResolutions = resp.question_resolutions;
+      if (resp.ready_to_commit) {
+        this._pendingActions = Array.isArray(resp.calendar_actions)
+          ? resp.calendar_actions
+          : [];
+        this._pendingNoteActions = Array.isArray(resp.note_actions)
+          ? resp.note_actions
+          : [];
+        this._pendingAlmanacActions = Array.isArray(resp.almanac_actions)
+          ? resp.almanac_actions
+          : [];
+        this._pendingQuestionResolutions = Array.isArray(resp.question_resolutions)
+          ? resp.question_resolutions
+          : [];
+      } else {
+        if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
+          this._pendingActions = resp.calendar_actions;
+        }
+        if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
+          this._pendingNoteActions = resp.note_actions;
+        }
+        if (Array.isArray(resp.almanac_actions) && resp.almanac_actions.length > 0) {
+          this._pendingAlmanacActions = resp.almanac_actions;
+        }
+        if (
+          Array.isArray(resp.question_resolutions) &&
+          resp.question_resolutions.length > 0
+        ) {
+          this._pendingQuestionResolutions = resp.question_resolutions;
+        }
       }
       this._scrollToBottom();
     } catch (err) {
@@ -480,10 +512,12 @@ export class ButlerBriefModal extends LitElement {
     if (pendingText) {
       this._pendingActions = [];
       this._pendingNoteActions = [];
+      this._pendingAlmanacActions = [];
       this._pendingQuestionResolutions = [];
     }
     const actionsToSend = this._pendingActions;
     const noteActionsToSend = this._pendingNoteActions;
+    const almanacActionsToSend = this._pendingAlmanacActions;
     const resolutionsToSend = this._pendingQuestionResolutions;
 
     this._messages = finalMessages;
@@ -497,8 +531,10 @@ export class ButlerBriefModal extends LitElement {
         messages: finalMessages,
         calendar_actions: actionsToSend,
         note_actions: noteActionsToSend,
+        almanac_actions: almanacActionsToSend,
         question_resolutions: resolutionsToSend,
-        session_id: this._sessionId
+        session_id: this._sessionId,
+        mode: this.initialFocus
       });
       this.dispatchEvent(
         new CustomEvent('brief-committed', {

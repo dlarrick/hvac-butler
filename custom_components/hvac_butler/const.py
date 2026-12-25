@@ -38,6 +38,7 @@ CONF_WEATHER_FALLBACK_ENTITIES = "weather_fallback_entities"
 CONF_ALARM_ENTITY = "alarm_entity"
 CONF_CALENDARS = "calendars"
 CONF_SPACES = "spaces"
+CONF_ADVISOR_BASE_URL = "advisor_base_url"
 
 # Config keys — Guardrails
 CONF_MIN_HEAT_TEMP = "min_heat_temp"
@@ -105,6 +106,83 @@ class CrudAction(StrEnum):
     ADD = "add"
     UPDATE = "update"
     DELETE = "delete"
+
+
+class AlmanacAction(StrEnum):
+    """Canonical entry-level action verbs for the co-managed House Almanac."""
+
+    UPSERT = "upsert"
+    DELETE = "delete"
+
+
+class AlmanacActor(StrEnum):
+    """Attribution tags for who last updated a House Almanac entry."""
+
+    MCP = "mcp"
+    CALL_BUTLER = "call_butler"
+    SYSTEM = "system"
+
+
+class EventKind(StrEnum):
+    """Classifier for Butler calendar entries."""
+
+    HVAC = "hvac"
+    ADVISOR_CHECKIN = "advisor_checkin"
+
+
+class BriefingMode(StrEnum):
+    """Entry mode for Call Butler conversations (controls initial prompt weight)."""
+
+    GENERAL = "general"
+    QUESTIONS = "questions"
+
+
+class AdvisorGuideSource(StrEnum):
+    """Origin of a loaded Advisor guide or index."""
+
+    REMOTE = "remote"
+    CACHED = "cached"
+    BUNDLED = "bundled"
+
+
+class ScheduleOrigin(StrEnum):
+    """Backing storage origin of a Home Assistant schedule.* entity."""
+
+    STORAGE = "storage"
+    YAML = "yaml"
+    UNKNOWN = "unknown"
+
+
+class PresenceHistoryRole(StrEnum):
+    """Role labels for entities exposed via scoped presence state history."""
+
+    PRESENCE_SENSOR = "presence_sensor"
+    ALARM = "alarm"
+    CLIMATE = "climate"
+
+
+class ScheduleRole(StrEnum):
+    """Role labels for native schedule.* bindings on configured spaces."""
+
+    OCCUPIED = "occupied"
+    UNOCCUPIED = "unoccupied"
+    BUTLER = "butler"
+
+
+class TelemetryContext(StrEnum):
+    """Canonical top-level context labels for rolling prompt/tool telemetry."""
+
+    NIGHTLY = "nightly"
+    CALENDAR_TRIAGE = "calendar_triage"
+    UNKNOWN = "unknown"
+
+
+# Canonical read-only lookup tool names (shared by butler_llm_api & telemetry)
+TOOL_GET_ALMANAC_ENTRIES = "get_almanac_entries"
+TOOL_GET_SETUP_HELP = "get_setup_help"
+TOOL_SEARCH = "search__search"
+TOOL_RENDER_TEMPLATE = "homeassistant__render_template"
+TOOL_GET_HISTORY = "history__get_history"
 
 
 class TriageDecision(StrEnum):
@@ -397,6 +475,13 @@ EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES = 5
 EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS = 7
 EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS = 15
 EXTERNAL_CALENDAR_URGENT_HOURS = 48
+
+# Tier-4 External AI + HA MCP Advisor & Calendar Check-In defaults
+DEFAULT_ADVISOR_BASE_URL = "https://dlarrick.github.io/hvac-profiles/advisor/v1/"
+ADVISOR_CHECKIN_NOTIFICATION_ID = f"{DOMAIN}_advisor_checkin"
+INITIAL_CHECKIN_DELAY_DAYS = 3
+TELEMETRY_RETENTION_DAYS = 90
+TELEMETRY_RECENT_WINDOW_DAYS = 30
 
 # Days of week in HA schedule order (Monday = 0 .. Sunday = 6)
 DAYS_OF_WEEK: tuple[str, ...] = (

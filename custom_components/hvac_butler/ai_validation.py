@@ -13,11 +13,13 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from .almanac_store import normalize_almanac_slug
 from .const import (
     DAYS_OF_WEEK,
     HA_WEATHER_CONDITIONS,
     TEMP_DRIFT_INDOOR_F,
     TEMP_DRIFT_OUTDOOR_F,
+    AlmanacAction,
     CrudAction,
     ExternalEventState,
     NotebookScope,
@@ -226,6 +228,29 @@ def validate_briefing_emission(
             errors.append(
                 f"question_resolutions[{idx}].resolution {r_val!r} must be one of {sorted(valid_resolutions)}"
             )
+
+    valid_almanac_actions = {a.value for a in AlmanacAction}
+    for idx, act in enumerate(parsed.get("almanac_actions") or []):
+        if not isinstance(act, dict):
+            continue
+        verb = str(act.get("action") or "").strip().lower()
+        if verb not in valid_almanac_actions:
+            errors.append(
+                f"almanac_actions[{idx}].action {verb!r} must be one of {sorted(valid_almanac_actions)}"
+            )
+            continue
+        slug = act.get("slug")
+        if normalize_almanac_slug(slug) is None:
+            errors.append(
+                f"almanac_actions[{idx}].slug {slug!r} must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"
+            )
+        if verb == AlmanacAction.UPSERT.value:
+            if not str(act.get("title") or "").strip():
+                errors.append(f"almanac_actions[{idx}].title is required for 'upsert'")
+            if not str(act.get("content") or "").strip():
+                errors.append(
+                    f"almanac_actions[{idx}].content is required for 'upsert'"
+                )
 
     return errors
 

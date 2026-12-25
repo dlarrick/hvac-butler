@@ -168,6 +168,17 @@ export interface PendingCalendarQuestion {
   location?: string;
 }
 
+export interface DueAdvisorCheckin {
+  uid: string;
+  summary: string;
+  description?: string;
+  start: string;
+  end: string;
+  all_day: boolean;
+  advisor_topic?: string | null;
+  notified_at?: string | null;
+}
+
 export interface JournalResponse {
   status: string;
   last_nightly_run: string | null;
@@ -177,6 +188,7 @@ export interface JournalResponse {
   entries: JournalEntry[];
   latest_plan?: JournalEntry | null;
   pending_questions?: PendingCalendarQuestion[];
+  due_advisor_checkins?: DueAdvisorCheckin[];
 }
 
 export interface HvacButlerCardConfig {
@@ -198,6 +210,7 @@ export interface BriefTurnResponse {
   ready_to_commit: boolean;
   calendar_actions: Record<string, unknown>[];
   note_actions?: Record<string, unknown>[];
+  almanac_actions?: Record<string, unknown>[];
   question_resolutions?: Record<string, unknown>[];
 }
 
@@ -208,6 +221,11 @@ export interface BriefCommitResponse {
     deleted: number;
   };
   notes_committed?: {
+    added: number;
+    updated: number;
+    deleted: number;
+  };
+  almanac_committed?: {
     added: number;
     updated: number;
     deleted: number;

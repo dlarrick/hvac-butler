@@ -1914,10 +1914,12 @@ let ButlerBriefModal = class extends i {
   constructor() {
     super(...arguments);
     this.pendingQuestions = [];
+    this.dueAdvisorCheckins = [];
     this.initialFocus = "general";
     this._messages = [];
     this._pendingActions = [];
     this._pendingNoteActions = [];
+    this._pendingAlmanacActions = [];
     this._pendingQuestionResolutions = [];
     this._draft = "";
     this._sending = false;
@@ -1969,7 +1971,19 @@ ${lines.join("\n")}
 
 Tell me how you'd like me to handle them (or which ones to ignore).`;
       } else {
-        const nudge = qCount > 0 ? ` (Also, ${qCount} upcoming calendar event${qCount === 1 ? "" : "s"} need${qCount === 1 ? "s" : ""} clarification whenever you're ready.)` : "";
+        const nudges = [];
+        if (qCount > 0) {
+          nudges.push(
+            `${qCount} upcoming calendar event${qCount === 1 ? "" : "s"} need${qCount === 1 ? "s" : ""} clarification`
+          );
+        }
+        if (this.dueAdvisorCheckins.length > 0) {
+          const first = this.dueAdvisorCheckins[0].summary;
+          nudges.push(
+            `you're due for "${first}" (ask me how to connect an external AI via MCP, or ask to reschedule/skip it)`
+          );
+        }
+        const nudge = nudges.length > 0 ? ` (By the way: ${nudges.join("; ")}.)` : "";
         opening = `${greeting}! How can I help? Tell me about upcoming plans, schedule changes, or preferences for the house and your spaces. I'll ask any quick questions I need before making a note of it.${nudge}`;
       }
       this._messages = [{ role: "assistant", content: opening }];
@@ -2018,7 +2032,8 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
       const resp = await this.hass.callWS({
         type: "hvac_butler/brief",
         messages: nextMessages,
-        session_id: this._sessionId
+        session_id: this._sessionId,
+        mode: this.initialFocus
       });
       if (seq !== this._sendSeq) {
         return;
@@ -2027,14 +2042,24 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         ...nextMessages,
         { role: "assistant", content: resp.reply || "Noted." }
       ];
-      if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
-        this._pendingActions = resp.calendar_actions;
-      }
-      if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
-        this._pendingNoteActions = resp.note_actions;
-      }
-      if (Array.isArray(resp.question_resolutions) && resp.question_resolutions.length > 0) {
-        this._pendingQuestionResolutions = resp.question_resolutions;
+      if (resp.ready_to_commit) {
+        this._pendingActions = Array.isArray(resp.calendar_actions) ? resp.calendar_actions : [];
+        this._pendingNoteActions = Array.isArray(resp.note_actions) ? resp.note_actions : [];
+        this._pendingAlmanacActions = Array.isArray(resp.almanac_actions) ? resp.almanac_actions : [];
+        this._pendingQuestionResolutions = Array.isArray(resp.question_resolutions) ? resp.question_resolutions : [];
+      } else {
+        if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
+          this._pendingActions = resp.calendar_actions;
+        }
+        if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
+          this._pendingNoteActions = resp.note_actions;
+        }
+        if (Array.isArray(resp.almanac_actions) && resp.almanac_actions.length > 0) {
+          this._pendingAlmanacActions = resp.almanac_actions;
+        }
+        if (Array.isArray(resp.question_resolutions) && resp.question_resolutions.length > 0) {
+          this._pendingQuestionResolutions = resp.question_resolutions;
+        }
       }
       this._scrollToBottom();
     } catch (err) {
@@ -2061,10 +2086,12 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
     if (pendingText) {
       this._pendingActions = [];
       this._pendingNoteActions = [];
+      this._pendingAlmanacActions = [];
       this._pendingQuestionResolutions = [];
     }
     const actionsToSend = this._pendingActions;
     const noteActionsToSend = this._pendingNoteActions;
+    const almanacActionsToSend = this._pendingAlmanacActions;
     const resolutionsToSend = this._pendingQuestionResolutions;
     this._messages = finalMessages;
     this._draft = "";
@@ -2076,8 +2103,10 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         messages: finalMessages,
         calendar_actions: actionsToSend,
         note_actions: noteActionsToSend,
+        almanac_actions: almanacActionsToSend,
         question_resolutions: resolutionsToSend,
-        session_id: this._sessionId
+        session_id: this._sessionId,
+        mode: this.initialFocus
       });
       this.dispatchEvent(
         new CustomEvent("brief-committed", {
@@ -2450,6 +2479,9 @@ __decorateClass$1([
   n2({ attribute: false })
 ], ButlerBriefModal.prototype, "pendingQuestions", 2);
 __decorateClass$1([
+  n2({ attribute: false })
+], ButlerBriefModal.prototype, "dueAdvisorCheckins", 2);
+__decorateClass$1([
   n2({ type: String })
 ], ButlerBriefModal.prototype, "initialFocus", 2);
 __decorateClass$1([
@@ -2461,6 +2493,9 @@ __decorateClass$1([
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingNoteActions", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_pendingAlmanacActions", 2);
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingQuestionResolutions", 2);
@@ -2504,6 +2539,7 @@ let HvacButlerCard = class extends i {
     this._showBriefModal = false;
     this._briefInitialFocus = "general";
     this._pendingQuestions = [];
+    this._dueAdvisorCheckins = [];
     this._loading = true;
     this._reconnecting = false;
     this._runningPlan = false;
@@ -2688,6 +2724,7 @@ let HvacButlerCard = class extends i {
       this._entries = resp.entries || [];
       this._latestPlan = resp.latest_plan ?? null;
       this._pendingQuestions = resp.pending_questions || [];
+      this._dueAdvisorCheckins = resp.due_advisor_checkins || [];
       this._error = null;
       this._runningPlan = this._status === "planning" || this._status === "revising";
       if (!this._unsubUpdatedEvent) {
@@ -2944,6 +2981,7 @@ let HvacButlerCard = class extends i {
             <butler-brief-modal
               .hass=${this.hass}
               .pendingQuestions=${this._pendingQuestions}
+              .dueAdvisorCheckins=${this._dueAdvisorCheckins}
               .initialFocus=${this._briefInitialFocus}
               @close-brief=${() => {
       this._showBriefModal = false;
@@ -3244,6 +3282,9 @@ __decorateClass([
 __decorateClass([
   r()
 ], HvacButlerCard.prototype, "_pendingQuestions", 2);
+__decorateClass([
+  r()
+], HvacButlerCard.prototype, "_dueAdvisorCheckins", 2);
 __decorateClass([
   r()
 ], HvacButlerCard.prototype, "_loading", 2);

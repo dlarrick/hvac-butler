@@ -18,8 +18,10 @@ from homeassistant.util import dt as dt_util
 from .const import (
     DAYS_OF_WEEK,
     DOMAIN,
+    INITIAL_CHECKIN_DELAY_DAYS,
     CalendarBoundaryPhase,
     CrudAction,
+    EventKind,
     PersonPresenceStatus,
 )
 
@@ -30,6 +32,7 @@ CALENDAR_STORAGE_VERSION = 1
 CALENDAR_STORAGE_KEY = f"{DOMAIN}.calendar_notes"
 CALENDAR_RETENTION_DAYS = 7
 _VALID_PERSON_STATUSES = frozenset(s.value for s in PersonPresenceStatus)
+_VALID_EVENT_KINDS = frozenset(k.value for k in EventKind)
 
 
 def _localize_rrule_until(rrule_str: str) -> str:
@@ -136,9 +139,12 @@ class ButlerCalendarEvent:
     source_event_key: str | None = None
     source_summary: str | None = None
     source_uid: str | None = None
+    kind: str = EventKind.HVAC.value
+    advisor_topic: str | None = None
+    notified_at: str | None = None
 
     def __post_init__(self) -> None:
-        """Coerce legacy list/dict spaces and validate people map."""
+        """Coerce legacy list/dict spaces, validate people map, and normalize event kind."""
         if not isinstance(self.spaces, dict) or any(
             not isinstance(k, str)
             or not k.strip()
@@ -151,6 +157,13 @@ class ButlerCalendarEvent:
             self.people = {}
         elif self.people:
             self.people = normalize_event_people(self.people)
+        raw_kind = str(self.kind or EventKind.HVAC.value).strip().lower()
+        self.kind = raw_kind if raw_kind in _VALID_EVENT_KINDS else EventKind.HVAC.value
+
+    @property
+    def is_advisor_checkin(self) -> bool:
+        """Return True when this event is an Advisor review reminder (ignored by HVAC planners)."""
+        return self.kind == EventKind.ADVISOR_CHECKIN.value
 
     def affected_space_ids(self) -> list[str] | None:
         """Return sorted affected space IDs, or None when the event applies whole-house."""
@@ -280,6 +293,9 @@ class ButlerCalendarEvent:
                         source_event_key=self.source_event_key,
                         source_summary=self.source_summary,
                         source_uid=self.source_uid,
+                        kind=self.kind,
+                        advisor_topic=self.advisor_topic,
+                        notified_at=self.notified_at,
                     )
                 )
         return occurrences
@@ -326,6 +342,12 @@ class ButlerCalendarEvent:
 
         desc = self.description
         meta_parts: list[str] = []
+        if self.is_advisor_checkin:
+            meta_parts.append(
+                f"Advisor Check-In: {self.advisor_topic}"
+                if self.advisor_topic
+                else "Advisor Check-In"
+            )
         if self.playbook:
             meta_parts.append(f"Playbook: {self.playbook}")
         if self.people:
@@ -368,7 +390,26 @@ class ButlerCalendarEvent:
             data["rrule"] = self.rrule
         if self.playbook:
             data["playbook"] = self.playbook
+        if self.is_advisor_checkin:
+            data["kind"] = self.kind
+            if self.advisor_topic:
+                data["advisor_topic"] = self.advisor_topic
+            if self.notified_at:
+                data["notified_at"] = self.notified_at
         return data
+
+    def to_checkin_dict(self) -> dict[str, Any]:
+        """Serialize compactly for Call Butler due check-ins and MCP snapshots."""
+        return {
+            "uid": self.uid,
+            "summary": self.summary,
+            "description": self.description,
+            "start": self.start,
+            "end": self.end,
+            "all_day": self.all_day,
+            "advisor_topic": self.advisor_topic,
+            "notified_at": self.notified_at,
+        }
 
     def to_planner_dict(self) -> dict[str, Any]:
         """Serialize with explicit day/start/end time bounds for Nightly & Intraday planners."""
@@ -499,12 +540,18 @@ class ButlerCalendarStore:
             hass, CALENDAR_STORAGE_VERSION, CALENDAR_STORAGE_KEY
         )
         self._events: list[ButlerCalendarEvent] = []
+        self._initial_checkin_seeded: bool = False
         self._loaded = False
 
     @property
     def events(self) -> list[ButlerCalendarEvent]:
         """Return all stored events sorted by start time."""
         return list(self._events)
+
+    @property
+    def initial_checkin_seeded(self) -> bool:
+        """Return True if the one-shot post-install Advisor check-in has been seeded."""
+        return self._initial_checkin_seeded
 
     async def async_load(self) -> None:
         """Load persisted calendar events and prune stale entries."""
@@ -517,6 +564,10 @@ class ButlerCalendarStore:
             data = None
 
         loaded: list[ButlerCalendarEvent] = []
+        if isinstance(data, dict):
+            self._initial_checkin_seeded = bool(
+                data.get("initial_checkin_seeded", False)
+            )
         if isinstance(data, dict) and isinstance(data.get("events"), list):
             for raw in data["events"]:
                 if not isinstance(raw, dict):
@@ -567,6 +618,17 @@ class ButlerCalendarStore:
                                 if raw.get("source_uid")
                                 else None
                             ),
+                            kind=str(raw.get("kind") or EventKind.HVAC.value),
+                            advisor_topic=(
+                                str(raw["advisor_topic"]).strip()
+                                if raw.get("advisor_topic")
+                                else None
+                            ),
+                            notified_at=(
+                                str(raw["notified_at"]).strip()
+                                if raw.get("notified_at")
+                                else None
+                            ),
                         )
                     )
                 except (KeyError, ValueError, TypeError):
@@ -581,7 +643,8 @@ class ButlerCalendarStore:
         kept: list[ButlerCalendarEvent] = []
         for ev in self._events:
             try:
-                if ev.has_occurrence_at_or_after(cutoff_utc):
+                # Advisor check-ins stay until explicitly completed or deleted by user/Tier 4
+                if ev.is_advisor_checkin or ev.has_occurrence_at_or_after(cutoff_utc):
                     kept.append(ev)
             except ValueError:
                 continue
@@ -591,17 +654,30 @@ class ButlerCalendarStore:
     async def _async_save(self) -> None:
         try:
             await self._store.async_save(
-                {"events": [asdict(ev) for ev in self._events]}
+                {
+                    "events": [asdict(ev) for ev in self._events],
+                    "initial_checkin_seeded": self._initial_checkin_seeded,
+                }
             )
         except Exception as err:  # pragma: no cover - defensive storage guard
             _LOGGER.warning("Failed to save HVAC Butler calendar notes: %s", err)
 
     def get_events_in_range(
-        self, start_dt: datetime, end_dt: datetime
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+        *,
+        include_advisor_checkins: bool = False,
     ) -> list[ButlerCalendarEvent]:
-        """Return concrete event occurrences overlapping [start_dt, end_dt)."""
+        """Return concrete event occurrences overlapping [start_dt, end_dt).
+
+        Advisor check-ins are excluded by default so Nightly/Intraday planners
+        and HVAC boundary timers never spend tokens or wake on them.
+        """
         result: list[ButlerCalendarEvent] = []
         for ev in self._events:
+            if ev.is_advisor_checkin and not include_advisor_checkins:
+                continue
             try:
                 result.extend(ev.expand_occurrences(start_dt, end_dt))
             except ValueError:
@@ -610,13 +686,19 @@ class ButlerCalendarStore:
         return result
 
     def get_upcoming_events(
-        self, now: datetime, days: int = 30
+        self,
+        now: datetime,
+        days: int = 30,
+        *,
+        include_advisor_checkins: bool = False,
     ) -> list[ButlerCalendarEvent]:
         """Return master events (1 per recurring series) active or upcoming within `days`."""
         now_utc = dt_util.as_utc(now)
         window_end = now_utc + timedelta(days=days)
         result: list[ButlerCalendarEvent] = []
         for ev in self._events:
+            if ev.is_advisor_checkin and not include_advisor_checkins:
+                continue
             try:
                 if ev.expand_occurrences(now_utc, window_end):
                     result.append(ev)
@@ -624,10 +706,19 @@ class ButlerCalendarStore:
                 continue
         return result
 
-    def get_current_or_next_event(self, now: datetime) -> ButlerCalendarEvent | None:
+    def get_current_or_next_event(
+        self,
+        now: datetime,
+        *,
+        include_advisor_checkins: bool = False,
+    ) -> ButlerCalendarEvent | None:
         """Return the currently active occurrence, or the soonest upcoming occurrence."""
         now_utc = dt_util.as_utc(now)
-        upcoming = self.get_events_in_range(now_utc, now_utc + timedelta(days=366))
+        upcoming = self.get_events_in_range(
+            now_utc,
+            now_utc + timedelta(days=366),
+            include_advisor_checkins=include_advisor_checkins,
+        )
         if not upcoming:
             return None
         # Prefer an active event over a future one (UTC comparison)
@@ -635,6 +726,158 @@ class ButlerCalendarStore:
         if active:
             return active[0]
         return upcoming[0]
+
+    def get_advisor_checkins(self) -> list[ButlerCalendarEvent]:
+        """Return all persisted Advisor check-in reminder events sorted by start."""
+        return [ev for ev in self._events if ev.is_advisor_checkin]
+
+    def get_due_advisor_checkins(
+        self, now: datetime | None = None
+    ) -> list[ButlerCalendarEvent]:
+        """Return Advisor check-in events whose scheduled start time has arrived."""
+        now_utc = dt_util.as_utc(now or datetime.now(UTC))
+        due: list[ButlerCalendarEvent] = []
+        for ev in self._events:
+            if not ev.is_advisor_checkin:
+                continue
+            try:
+                if dt_util.as_utc(ev.start_dt()) <= now_utc:
+                    due.append(ev)
+            except ValueError:
+                continue
+        return due
+
+    async def async_seed_initial_checkin_if_needed(
+        self,
+        *,
+        now: datetime | None = None,
+        has_fusion: bool = False,
+        almanac_empty: bool = True,
+    ) -> ButlerCalendarEvent | None:
+        """Seed one post-install Advisor check-in event (+3d) on fresh install.
+
+        Never re-seeds once seeded (even if the user deletes the calendar entry).
+        """
+        if not self._loaded:
+            await self.async_load()
+        if self._initial_checkin_seeded:
+            return None
+
+        if not almanac_empty or self.get_advisor_checkins():
+            self._initial_checkin_seeded = True
+            await self._async_save()
+            return None
+
+        now_local = dt_util.as_local(now) if now is not None else dt_util.now()
+        target_date = (now_local + timedelta(days=INITIAL_CHECKIN_DELAY_DAYS)).date()
+        end_date = target_date + timedelta(days=1)
+        fusion_note = (
+            " (and review HVAC Fusion equipment profiles & sensor curation)"
+            if has_fusion
+            else ""
+        )
+        ev = ButlerCalendarEvent(
+            uid=f"adv_{uuid.uuid4().hex[:12]}",
+            summary="HVAC Advisor: Initial House Tour & Setup",
+            description=(
+                "Connect an external AI via Home Assistant MCP and ask for an "
+                f"HVAC Butler House Tour{fusion_note} to populate your House Almanac "
+                "and baseline notebook. Delete this calendar entry to dismiss."
+            ),
+            start=target_date.isoformat(),
+            end=end_date.isoformat(),
+            all_day=True,
+            created_at=now_local.isoformat(),
+            updated_at=now_local.isoformat(),
+            kind=EventKind.ADVISOR_CHECKIN.value,
+            advisor_topic="butler_house_tour",
+        )
+        self._events.append(ev)
+        self._initial_checkin_seeded = True
+        self._prune_and_sort(now_local)
+        await self._async_save()
+        return ev
+
+    async def async_upsert_advisor_checkin(
+        self,
+        *,
+        summary: str,
+        start: str,
+        description: str = "",
+        end: str | None = None,
+        all_day: bool = True,
+        advisor_topic: str | None = None,
+        uid: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[ButlerCalendarEvent, bool]:
+        """Create or update a calendar-backed Advisor check-in reminder."""
+        if not self._loaded:
+            await self.async_load()
+        clean_summary = str(summary or "").strip()
+        if not clean_summary:
+            raise ValueError("'summary' must be a non-empty string.")
+        norm_start, norm_end, norm_all_day = _normalize_event_times(start, end, all_day)
+        now_local = dt_util.as_local(now) if now is not None else dt_util.now()
+        clean_desc = str(description or "").strip()
+        clean_topic = (
+            str(advisor_topic).strip()
+            if isinstance(advisor_topic, str) and advisor_topic.strip()
+            else None
+        )
+
+        target = self.get_event(uid) if uid else None
+        if uid and (target is None or not target.is_advisor_checkin):
+            raise ValueError(f"Unknown advisor check-in uid {uid!r}.")
+        if target is not None and target.is_advisor_checkin:
+            old_start = target.start
+            target.summary = clean_summary
+            target.description = clean_desc
+            target.start = norm_start
+            target.end = norm_end
+            target.all_day = norm_all_day
+            if advisor_topic is not None:
+                target.advisor_topic = clean_topic
+            if norm_start != old_start and dt_util.as_utc(
+                target.start_dt()
+            ) > dt_util.as_utc(now_local):
+                target.notified_at = None
+            target.updated_at = now_local.isoformat()
+            self._prune_and_sort(now_local)
+            await self._async_save()
+            return target, False
+
+        ev = ButlerCalendarEvent(
+            uid=f"adv_{uuid.uuid4().hex[:12]}",
+            summary=clean_summary,
+            description=clean_desc,
+            start=norm_start,
+            end=norm_end,
+            all_day=norm_all_day,
+            created_at=now_local.isoformat(),
+            updated_at=now_local.isoformat(),
+            kind=EventKind.ADVISOR_CHECKIN.value,
+            advisor_topic=clean_topic,
+        )
+        self._events.append(ev)
+        self._initial_checkin_seeded = True
+        self._prune_and_sort(now_local)
+        await self._async_save()
+        return ev, True
+
+    async def async_mark_checkins_notified(
+        self, uids: list[str], *, now_utc: datetime | None = None
+    ) -> bool:
+        """Stamp `notified_at` on due Advisor check-ins so notifications never re-fire."""
+        ts = (now_utc or datetime.now(UTC)).astimezone(UTC).isoformat()
+        target_set = set(uids)
+        changed = False
+        for ev in self._events:
+            if ev.uid in target_set and ev.is_advisor_checkin and not ev.notified_at:
+                ev.notified_at = ts
+                changed = True
+        if changed:
+            await self._async_save()
+        return changed
 
     def get_future_boundaries(
         self, now: datetime, *, horizon_days: int = 366
@@ -907,8 +1150,10 @@ class ButlerCalendarStore:
                         "Skipping calendar update for unknown uid %r (%s)", uid, summary
                     )
                     continue
+                old_start = existing.start
                 existing.summary = summary
-                existing.description = description
+                if "description" in raw:
+                    existing.description = description
                 existing.start = start_iso
                 existing.end = end_iso
                 existing.all_day = all_day
@@ -918,6 +1163,12 @@ class ButlerCalendarStore:
                     existing.people = people
                 existing.rrule = rrule
                 existing.playbook = playbook
+                if (
+                    existing.is_advisor_checkin
+                    and start_iso != old_start
+                    and dt_util.as_utc(existing.start_dt()) > dt_util.as_utc(now_dt)
+                ):
+                    existing.notified_at = None
                 existing.updated_at = now_dt.isoformat()
                 counts["updated"] += 1
                 affected.append(existing)

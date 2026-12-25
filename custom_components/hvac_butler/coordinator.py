@@ -35,6 +35,7 @@ from .ai_validation import (
     validate_spaces_watches,
     validate_triage_emission,
 )
+from .almanac_store import HouseAlmanacStore
 from .briefing_service import (
     async_brief_butler as _brief_butler_impl,
 )
@@ -59,6 +60,7 @@ from .briefing_service import (
 from .butler_llm_api import ButlerLookupAPI
 from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
+    ADVISOR_CHECKIN_NOTIFICATION_ID,
     AI_OUTAGE_ISSUE_ID,
     AI_OUTAGE_REPAIR_THRESHOLD,
     ALARM_TRIGGER_STATES,
@@ -98,6 +100,7 @@ from .const import (
     NIGHTLY_PLAN_MINUTE,
     PLAN_MAX_AGE,
     TIMER_COALESCE_WINDOW_SECONDS,
+    BriefingMode,
     ButlerStatus,
     CalendarBoundaryPhase,
     JournalKind,
@@ -121,6 +124,7 @@ from .schedule_store import (
     async_write_butler_schedule,
 )
 from .schedule_utils import ScheduleBlock
+from .telemetry import ButlerTelemetryStore
 from .watch_manager import (
     SpaceWatchConfig,
     WatchManager,
@@ -265,17 +269,28 @@ class HvacButlerCoordinator:
             call_later_fn=lambda h, delay, cb: async_call_later(h, delay, cb),
             utc_now_fn=lambda: datetime.now(UTC),
         )
-        self._lookup_api = ButlerLookupAPI(hass, include_history=False)
-        self._briefing_lookup_api = ButlerLookupAPI(hass, include_history=True)
+        self.journal = HvacButlerJournal(hass)
+        self.calendar_store = ButlerCalendarStore(hass)
+        self.notebook_store = ButlerNotebookStore(hass)
+        self.almanac_store = HouseAlmanacStore(hass)
+        self.external_calendars = ExternalCalendarStore(hass)
+        self.telemetry = ButlerTelemetryStore(hass)
+        self._lookup_api = ButlerLookupAPI(
+            hass,
+            include_history=False,
+            on_tool_call=self.telemetry.record_tool_call,
+        )
+        self._briefing_lookup_api = ButlerLookupAPI(
+            hass,
+            include_history=True,
+            almanac_store=self.almanac_store,
+            on_tool_call=self.telemetry.record_tool_call,
+        )
         self.watch_manager = WatchManager(
             hass,
             self._handle_watch_wake,
             get_alarm_state=self._get_current_alarm_state,
         )
-        self.journal = HvacButlerJournal(hass)
-        self.calendar_store = ButlerCalendarStore(hass)
-        self.notebook_store = ButlerNotebookStore(hass)
-        self.external_calendars = ExternalCalendarStore(hass)
         self._calendar_scan_lock = asyncio.Lock()
         self._startup_scan_cancel: Callable[[], None] | None = None
 
@@ -810,6 +825,7 @@ class HvacButlerCoordinator:
         finalize: bool = False,
         user_name: str | None = None,
         session_id: str | None = None,
+        mode: BriefingMode = BriefingMode.GENERAL,
     ) -> dict[str, Any]:
         """Run one conversational briefing turn via ai_task.generate_data."""
         return await _brief_butler_impl(
@@ -818,6 +834,7 @@ class HvacButlerCoordinator:
             finalize=finalize,
             user_name=user_name,
             session_id=session_id,
+            mode=mode,
             now_local_fn=dt_util.now,
         )
 
@@ -827,19 +844,23 @@ class HvacButlerCoordinator:
         proposed_actions: list[dict[str, Any]] | None = None,
         proposed_note_actions: list[dict[str, Any]] | None = None,
         proposed_question_resolutions: list[dict[str, Any]] | None = None,
+        proposed_almanac_actions: list[dict[str, Any]] | None = None,
         *,
         user_name: str | None = None,
         session_id: str | None = None,
+        mode: BriefingMode = BriefingMode.GENERAL,
     ) -> dict[str, Any]:
-        """Finalize and commit calendar, standing notebook & question resolution actions."""
+        """Finalize and commit calendar, standing notebook, Almanac & question resolution actions."""
         return await _commit_briefing_impl(
             self,
             messages,
             proposed_actions,
             proposed_note_actions,
             proposed_question_resolutions,
+            proposed_almanac_actions,
             user_name=user_name,
             session_id=session_id,
+            mode=mode,
             derive_space_fn=derive_space_id_and_name,
             now_local_fn=dt_util.now,
         )
@@ -886,7 +907,18 @@ class HvacButlerCoordinator:
         await self.journal.async_load()
         await self.calendar_store.async_load()
         await self.notebook_store.async_load()
+        await self.almanac_store.async_load()
         await self.external_calendars.async_load()
+        await self.telemetry.async_load()
+        has_fusion = (
+            "hvac_fusion" in self.hass.config.components
+            or self.hass.services.has_service("hvac_fusion", "register_space_preset")
+        )
+        await self.calendar_store.async_seed_initial_checkin_if_needed(
+            has_fusion=has_fusion,
+            almanac_empty=not bool(self.almanac_store.entries),
+        )
+        await self.async_sync_advisor_checkin_notification()
         self.reschedule_calendar_boundary()
         # 1. Ensure native schedule.<space>_butler exists for each configured space
         for space_conf in self.spaces:
@@ -916,13 +948,22 @@ class HvacButlerCoordinator:
                     )
                     self._registered_fusion_climates.append(climate_eid)
 
-        # 2. Schedule nightly macro-planner at 21:00 local time
+        # 2. Schedule nightly macro-planner at 21:00 local time and daily 09:00 advisor check-in check
         self._unsub_listeners.append(
             async_track_time_change(
                 self.hass,
                 self._handle_nightly_timer,
                 hour=NIGHTLY_PLAN_HOUR,
                 minute=NIGHTLY_PLAN_MINUTE,
+                second=0,
+            )
+        )
+        self._unsub_listeners.append(
+            async_track_time_change(
+                self.hass,
+                self._handle_advisor_checkin_timer,
+                hour=9,
+                minute=0,
                 second=0,
             )
         )
@@ -1167,6 +1208,62 @@ class HvacButlerCoordinator:
             fp = await self._async_read_space_baseline_fingerprint(space_conf)
             if fp is not None:
                 self._baseline_schedule_fingerprints[space_id] = fp
+
+    @callback
+    def _handle_advisor_checkin_timer(self, _now: datetime) -> None:
+        """Daily deterministic check for due Advisor check-in calendar reminders."""
+        self._spawn_task(self.async_sync_advisor_checkin_notification())
+
+    async def async_sync_advisor_checkin_notification(
+        self, *, now_utc: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Fire one-shot HA persistent notification for due Advisor check-ins, or dismiss if none due."""
+        due = self.calendar_store.get_due_advisor_checkins(now_utc)
+        if not due:
+            if self.hass.services.has_service("persistent_notification", "dismiss"):
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "dismiss",
+                    {"notification_id": ADVISOR_CHECKIN_NOTIFICATION_ID},
+                    blocking=False,
+                )
+            return []
+
+        unnotified = [ev for ev in due if not ev.notified_at]
+        if unnotified and self.hass.services.has_service(
+            "persistent_notification", "create"
+        ):
+            lines = [f"- **{ev.summary}**" for ev in due]
+            details = "\n".join(lines)
+            message = (
+                f"You have a scheduled HVAC Butler Advisor check-in ready:\n{details}\n\n"
+                "Connect an external AI via Home Assistant MCP to run the session "
+                "(or ask **Call Butler** how to connect). Delete the entry on "
+                "`calendar.hvac_butler_notes` to dismiss this reminder permanently."
+            )
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "notification_id": ADVISOR_CHECKIN_NOTIFICATION_ID,
+                    "title": "HVAC Butler Advisor Check-In",
+                    "message": message,
+                },
+                blocking=False,
+            )
+            await self.calendar_store.async_mark_checkins_notified(
+                [ev.uid for ev in unnotified], now_utc=now_utc
+            )
+        return [ev.to_checkin_dict() for ev in due]
+
+    def get_due_advisor_checkins_payload(
+        self, *, now_utc: datetime | None = None
+    ) -> list[dict[str, Any]]:
+        """Return compact list of currently due Advisor check-in events."""
+        return [
+            ev.to_checkin_dict()
+            for ev in self.calendar_store.get_due_advisor_checkins(now_utc)
+        ]
 
     @callback
     def _handle_baseline_schedule_poll(self, _now: datetime) -> None:
