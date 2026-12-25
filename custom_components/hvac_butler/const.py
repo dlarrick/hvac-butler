@@ -157,6 +157,7 @@ class PresenceHistoryRole(StrEnum):
     """Role labels for entities exposed via scoped presence state history."""
 
     PRESENCE_SENSOR = "presence_sensor"
+    PERSON = "person"
     ALARM = "alarm"
     CLIMATE = "climate"
 
@@ -284,6 +285,7 @@ class ForecastType(StrEnum):
 class WeatherSource(StrEnum):
     """Provenance of the currently active weather/forecast provider."""
 
+    PENDING = "pending"
     PRIMARY = "primary"
     FALLBACK = "fallback"
     UNAVAILABLE = "unavailable"
@@ -467,7 +469,7 @@ MAX_RECENT_TRANSITIONS = 12
 AI_FAILED_RETRY_LEASE = timedelta(minutes=15)
 BASELINE_SCHEDULE_POLL_INTERVAL = timedelta(minutes=5)
 TEMP_DRIFT_INDOOR_F = 2.0
-TEMP_DRIFT_OUTDOOR_F = 5.0
+TEMP_DRIFT_OUTDOOR_F = 12.0
 
 # External calendar scanning & proactive Q&A defaults
 BUTLER_CALENDAR_ENTITY_ID = "calendar.hvac_butler_notes"

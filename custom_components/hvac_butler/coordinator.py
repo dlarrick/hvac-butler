@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
+from homeassistant.components.climate import HVACMode
 from homeassistant.const import ATTR_ENTITY_ID, Platform
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
@@ -1347,6 +1348,56 @@ class HvacButlerCoordinator:
                     self._pending_baseline_fingerprints.pop(sid, None)
         return changed_spaces
 
+    @staticmethod
+    def _compute_indoor_temp_error(
+        indoor_temp: float | None,
+        blocks: list[ScheduleBlock],
+        now_utc: datetime,
+    ) -> float | None:
+        """Signed °F deviation of indoor_temp outside the active block's setpoint band."""
+        if indoor_temp is None or not blocks:
+            return None
+        local_dt = dt_util.as_local(now_utc)
+        now_min = local_dt.hour * 60 + local_dt.minute
+        active = next(
+            (b for b in blocks if b.start_min <= now_min < b.end_min),
+            None,
+        )
+        if active is None:
+            return None
+        if active.hvac_mode == HVACMode.OFF:
+            return 0.0
+        temp = float(indoor_temp)
+        if (
+            active.hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL)
+            and active.heat_to is not None
+            and temp < active.heat_to
+        ):
+            return round(temp - active.heat_to, 2)
+        if (
+            active.hvac_mode in (HVACMode.COOL, HVACMode.HEAT_COOL)
+            and active.cool_to is not None
+            and temp > active.cool_to
+        ):
+            return round(temp - active.cool_to, 2)
+        return 0.0
+
+    @staticmethod
+    def _serialize_calendar_events(
+        calendar_events: list[dict[str, Any]],
+    ) -> list[tuple[Any, ...]]:
+        return [
+            (
+                ev.get("summary"),
+                ev.get("start"),
+                ev.get("end"),
+                ev.get("spaces"),
+                ev.get("people"),
+                ev.get("playbook"),
+            )
+            for ev in calendar_events
+        ]
+
     def _build_space_fingerprint(
         self,
         *,
@@ -1359,6 +1410,7 @@ class HvacButlerCoordinator:
         outdoor_temp: float | None,
         now_utc: datetime,
         planned_tomorrow: tuple[str, list[ScheduleBlock]] | None = None,
+        planned_tomorrow_calendar: tuple[str, list[dict[str, Any]]] | None = None,
         indoor_temp_degraded: bool = False,
     ) -> dict[str, Any]:
         """Build a per-space context fingerprint for anti-spam lease checks."""
@@ -1368,26 +1420,27 @@ class HvacButlerCoordinator:
         if planned_tomorrow is not None:
             tom_day, tom_blocks = planned_tomorrow
             planned_schedules[tom_day] = self._serialize_day_blocks(tom_blocks)
+        today_cal_sig = self._serialize_calendar_events(calendar_events)
+        planned_calendars: dict[str, list[tuple[Any, ...]]] = {
+            current_day: today_cal_sig
+        }
+        if planned_tomorrow_calendar is not None:
+            cal_day, cal_events = planned_tomorrow_calendar
+            planned_calendars[cal_day] = self._serialize_calendar_events(cal_events)
         return {
             "current_day": current_day,
             "unsliced_schedule": planned_schedules[current_day],
             "planned_schedules": planned_schedules,
             "alarm": alarm_state,
-            "calendar": [
-                (
-                    ev.get("summary"),
-                    ev.get("start"),
-                    ev.get("end"),
-                    ev.get("spaces"),
-                    ev.get("people"),
-                    ev.get("playbook"),
-                )
-                for ev in calendar_events
-            ],
+            "calendar": today_cal_sig,
+            "planned_calendars": planned_calendars,
             "watched": self.watch_manager.get_watched_state_signature(
                 space_id, now_utc=now_utc
             ),
             "indoor_temp": indoor_temp,
+            "indoor_temp_error": self._compute_indoor_temp_error(
+                indoor_temp, unsliced_today_blocks, now_utc
+            ),
             "indoor_temp_degraded": bool(indoor_temp_degraded),
             "outdoor_temp": outdoor_temp,
         }
@@ -1747,6 +1800,8 @@ class HvacButlerCoordinator:
                 for ev in self.calendar_store.get_events_in_range(
                     now_local, end_of_today
                 )
+                if ev.affected_space_ids() is None
+                or s_id in (ev.affected_space_ids() or ())
             ]
             curr_fp = self._build_space_fingerprint(
                 space_id=s_id,

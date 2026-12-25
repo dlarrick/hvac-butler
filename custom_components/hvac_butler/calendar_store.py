@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import uuid
@@ -19,6 +20,7 @@ from .const import (
     DAYS_OF_WEEK,
     DOMAIN,
     INITIAL_CHECKIN_DELAY_DAYS,
+    AlmanacAction,
     CalendarBoundaryPhase,
     CrudAction,
     EventKind,
@@ -863,6 +865,132 @@ class ButlerCalendarStore:
         self._prune_and_sort(now_local)
         await self._async_save()
         return ev, True
+
+    async def async_apply_advisor_checkin_actions(
+        self,
+        actions: list[dict[str, Any]],
+        *,
+        now: datetime | None = None,
+    ) -> tuple[dict[str, int], list[dict[str, Any]]]:
+        """Atomically apply a batch of Advisor check-in `upsert`/`delete` actions.
+
+        Validates every action against a working copy before mutating `self._events`
+        or saving, raising `ValueError` on any invalid item.
+        """
+        if not self._loaded:
+            await self.async_load()
+        if not isinstance(actions, list) or not actions:
+            raise ValueError("'actions' must be a non-empty list.")
+
+        now_local = dt_util.as_local(now) if now is not None else dt_util.now()
+        working = [copy.deepcopy(ev) for ev in self._events]
+        counts = {"added": 0, "updated": 0, "deleted": 0}
+        affected: list[dict[str, Any]] = []
+        seeded = self._initial_checkin_seeded
+
+        for idx, raw in enumerate(actions):
+            if not isinstance(raw, dict):
+                raise ValueError(f"actions[{idx}] must be an object.")
+            action = str(raw.get("action") or "").strip().lower()
+            if action == CrudAction.DELETE:
+                uid = str(raw.get("uid") or "").strip()
+                if not uid:
+                    raise ValueError(
+                        f"actions[{idx}]: 'uid' is required when action is 'delete'."
+                    )
+                existing_idx = next(
+                    (
+                        i
+                        for i, ev in enumerate(working)
+                        if ev.uid == uid and ev.is_advisor_checkin
+                    ),
+                    None,
+                )
+                if existing_idx is None:
+                    raise ValueError(
+                        f"actions[{idx}]: No Advisor check-in found with uid {uid!r}."
+                    )
+                removed = working.pop(existing_idx)
+                counts["deleted"] += 1
+                affected.append({"action": "delete", **removed.to_checkin_dict()})
+                continue
+
+            if action == AlmanacAction.UPSERT:
+                summary = str(raw.get("summary") or "").strip()
+                raw_start = raw.get("start")
+                if not summary or not raw_start:
+                    raise ValueError(
+                        f"actions[{idx}]: 'summary' and 'start' are required for 'upsert'."
+                    )
+                norm_start, norm_end, norm_all_day = _normalize_event_times(
+                    str(raw_start),
+                    str(raw["end"]) if raw.get("end") else None,
+                    bool(raw.get("all_day", True)),
+                )
+                clean_desc = str(raw.get("description") or "").strip()
+                raw_topic = raw.get("advisor_topic")
+                clean_topic = (
+                    str(raw_topic).strip()
+                    if isinstance(raw_topic, str) and raw_topic.strip()
+                    else None
+                )
+                uid = str(raw.get("uid") or "").strip() or None
+                if uid is not None:
+                    target = next(
+                        (
+                            ev
+                            for ev in working
+                            if ev.uid == uid and ev.is_advisor_checkin
+                        ),
+                        None,
+                    )
+                    if target is None:
+                        raise ValueError(
+                            f"actions[{idx}]: Unknown advisor check-in uid {uid!r}."
+                        )
+                    old_start = target.start
+                    target.summary = summary
+                    target.description = clean_desc
+                    target.start = norm_start
+                    target.end = norm_end
+                    target.all_day = norm_all_day
+                    if raw_topic is not None:
+                        target.advisor_topic = clean_topic
+                    if norm_start != old_start and dt_util.as_utc(
+                        target.start_dt()
+                    ) > dt_util.as_utc(now_local):
+                        target.notified_at = None
+                    target.updated_at = now_local.isoformat()
+                    counts["updated"] += 1
+                    affected.append({"action": "update", **target.to_checkin_dict()})
+                else:
+                    ev = ButlerCalendarEvent(
+                        uid=f"adv_{uuid.uuid4().hex[:12]}",
+                        summary=summary,
+                        description=clean_desc,
+                        start=norm_start,
+                        end=norm_end,
+                        all_day=norm_all_day,
+                        created_at=now_local.isoformat(),
+                        updated_at=now_local.isoformat(),
+                        kind=EventKind.ADVISOR_CHECKIN.value,
+                        advisor_topic=clean_topic,
+                    )
+                    working.append(ev)
+                    seeded = True
+                    counts["added"] += 1
+                    affected.append({"action": "add", **ev.to_checkin_dict()})
+                continue
+
+            raise ValueError(
+                f"actions[{idx}]: Unknown advisor check-in action {action!r}."
+            )
+
+        self._events = working
+        self._initial_checkin_seeded = seeded
+        self._prune_and_sort(now_local)
+        await self._async_save()
+        return counts, affected
 
     async def async_mark_checkins_notified(
         self, uids: list[str], *, now_utc: datetime | None = None

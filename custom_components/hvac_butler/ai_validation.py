@@ -97,9 +97,20 @@ def is_fingerprint_materially_unchanged(
     if curr.get("unsliced_schedule") != expected_sched:
         return False
 
-    for key in ("alarm", "calendar", "watched"):
+    for key in ("alarm", "watched"):
         if prev.get(key) != curr.get(key):
             return False
+
+    # Compare space-filtered calendar signatures for curr_day; naturally finished events
+    # (curr_cal subset of expected_cal) already fired their end-boundary and do not need a wake.
+    prev_planned_cals = prev.get("planned_calendars")
+    if isinstance(prev_planned_cals, dict) and curr_day in prev_planned_cals:
+        expected_cal = prev_planned_cals[curr_day]
+    else:
+        expected_cal = prev.get("calendar") or []
+    curr_cal = curr.get("calendar") or []
+    if any(ev not in expected_cal for ev in curr_cal):
+        return False
 
     prev_deg = bool(prev.get("indoor_temp_degraded", False))
     curr_deg = bool(curr.get("indoor_temp_degraded", False))
@@ -107,14 +118,24 @@ def is_fingerprint_materially_unchanged(
         return False
 
     if not curr_deg:
-        prev_in, curr_in = prev.get("indoor_temp"), curr.get("indoor_temp")
-        if (prev_in is None) != (curr_in is None):
-            return False
-        if prev_in is not None and curr_in is not None:
-            if not (math.isfinite(float(prev_in)) and math.isfinite(float(curr_in))):
+        prev_err = prev.get("indoor_temp_error")
+        curr_err = curr.get("indoor_temp_error")
+        if prev_err is not None and curr_err is not None:
+            if not (math.isfinite(float(prev_err)) and math.isfinite(float(curr_err))):
                 return False
-            if abs(float(curr_in) - float(prev_in)) >= TEMP_DRIFT_INDOOR_F:
+            if abs(float(curr_err) - float(prev_err)) >= TEMP_DRIFT_INDOOR_F:
                 return False
+        else:
+            prev_in, curr_in = prev.get("indoor_temp"), curr.get("indoor_temp")
+            if (prev_in is None) != (curr_in is None):
+                return False
+            if prev_in is not None and curr_in is not None:
+                if not (
+                    math.isfinite(float(prev_in)) and math.isfinite(float(curr_in))
+                ):
+                    return False
+                if abs(float(curr_in) - float(prev_in)) >= TEMP_DRIFT_INDOOR_F:
+                    return False
 
     prev_out, curr_out = prev.get("outdoor_temp"), curr.get("outdoor_temp")
     if (prev_out is None) != (curr_out is None):

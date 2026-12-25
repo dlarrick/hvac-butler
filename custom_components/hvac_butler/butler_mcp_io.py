@@ -92,6 +92,72 @@ _GUI_ONLY_GLOBAL_KEYS: tuple[str, ...] = (
     CONF_MAX_COOL_TEMP,
     CONF_MAX_AI_DELTA_F,
 )
+_LEGACY_GLOBAL_OPTION_KEYS: tuple[str, ...] = ("house_notes",)
+_LEGACY_SPACE_OPTION_KEYS: tuple[str, ...] = ("space_notes",)
+
+
+def _strip_legacy_option_keys(opts: dict[str, Any]) -> dict[str, Any]:
+    """Remove obsolete pre-Notebook option keys (`house_notes`, `spaces[*].space_notes`)."""
+    for key in _LEGACY_GLOBAL_OPTION_KEYS:
+        opts.pop(key, None)
+    spaces = opts.get(CONF_SPACES)
+    if isinstance(spaces, list):
+        for sc in spaces:
+            if isinstance(sc, dict):
+                for s_key in _LEGACY_SPACE_OPTION_KEYS:
+                    sc.pop(s_key, None)
+    return opts
+
+
+def _format_journal_entry_for_mcp(
+    item: dict[str, Any], *, include_details: bool = False
+) -> dict[str, Any]:
+    """Format a journal entry for MCP (always strips `raw_response`; omits block diffs unless requested)."""
+    out = {k: v for k, v in item.items() if k != "raw_response"}
+    if not include_details and isinstance(out.get("spaces"), dict):
+        compact_spaces: dict[str, Any] = {}
+        for sid, sdata in out["spaces"].items():
+            if isinstance(sdata, dict):
+                compact_spaces[sid] = {
+                    sk: sv
+                    for sk, sv in sdata.items()
+                    if sk not in ("before_blocks", "after_blocks")
+                }
+            else:
+                compact_spaces[sid] = sdata
+        out["spaces"] = compact_spaces
+    return out
+
+
+def _format_briefing_for_mcp(
+    item: dict[str, Any], *, include_transcripts: bool = False
+) -> dict[str, Any]:
+    """Format a Call Butler briefing record for MCP (metadata summary unless transcripts requested)."""
+    if include_transcripts:
+        return dict(item)
+    raw_messages = item.get("messages")
+    messages = raw_messages if isinstance(raw_messages, list) else []
+    last_user: str | None = None
+    last_assistant: str | None = None
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        clipped = content if len(content) <= 240 else f"{content[:237]}..."
+        if role == "user":
+            last_user = clipped
+        elif role == "assistant":
+            last_assistant = clipped
+    out = {k: v for k, v in item.items() if k != "messages"}
+    out["message_count"] = len(messages)
+    if last_user is not None:
+        out["last_user_message"] = last_user
+    if last_assistant is not None:
+        out["last_assistant_reply"] = last_assistant
+    return out
 
 
 def get_active_config_entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -115,11 +181,15 @@ def _merged_entry_options(entry: ConfigEntry) -> dict[str, Any]:
     """Return deep copy of effective config (`entry.data` overlaid by `entry.options`)."""
     merged = copy.deepcopy(dict(entry.data))
     merged.update(copy.deepcopy(dict(entry.options)))
-    return merged
+    return _strip_legacy_option_keys(merged)
 
 
 async def async_build_butler_snapshot(
-    hass: HomeAssistant, coordinator: HvacButlerCoordinator
+    hass: HomeAssistant,
+    coordinator: HvacButlerCoordinator,
+    *,
+    include_journal_details: bool = False,
+    include_briefing_transcripts: bool = False,
 ) -> dict[str, Any]:
     """Build a single comprehensive read-only snapshot for Tier-4 MCP sessions."""
     now_local = dt_util.now()
@@ -163,8 +233,12 @@ async def async_build_butler_snapshot(
         for ev in coordinator.calendar_store.get_advisor_checkins()
     ]
     recent_journal = [
-        {k: v for k, v in item.items() if k != "raw_response"}
+        _format_journal_entry_for_mcp(item, include_details=include_journal_details)
         for item in coordinator.journal.get_entries(limit=15)
+    ]
+    recent_briefings = [
+        _format_briefing_for_mcp(item, include_transcripts=include_briefing_transcripts)
+        for item in coordinator.journal.get_briefings(limit=10)
     ]
 
     return {
@@ -205,7 +279,7 @@ async def async_build_butler_snapshot(
         "advisor_checkins": advisor_checkins,
         "pending_calendar_questions": coordinator.get_pending_questions_payload(),
         "recent_journal": recent_journal,
-        "recent_briefings": coordinator.journal.get_briefings(limit=10),
+        "recent_briefings": recent_briefings,
         "telemetry": coordinator.telemetry.get_dual_window_summary(),
     }
 
@@ -222,13 +296,16 @@ def _parse_utc_timestamp(raw: str, field_name: str) -> datetime:
 
 
 def get_scoped_presence_entities(
-    coordinator: HvacButlerCoordinator,
+    hass: HomeAssistant, coordinator: HvacButlerCoordinator
 ) -> dict[str, PresenceHistoryRole]:
-    """Return allowed entity_ids -> PresenceHistoryRole strictly scoped to Butler config."""
+    """Return allowed entity_ids -> PresenceHistoryRole strictly scoped to Butler config + person.*."""
     scoped: dict[str, PresenceHistoryRole] = {}
     alarm_eid = str(coordinator.config.get(CONF_ALARM_ENTITY) or "").strip()
     if alarm_eid:
         scoped[alarm_eid] = PresenceHistoryRole.ALARM
+    for person_eid in sorted(hass.states.async_entity_ids("person")):
+        if person_eid:
+            scoped.setdefault(person_eid, PresenceHistoryRole.PERSON)
     for s_conf in coordinator.spaces:
         if not isinstance(s_conf, dict):
             continue
@@ -288,8 +365,9 @@ async def async_get_presence_history(
     entity_ids: list[str] | None = None,
     max_events: int = DEFAULT_MAX_HISTORY_EVENTS,
     include_journal_days: int = 0,
+    include_journal_details: bool = False,
 ) -> dict[str, Any]:
-    """Query Recorder state transitions strictly for Butler presence/alarm/climate entities."""
+    """Query Recorder state transitions strictly for Butler presence/person/alarm/climate entities."""
     try:
         start_dt = _parse_utc_timestamp(start_time, "start_time")
         end_dt = (
@@ -313,10 +391,10 @@ async def async_get_presence_history(
         return {"error": "'max_events' must be an integer."}
     clamped_max = max(1, min(MAX_HISTORY_EVENTS_CAP, max_events))
 
-    scoped_map = get_scoped_presence_entities(coordinator)
+    scoped_map = get_scoped_presence_entities(hass, coordinator)
     if not scoped_map:
         return {
-            "error": "No presence, alarm, or space climate entities are configured."
+            "error": "No presence, person, alarm, or space climate entities are configured."
         }
 
     if entity_ids is not None:
@@ -338,6 +416,7 @@ async def async_get_presence_history(
     else:
         default_roles = {
             PresenceHistoryRole.PRESENCE_SENSOR,
+            PresenceHistoryRole.PERSON,
             PresenceHistoryRole.ALARM,
         }
         target_entities = sorted(
@@ -400,8 +479,8 @@ async def async_get_presence_history(
     }
     if isinstance(include_journal_days, int) and include_journal_days > 0:
         clamped_days = min(7, include_journal_days)
-        result["journal_entries"] = [
-            {k: v for k, v in item.items() if k != "raw_response"}
+        result["recent_journal"] = [
+            _format_journal_entry_for_mcp(item, include_details=include_journal_details)
             for item in coordinator.journal.get_entries(days=clamped_days, limit=100)
         ]
     return result

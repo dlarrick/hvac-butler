@@ -383,7 +383,7 @@ async def async_list_advisor_guides(
 
     return {
         "topic": "index",
-        "source": idx_source.value
+        "index_source": idx_source.value
         if index_data is not None
         else AdvisorGuideSource.BUNDLED.value,
         "guides": [guides_by_id[k] for k in sorted(guides_by_id)],

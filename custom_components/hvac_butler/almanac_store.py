@@ -307,23 +307,36 @@ class HouseAlmanacStore:
         *,
         updated_by: AlmanacActor = AlmanacActor.CALL_BUTLER,
         now_utc: datetime | None = None,
+        strict: bool = False,
     ) -> tuple[dict[str, int], list[AlmanacEntry]]:
-        """Apply a batch of `upsert`/`delete` almanac actions atomically under one lock & save."""
+        """Apply a batch of `upsert`/`delete` almanac actions atomically under one lock & save.
+
+        When `strict=True` (used by MCP), any invalid action or unknown delete slug
+        raises `ValueError` without mutating stored entries.
+        """
         counts = {"added": 0, "updated": 0, "deleted": 0}
         affected: list[AlmanacEntry] = []
 
         async with self._lock:
             await self._async_ensure_loaded_locked()
-            for raw in actions or []:
+            working = dict(self._entries)
+            for idx, raw in enumerate(actions or []):
                 if not isinstance(raw, dict):
+                    if strict:
+                        raise ValueError(f"actions[{idx}] must be an object.")
                     continue
                 action = str(raw.get("action") or "").strip().lower()
                 if action == AlmanacAction.DELETE:
                     norm_slug = normalize_almanac_slug(raw.get("slug"))
-                    removed = self._entries.pop(norm_slug, None) if norm_slug else None
-                    if removed is not None:
-                        counts["deleted"] += 1
-                        affected.append(removed)
+                    removed = working.pop(norm_slug, None) if norm_slug else None
+                    if removed is None:
+                        if strict:
+                            raise ValueError(
+                                f"No House Almanac entry found for slug {raw.get('slug')!r}."
+                            )
+                        continue
+                    counts["deleted"] += 1
+                    affected.append(removed)
                     continue
                 if action == AlmanacAction.UPSERT:
                     try:
@@ -336,25 +349,34 @@ class HouseAlmanacStore:
                             now_utc=now_utc,
                         )
                     except ValueError as err:
+                        if strict:
+                            raise ValueError(f"actions[{idx}]: {err}") from err
                         _LOGGER.warning(
                             "Skipping invalid almanac action %r: %s", raw, err
                         )
                         continue
-                    created = entry.slug not in self._entries
-                    if created and len(self._entries) >= MAX_ALMANAC_ENTRIES:
+                    created = entry.slug not in working
+                    if created and len(working) >= MAX_ALMANAC_ENTRIES:
+                        if strict:
+                            raise ValueError(
+                                f"House Almanac cannot exceed {MAX_ALMANAC_ENTRIES} entries."
+                            )
                         _LOGGER.warning(
                             "Skipping almanac upsert %r: entry limit (%d) reached",
                             entry.slug,
                             MAX_ALMANAC_ENTRIES,
                         )
                         continue
-                    self._entries[entry.slug] = entry
+                    working[entry.slug] = entry
                     counts["added" if created else "updated"] += 1
                     affected.append(entry)
                     continue
+                if strict:
+                    raise ValueError(f"Unknown almanac action {action!r}.")
                 _LOGGER.warning("Ignoring unknown almanac action %r", action)
 
             if any(counts.values()):
+                self._entries = working
                 await self._async_save_locked()
 
         return counts, affected
