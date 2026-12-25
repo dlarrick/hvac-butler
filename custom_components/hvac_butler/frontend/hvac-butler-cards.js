@@ -1921,6 +1921,8 @@ let ButlerBriefModal = class extends i {
     this._pendingNoteActions = [];
     this._pendingAlmanacActions = [];
     this._pendingQuestionResolutions = [];
+    this._readyToCommit = false;
+    this._confirmDiscard = false;
     this._draft = "";
     this._sending = false;
     this._committing = false;
@@ -2001,6 +2003,40 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
       }
     });
   }
+  get _pendingSummaryParts() {
+    const parts = [];
+    if (this._pendingActions.length > 0) {
+      parts.push(
+        `${this._pendingActions.length} calendar ${this._pendingActions.length === 1 ? "change" : "changes"}`
+      );
+    }
+    if (this._pendingNoteActions.length > 0) {
+      parts.push(
+        `${this._pendingNoteActions.length} notebook ${this._pendingNoteActions.length === 1 ? "update" : "updates"}`
+      );
+    }
+    if (this._pendingAlmanacActions.length > 0) {
+      parts.push(
+        `${this._pendingAlmanacActions.length} almanac ${this._pendingAlmanacActions.length === 1 ? "update" : "updates"}`
+      );
+    }
+    if (this._pendingQuestionResolutions.length > 0) {
+      parts.push(
+        `${this._pendingQuestionResolutions.length} ${this._pendingQuestionResolutions.length === 1 ? "question" : "questions"} resolved`
+      );
+    }
+    return parts;
+  }
+  get _hasPendingChanges() {
+    return this._pendingSummaryParts.length > 0;
+  }
+  _handleCancelClick() {
+    if (this._hasPendingChanges && !this._confirmDiscard) {
+      this._confirmDiscard = true;
+      return;
+    }
+    this._cancel();
+  }
   _cancel() {
     this.dispatchEvent(
       new CustomEvent("close-brief", { bubbles: true, composed: true })
@@ -2026,6 +2062,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
     this._messages = nextMessages;
     this._draft = "";
     this._error = null;
+    this._confirmDiscard = false;
     this._sending = true;
     this._scrollToBottom();
     try {
@@ -2042,6 +2079,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         ...nextMessages,
         { role: "assistant", content: resp.reply || "Noted." }
       ];
+      this._readyToCommit = Boolean(resp.ready_to_commit);
       if (resp.ready_to_commit) {
         this._pendingActions = Array.isArray(resp.calendar_actions) ? resp.calendar_actions : [];
         this._pendingNoteActions = Array.isArray(resp.note_actions) ? resp.note_actions : [];
@@ -2171,6 +2209,16 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
 
         ${this._error ? b`<div class="error-banner">${this._error}</div>` : A}
 
+        ${this._hasPendingChanges && !this._sending ? b`
+              <div class="pending-banner" role="status">
+                <span class="pending-dot" aria-hidden="true"></span>
+                <span>
+                  Ready to apply (${this._pendingSummaryParts.join(", ")}) —
+                  click <strong>Save &amp; Apply</strong> to commit.
+                </span>
+              </div>
+            ` : A}
+
         <div class="composer">
           <textarea
             rows="2"
@@ -2179,6 +2227,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
             ?disabled=${busy}
             @input=${(e2) => {
       this._draft = e2.target.value;
+      this._confirmDiscard = false;
     }}
             @keydown=${(e2) => {
       if (e2.key === "Enter" && !e2.shiftKey) {
@@ -2198,18 +2247,18 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
 
         <div class="footer">
           <button
-            class="cancel-btn"
+            class="cancel-btn ${this._confirmDiscard ? "danger" : ""}"
             ?disabled=${this._committing}
-            @click=${this._cancel}
+            @click=${this._handleCancelClick}
           >
-            Cancel
+            ${this._confirmDiscard ? "Discard changes?" : "Cancel"}
           </button>
           <button
-            class="done-btn"
+            class="done-btn ${this._hasPendingChanges || this._readyToCommit ? "ready" : ""}"
             ?disabled=${busy}
             @click=${() => void this._done()}
           >
-            ${this._committing ? "Saving…" : "Done"}
+            ${this._committing ? "Saving…" : this._hasPendingChanges || this._readyToCommit ? "Save & Apply" : "Done"}
           </button>
         </div>
       </div>
@@ -2372,6 +2421,28 @@ ButlerBriefModal.styles = i$3`
       font-size: 0.8rem;
     }
 
+    .pending-banner {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0 14px 8px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      background: rgba(76, 175, 80, 0.14);
+      border: 1px solid rgba(76, 175, 80, 0.42);
+      color: var(--primary-text-color, #e1e1e1);
+      font-size: 0.8rem;
+      line-height: 1.35;
+    }
+
+    .pending-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #4caf50;
+      flex-shrink: 0;
+    }
+
     .composer {
       display: flex;
       align-items: flex-end;
@@ -2450,6 +2521,12 @@ ButlerBriefModal.styles = i$3`
       color: var(--primary-text-color, #fff);
     }
 
+    .cancel-btn.danger {
+      border-color: rgba(244, 67, 54, 0.6);
+      color: var(--error-color, #ef5350);
+      background: rgba(244, 67, 54, 0.12);
+    }
+
     .done-btn {
       background: var(--primary-color, #03a9f4);
       color: var(--text-primary-color, #fff);
@@ -2460,6 +2537,11 @@ ButlerBriefModal.styles = i$3`
       font-weight: 600;
       font-family: inherit;
       cursor: pointer;
+    }
+
+    .done-btn.ready {
+      background: #2e7d32;
+      box-shadow: 0 0 0 2px rgba(76, 175, 80, 0.35);
     }
 
     .done-btn:hover:not(:disabled) {
@@ -2499,6 +2581,12 @@ __decorateClass$1([
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingQuestionResolutions", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_readyToCommit", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_confirmDiscard", 2);
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_draft", 2);

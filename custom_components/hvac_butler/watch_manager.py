@@ -464,9 +464,16 @@ class WatchManager:
                 ent_states[eid] = snap.state
 
         sig: dict[str, Any] = {"entities": ent_states}
-        if rt.watch.referenced_certainty_triggers():
-            cert = self.get_space_certainty(space_id, now_utc=now)
-            sig["certainty"] = (cert.occupied, cert.unoccupied)
+        cert_triggers = rt.watch.referenced_certainty_triggers()
+        if cert_triggers:
+            # Track side-of-threshold booleans so routine time-decay never defeats anti-spam
+            sig["certainty"] = {
+                ct.threshold_key: (
+                    self._certainty_tracker.get_entered_utc(space_id, ct.threshold_key)
+                    is not None
+                )
+                for ct in cert_triggers
+            }
         return sig
 
     # -----------------------------------------------------------------------

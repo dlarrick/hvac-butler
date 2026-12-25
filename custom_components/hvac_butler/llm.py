@@ -136,6 +136,80 @@ _NOTEBOOK_ACTION_SCHEMA = probatio.Schema(
     }
 )
 
+_ALMANAC_ACTION_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(
+            "action",
+            description="'upsert' to create/replace an entry, or 'delete' to remove it.",
+        ): probatio.In([a.value for a in AlmanacAction]),
+        probatio.Required(
+            "slug",
+            description="Lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,63}$ (e.g. 'layout').",
+        ): _NON_EMPTY_STRING,
+        probatio.Optional(
+            "title",
+            description="Human-readable entry title (required for 'upsert').",
+        ): _NON_EMPTY_STRING,
+        probatio.Optional(
+            "summary",
+            description="1-sentence summary shown in Call Butler's compact Almanac index.",
+        ): str,
+        probatio.Optional(
+            "content",
+            description=(
+                "Full plain-Markdown body replacing the entry (required for 'upsert'). "
+                "Keep it clean and human-readable—homeowners browse it on sensor.hvac_butler_house_almanac."
+            ),
+        ): str,
+    }
+)
+
+_CHECKIN_ACTION_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(
+            "action",
+            description="'upsert' to schedule/update a check-in, or 'delete' to complete/remove one.",
+        ): probatio.In([AlmanacAction.UPSERT.value, CrudAction.DELETE.value]),
+        probatio.Optional(
+            "uid",
+            description="Existing check-in uid (required for 'delete', optional for 'upsert' updates).",
+        ): _NON_EMPTY_STRING,
+        probatio.Optional(
+            "summary",
+            description="Short title for the reminder (required for 'upsert').",
+        ): _NON_EMPTY_STRING,
+        probatio.Optional(
+            "description",
+            default="",
+            description="Concise description of what to cover at this check-in.",
+        ): str,
+        probatio.Optional(
+            "start",
+            description=(
+                "Start date 'YYYY-MM-DD' (or ISO datetime), required for 'upsert'. "
+                "Anchor seasonal check-ins to local climate transitions (ideally on weekends) "
+                "rather than drifting fixed offsets."
+            ),
+        ): _NON_EMPTY_STRING,
+        probatio.Optional(
+            "end",
+            description="Optional exclusive end date/datetime.",
+        ): _NON_EMPTY_STRING,
+        probatio.Optional(
+            "all_day",
+            default=True,
+            description="Whether the reminder is an all-day calendar entry (default true).",
+        ): bool,
+        probatio.Optional(
+            "advisor_topic",
+            description=(
+                "Recommended Advisor guide slug from hvac_butler__get_advisor_guide(topic='index') "
+                "(e.g. 'butler_habit_and_tuneup_review')."
+            ),
+        ): _NON_EMPTY_STRING,
+    }
+)
+
 _ADVISOR_PROMPT = (
     "HVAC Butler advisor tools are available on this API. Call "
     "hvac_butler__get_advisor_guide(topic='index') to fetch workflow guides "
@@ -232,7 +306,26 @@ class GetSnapshotTool(Tool):
         read_only=True, destructive=False, idempotent=True, open_world=False
     )
     integration = DOMAIN
-    parameters = probatio.Schema({})
+    parameters = probatio.Schema(
+        {
+            probatio.Optional(
+                "include_journal_details",
+                default=False,
+                description=(
+                    "When true, include full before_blocks and after_blocks on each "
+                    "recent_journal entry (default false omits verbose block diffs)."
+                ),
+            ): bool,
+            probatio.Optional(
+                "include_briefing_transcripts",
+                default=False,
+                description=(
+                    "When true, include full Call Butler chat transcripts in recent_briefings "
+                    "(default false returns compact metadata and latest turn summaries)."
+                ),
+            ): bool,
+        }
+    )
 
     @override
     async def async_call(
@@ -243,7 +336,16 @@ class GetSnapshotTool(Tool):
             return ToolResult(
                 data={"error": "HVAC Butler is not currently loaded."}, error=True
             )
-        result = await async_build_butler_snapshot(hass, coord)
+        try:
+            args = self.parameters(tool_input.tool_args)
+        except probatio.Invalid as err:
+            return ToolResult(data={"error": str(err)}, error=True)
+        result = await async_build_butler_snapshot(
+            hass,
+            coord,
+            include_journal_details=bool(args["include_journal_details"]),
+            include_briefing_transcripts=bool(args["include_briefing_transcripts"]),
+        )
         return ToolResult(data=result)
 
 
@@ -254,9 +356,9 @@ class GetPresenceHistoryTool(Tool):
     title = "Get HVAC Butler presence and alarm history"
     description = (
         "Query Home Assistant Recorder state transitions strictly for configured "
-        "HVAC Butler presence sensors, alarm control panel, and space climate "
-        "entities (fills the non-numeric state history gap in history__get_history). "
-        "Optionally includes recent journal entries."
+        "HVAC Butler presence sensors, person.* trackers, alarm control panel, and "
+        "space climate entities (fills the non-numeric state history gap in "
+        "history__get_history). Optionally includes recent_journal entries."
     )
     annotations = ToolAnnotations(
         read_only=True, destructive=False, idempotent=True, open_world=False
@@ -275,9 +377,10 @@ class GetPresenceHistoryTool(Tool):
             probatio.Optional(
                 "entity_ids",
                 description=(
-                    "Optional subset of configured presence/alarm/climate entity IDs. "
-                    "When omitted, defaults to configured presence sensors and alarm panel; "
-                    "pass space climate.* entity IDs explicitly to inspect thermostat/preset overrides."
+                    "Optional subset of configured presence/person/alarm/climate entity IDs. "
+                    "When omitted, defaults to configured presence sensors, person.* trackers, "
+                    "and alarm panel; pass space climate.* entity IDs explicitly to inspect "
+                    "thermostat/preset overrides."
                 ),
             ): [_NON_EMPTY_STRING],
             probatio.Optional(
@@ -288,8 +391,16 @@ class GetPresenceHistoryTool(Tool):
             probatio.Optional(
                 "include_journal_days",
                 default=0,
-                description="Optional number of recent Butler journal days to include (0-7).",
+                description="Optional number of recent Butler journal days to include under recent_journal (0-7).",
             ): probatio.All(int, probatio.Range(min=0, max=7)),
+            probatio.Optional(
+                "include_journal_details",
+                default=False,
+                description=(
+                    "When true (with include_journal_days > 0), include full before_blocks "
+                    "and after_blocks on each recent_journal entry (default false)."
+                ),
+            ): bool,
         }
     )
 
@@ -314,6 +425,7 @@ class GetPresenceHistoryTool(Tool):
             entity_ids=args.get("entity_ids"),
             max_events=args["max_events"],
             include_journal_days=args["include_journal_days"],
+            include_journal_details=bool(args["include_journal_details"]),
         )
         return ToolResult(data=result, error="error" in result)
 
@@ -408,14 +520,14 @@ class UpdateSpaceScheduleTool(Tool):
 
 
 class UpdateAlmanacTool(Tool):
-    """Create, replace, or delete a named plain-Markdown entry in the House Almanac."""
+    """Atomically upsert or delete one or more named plain-Markdown entries in the House Almanac."""
 
     name = "hvac_butler__update_almanac"
     title = "Update HVAC Butler House Almanac"
     description = (
-        "Create/replace ('upsert') or delete ('delete') a named plain-Markdown "
-        "entry in the co-managed House Almanac. Soft starter slugs include "
-        "'layout', 'household', 'equipment', 'sensors', 'seasonal_guidance', "
+        "Atomically apply one or more 'upsert' or 'delete' actions on named "
+        "plain-Markdown entries in the co-managed House Almanac. Soft starter slugs "
+        "include 'layout', 'household', 'equipment', 'sensors', 'seasonal_guidance', "
         "'calibration_log', 'schedule_rationale', and 'blind_spots'."
     )
     annotations = ToolAnnotations(
@@ -425,28 +537,9 @@ class UpdateAlmanacTool(Tool):
     parameters = probatio.Schema(
         {
             probatio.Required(
-                "action",
-                description="'upsert' to create/replace an entry, or 'delete' to remove it.",
-            ): probatio.In([a.value for a in AlmanacAction]),
-            probatio.Required(
-                "slug",
-                description="Lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,63}$ (e.g. 'layout').",
-            ): _NON_EMPTY_STRING,
-            probatio.Optional(
-                "title",
-                description="Human-readable entry title (required for 'upsert').",
-            ): _NON_EMPTY_STRING,
-            probatio.Optional(
-                "summary",
-                description="1-sentence summary shown in Call Butler's compact Almanac index.",
-            ): str,
-            probatio.Optional(
-                "content",
-                description=(
-                    "Full plain-Markdown body replacing the entry (required for 'upsert'). "
-                    "Keep it clean and human-readable—homeowners browse it on sensor.hvac_butler_house_almanac."
-                ),
-            ): str,
+                "actions",
+                description="Ordered list of upsert/delete actions to apply atomically to the House Almanac.",
+            ): [_ALMANAC_ACTION_SCHEMA],
         }
     )
 
@@ -459,32 +552,30 @@ class UpdateAlmanacTool(Tool):
             return ToolResult(
                 data={"error": "HVAC Butler is not currently loaded."}, error=True
             )
-        args = self.parameters(tool_input.tool_args)
-        action = args["action"]
-        slug = args["slug"]
-        if action == AlmanacAction.DELETE.value:
-            removed = await coord.almanac_store.async_delete_entry(slug)
-            if removed is None:
-                return ToolResult(
-                    data={"error": f"No House Almanac entry found for slug '{slug}'."},
-                    error=True,
-                )
-            coord.notify_state_changed()
+        try:
+            args = self.parameters(tool_input.tool_args)
+        except probatio.Invalid as err:
+            return ToolResult(data={"error": str(err)}, error=True)
+        if not args["actions"]:
             return ToolResult(
-                data={"deleted": True, "slug": removed.slug, "title": removed.title}
+                data={"error": "'actions' must be a non-empty list."}, error=True
             )
         try:
-            entry, created = await coord.almanac_store.async_upsert_entry(
-                slug=slug,
-                title=str(args.get("title") or ""),
-                summary=str(args.get("summary") or ""),
-                content=str(args.get("content") or ""),
+            counts, affected = await coord.almanac_store.async_apply_actions(
+                args["actions"],
                 updated_by=AlmanacActor.MCP,
+                strict=True,
             )
         except ValueError as err:
             return ToolResult(data={"error": str(err)}, error=True)
         coord.notify_state_changed()
-        return ToolResult(data={"created": created, "entry": entry.to_dict()})
+        return ToolResult(
+            data={
+                "counts": counts,
+                "affected": [e.to_dict() for e in affected],
+                "total_entries": len(coord.almanac_store.entries),
+            }
+        )
 
 
 class UpdateNotebookTool(Tool):
@@ -539,17 +630,17 @@ class UpdateNotebookTool(Tool):
 
 
 class UpdateAdvisorCheckinsTool(Tool):
-    """Schedule, update, or complete/delete Advisor check-in reminders on calendar.hvac_butler_notes."""
+    """Atomically schedule, update, or complete/delete Advisor check-in reminders."""
 
     name = "hvac_butler__update_advisor_checkins"
     title = "Manage HVAC Butler Advisor check-in reminders"
     description = (
-        "Schedule/update ('upsert') or complete/remove ('delete') Advisor review/tune-up "
-        "reminders (e.g. seasonal tune-ups or initial post-setup check-ins) on "
-        "calendar.hvac_butler_notes. These reminders are ignored by HVAC planners—do "
-        "not use this tool for household occupancy, guest, or travel events. "
-        "Completing/deleting a due check-in also dismisses its Home Assistant "
-        "persistent notification."
+        "Atomically apply one or more 'upsert' or 'delete' actions on Advisor "
+        "review/tune-up reminders (e.g. seasonal climate-transition tune-ups or "
+        "initial post-setup check-ins) on calendar.hvac_butler_notes. These "
+        "reminders are ignored by HVAC planners—do not use this tool for household "
+        "occupancy, guest, or travel events. Completing/deleting a due check-in "
+        "also dismisses its Home Assistant persistent notification."
     )
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False
@@ -558,45 +649,9 @@ class UpdateAdvisorCheckinsTool(Tool):
     parameters = probatio.Schema(
         {
             probatio.Required(
-                "action",
-                description="'upsert' to schedule/update a check-in, or 'delete' to complete/remove one.",
-            ): probatio.In([AlmanacAction.UPSERT.value, CrudAction.DELETE.value]),
-            probatio.Optional(
-                "uid",
-                description="Existing check-in uid (required for 'delete', optional for 'upsert' updates).",
-            ): _NON_EMPTY_STRING,
-            probatio.Optional(
-                "summary",
-                description="Short title for the reminder (required for 'upsert').",
-            ): _NON_EMPTY_STRING,
-            probatio.Optional(
-                "description",
-                default="",
-                description="Concise description of what to cover at this check-in.",
-            ): str,
-            probatio.Optional(
-                "start",
-                description=(
-                    "Start date 'YYYY-MM-DD' (or ISO datetime), required for 'upsert'. "
-                    "Anchor seasonal check-ins to local climate transitions rather than drifting fixed offsets."
-                ),
-            ): _NON_EMPTY_STRING,
-            probatio.Optional(
-                "end",
-                description="Optional exclusive end date/datetime.",
-            ): _NON_EMPTY_STRING,
-            probatio.Optional(
-                "all_day",
-                default=True,
-                description="Whether the reminder is an all-day calendar entry (default true).",
-            ): bool,
-            probatio.Optional(
-                "advisor_topic",
-                description=(
-                    "Recommended Advisor guide slug from hvac_butler__get_advisor_guide(topic='index') "
-                    "(e.g. 'butler_habit_and_tuneup_review')."
-                ),
-            ): _NON_EMPTY_STRING,
+                "actions",
+                description="Ordered list of upsert/delete actions to apply atomically to Advisor check-ins.",
+            ): [_CHECKIN_ACTION_SCHEMA],
         }
     )
 
@@ -609,46 +664,28 @@ class UpdateAdvisorCheckinsTool(Tool):
             return ToolResult(
                 data={"error": "HVAC Butler is not currently loaded."}, error=True
             )
-        args = self.parameters(tool_input.tool_args)
-        action = args["action"]
-        if action == CrudAction.DELETE.value:
-            uid = args.get("uid")
-            if not uid:
-                return ToolResult(
-                    data={"error": "'uid' is required when action is 'delete'."},
-                    error=True,
-                )
-            existing = coord.calendar_store.get_event(uid)
-            if existing is None or not existing.is_advisor_checkin:
-                return ToolResult(
-                    data={"error": f"No Advisor check-in found with uid '{uid}'."},
-                    error=True,
-                )
-            deleted = await coord.calendar_store.async_delete_event(uid)
-            await coord.async_sync_advisor_checkin_notification()
-            coord.notify_state_changed()
-            return ToolResult(data={"deleted": deleted, "uid": uid})
-
-        if not args.get("summary") or not args.get("start"):
-            return ToolResult(
-                data={"error": "'summary' and 'start' are required for 'upsert'."},
-                error=True,
-            )
         try:
-            ev, created = await coord.calendar_store.async_upsert_advisor_checkin(
-                summary=args["summary"],
-                description=args.get("description") or "",
-                start=args["start"],
-                end=args.get("end"),
-                all_day=bool(args.get("all_day", True)),
-                advisor_topic=args.get("advisor_topic"),
-                uid=args.get("uid"),
+            args = self.parameters(tool_input.tool_args)
+        except probatio.Invalid as err:
+            return ToolResult(data={"error": str(err)}, error=True)
+        try:
+            (
+                counts,
+                affected,
+            ) = await coord.calendar_store.async_apply_advisor_checkin_actions(
+                args["actions"]
             )
         except ValueError as err:
             return ToolResult(data={"error": str(err)}, error=True)
         await coord.async_sync_advisor_checkin_notification()
         coord.notify_state_changed()
-        return ToolResult(data={"created": created, "checkin": ev.to_checkin_dict()})
+        return ToolResult(
+            data={
+                "counts": counts,
+                "affected": affected,
+                "total_checkins": len(coord.calendar_store.get_advisor_checkins()),
+            }
+        )
 
 
 class UpdateWeatherHierarchyTool(Tool):

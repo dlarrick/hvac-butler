@@ -48,7 +48,7 @@ Lead with `telemetry.season_90d` (the 90-day seasonal aggregate so deep-season h
 2. **High no-op wake rates (`telemetry.by_context["intraday:*"].noop_rate`):**
    - High `noop_rate` (e.g., `> 0.70` with many runs) on `intraday:watch_triggered` indicates overly twitchy presence sensors, missing duration/debounce guidance (e.g., `for_minutes`), or noisy single-sensor triggers. Cross-check `recent_journal` and `get_presence_history` to recommend sensor cleanup (`update_space_config`, preserving kept sensors) or a tighter Notebook watch hint.
 3. **Prompt section sizes (`avg_section_chars`):**
-   - Flag if `notebook` chars have grown bloated (aim for crisp, scannable bullets—typically under ~1,500 chars total) or if `almanac_index` summaries have gotten wordy.
+   - Flag if inline `house` + `<space>` Notebook notes (excluding `playbook` entries, which are only injected when relevant) have grown bloated—aim for crisp, scannable active-season bullets (roughly `~1,500 chars` as a soft guideline, without over-pruning legitimate tactical rules)—or if `almanac_index` summaries have gotten wordy.
 
 ### 5. Presence & Habit Mining
 Compare `get_presence_history` + `recent_briefings` + `recent_journal` against current space configs and baseline schedules:
@@ -66,4 +66,4 @@ When approaching a local seasonal transition (heating onset, spring shoulder, co
 ### 7. Apply Updates & Schedule Next Check-In
 1. Apply confirmed updates via `hvac_butler__update_almanac`, `hvac_butler__update_notebook`, `hvac_butler__update_space_config`, and/or `hvac_butler__update_weather_hierarchy`.
 2. Clear any completed due check-in via `hvac_butler__update_advisor_checkins` to dismiss its persistent notification.
-3. With homeowner consent, schedule the next check-in via `hvac_butler__update_advisor_checkins` (`advisor_topic: "butler_habit_and_tuneup_review"`) anchored to the **next typical climate transition for the homeowner's location** (e.g., from Almanac `seasonal_guidance` / confirmed with the homeowner)—**never** as a fixed duration after today's run (which drifts whenever a check-in happens early or late) and not as a universal fixed date across climates.
+3. With homeowner consent, schedule the next check-in (or top up the full **4-transition annual cycle**: Spring Shoulder, Summer Cooling, Fall Shoulder, Winter Heating) via `hvac_butler__update_advisor_checkins` (`advisor_topic: "butler_habit_and_tuneup_review"`) anchored to the **home's typical local climate transitions** (biased to **weekends**, e.g., Saturday, from Almanac `seasonal_guidance` / confirmed with the homeowner)—**never** as a fixed duration after today's run (which drifts whenever a check-in happens early or late) and not as a universal fixed date across climates.

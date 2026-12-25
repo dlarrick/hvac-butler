@@ -30,6 +30,7 @@ from homeassistant.helpers import (
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.hvac_butler.const import (
+    CONF_AI_TASK_ENTITY,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
     CONF_OCCUPIED_SCHEDULE,
@@ -1189,3 +1190,149 @@ async def test_ensure_timer_armed_renews_expired_swept_space_as_safety_ceiling(
         assert "AI outage" in failed_watch.watching_summary
         assert mgr._spaces["failed"].timer_cancel is not None
         mgr.clear()
+
+
+@pytest.mark.asyncio
+async def test_safety_lease_silent_renewal_tolerates_certainty_decay_planned_setback_and_finished_events(
+    hass: HomeAssistant,
+) -> None:
+    """Routine certainty decay, planned schedule transitions, diurnal swings & finished events silently renew."""
+    from homeassistant.util import dt as dt_util
+
+    tz = dt_util.get_default_time_zone()
+    base_utc = datetime(2026, 12, 22, 21, 0, tzinfo=tz).astimezone(UTC)
+    hass.states.async_set(
+        "binary_sensor.lr_motion",
+        "off",
+        {"device_class": "motion"},
+    )
+    coordinator = HvacButlerCoordinator(
+        hass,
+        "test_lease_renewal",
+        {
+            CONF_AI_TASK_ENTITY: "ai_task.test",
+            CONF_WEATHER_ENTITY: "weather.home",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.first_floor_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.ff_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.ff_unocc",
+                    CONF_DEFAULT_MODE: "occupied",
+                    CONF_PRESENCE_SENSORS: ["binary_sensor.lr_motion"],
+                }
+            ],
+        },
+    )
+    try:
+        coordinator.watch_manager.configure(
+            [
+                SpaceWatchConfig(
+                    space_id="first_floor",
+                    sensors=["binary_sensor.lr_motion"],
+                    has_unoccupied_schedule=True,
+                )
+            ]
+        )
+        coordinator.watch_manager.install_watch(
+            "first_floor",
+            {
+                "triggers": [
+                    {
+                        "kind": "certainty",
+                        "axis": "occupied",
+                        "above": 75,
+                        "for_minutes": 5,
+                    }
+                ],
+                "recheck_at": None,
+                "watching_summary": "Watch for arrival.",
+            },
+            now_utc=base_utc,
+        )
+
+        # 1. Routine certainty time-decay (without crossing threshold) keeps watched signature stable
+        sig_t0 = coordinator.watch_manager.get_watched_state_signature(
+            "first_floor", now_utc=base_utc
+        )
+        sig_t4h = coordinator.watch_manager.get_watched_state_signature(
+            "first_floor", now_utc=base_utc + timedelta(hours=4)
+        )
+        assert sig_t0 == sig_t4h
+
+        # 2. Planned schedule setback (68F -> 63F at 22:00) + 8F diurnal outdoor swing + finished event -> unchanged!
+        day_blocks = [
+            ScheduleBlock(0, 390, "heat_cool", 63.0, 76.0),
+            ScheduleBlock(390, 1320, "heat_cool", 68.0, 74.0),
+            ScheduleBlock(1320, 1440, "heat_cool", 63.0, 76.0),
+        ]
+        morning_ev = {
+            "summary": "Morning Delivery",
+            "start": "2026-12-23T08:00:00+00:00",
+            "end": "2026-12-23T09:00:00+00:00",
+            "spaces": {},
+            "people": {},
+            "playbook": None,
+        }
+        prev_fp = coordinator._build_space_fingerprint(
+            space_id="first_floor",
+            current_day="tuesday",
+            unsliced_today_blocks=day_blocks,
+            alarm_state="disarmed",
+            calendar_events=[],
+            indoor_temp=68.0,
+            outdoor_temp=30.0,
+            now_utc=base_utc,
+            planned_tomorrow=("wednesday", day_blocks),
+            planned_tomorrow_calendar=("wednesday", [morning_ev]),
+        )
+        # Wednesday 01:00 local: room cooled to 64F (within 63-76 setback band), outdoor rose +8F, event finished
+        wed_0100 = datetime(2026, 12, 23, 1, 0, tzinfo=tz).astimezone(UTC)
+        curr_fp_ok = coordinator._build_space_fingerprint(
+            space_id="first_floor",
+            current_day="wednesday",
+            unsliced_today_blocks=day_blocks,
+            alarm_state="disarmed",
+            calendar_events=[],  # subset of planned_tomorrow_calendar
+            indoor_temp=64.0,
+            outdoor_temp=38.0,
+            now_utc=wed_0100,
+        )
+        assert (
+            coordinator._is_fingerprint_materially_unchanged(prev_fp, curr_fp_ok)
+            is True
+        )
+
+        # 3. Newly added calendar event for Wednesday MUST trigger a wake
+        new_ev = {**morning_ev, "summary": "Unexpected Guests"}
+        curr_fp_new_cal = coordinator._build_space_fingerprint(
+            space_id="first_floor",
+            current_day="wednesday",
+            unsliced_today_blocks=day_blocks,
+            alarm_state="disarmed",
+            calendar_events=[new_ev],
+            indoor_temp=64.0,
+            outdoor_temp=38.0,
+            now_utc=wed_0100,
+        )
+        assert (
+            coordinator._is_fingerprint_materially_unchanged(prev_fp, curr_fp_new_cal)
+            is False
+        )
+
+        # 4. Unexpected 2.5F drop BELOW active 63F setback floor (60.5F) MUST trigger a wake
+        curr_fp_cold = coordinator._build_space_fingerprint(
+            space_id="first_floor",
+            current_day="wednesday",
+            unsliced_today_blocks=day_blocks,
+            alarm_state="disarmed",
+            calendar_events=[],
+            indoor_temp=60.5,
+            outdoor_temp=38.0,
+            now_utc=wed_0100,
+        )
+        assert (
+            coordinator._is_fingerprint_materially_unchanged(prev_fp, curr_fp_cold)
+            is False
+        )
+    finally:
+        await coordinator.async_unload()

@@ -56,7 +56,7 @@ class WeatherRuntime:
         self._call_later_fn = call_later_fn
         self._utc_now_fn = utc_now_fn
 
-        self.source: WeatherSource = WeatherSource.UNAVAILABLE
+        self.source: WeatherSource = WeatherSource.PENDING
         self.active_entity: str | None = None
         self.degraded: bool = False
         self.outage_started_utc: datetime | None = None

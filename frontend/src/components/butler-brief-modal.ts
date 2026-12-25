@@ -45,6 +45,8 @@ export class ButlerBriefModal extends LitElement {
   @state() private _pendingNoteActions: Record<string, unknown>[] = [];
   @state() private _pendingAlmanacActions: Record<string, unknown>[] = [];
   @state() private _pendingQuestionResolutions: Record<string, unknown>[] = [];
+  @state() private _readyToCommit = false;
+  @state() private _confirmDiscard = false;
   @state() private _draft = '';
   @state() private _sending = false;
   @state() private _committing = false;
@@ -213,6 +215,28 @@ export class ButlerBriefModal extends LitElement {
       font-size: 0.8rem;
     }
 
+    .pending-banner {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0 14px 8px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      background: rgba(76, 175, 80, 0.14);
+      border: 1px solid rgba(76, 175, 80, 0.42);
+      color: var(--primary-text-color, #e1e1e1);
+      font-size: 0.8rem;
+      line-height: 1.35;
+    }
+
+    .pending-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #4caf50;
+      flex-shrink: 0;
+    }
+
     .composer {
       display: flex;
       align-items: flex-end;
@@ -291,6 +315,12 @@ export class ButlerBriefModal extends LitElement {
       color: var(--primary-text-color, #fff);
     }
 
+    .cancel-btn.danger {
+      border-color: rgba(244, 67, 54, 0.6);
+      color: var(--error-color, #ef5350);
+      background: rgba(244, 67, 54, 0.12);
+    }
+
     .done-btn {
       background: var(--primary-color, #03a9f4);
       color: var(--text-primary-color, #fff);
@@ -301,6 +331,11 @@ export class ButlerBriefModal extends LitElement {
       font-weight: 600;
       font-family: inherit;
       cursor: pointer;
+    }
+
+    .done-btn.ready {
+      background: #2e7d32;
+      box-shadow: 0 0 0 2px rgba(76, 175, 80, 0.35);
     }
 
     .done-btn:hover:not(:disabled) {
@@ -400,6 +435,43 @@ export class ButlerBriefModal extends LitElement {
     }
   };
 
+  private get _pendingSummaryParts(): string[] {
+    const parts: string[] = [];
+    if (this._pendingActions.length > 0) {
+      parts.push(
+        `${this._pendingActions.length} calendar ${this._pendingActions.length === 1 ? 'change' : 'changes'}`
+      );
+    }
+    if (this._pendingNoteActions.length > 0) {
+      parts.push(
+        `${this._pendingNoteActions.length} notebook ${this._pendingNoteActions.length === 1 ? 'update' : 'updates'}`
+      );
+    }
+    if (this._pendingAlmanacActions.length > 0) {
+      parts.push(
+        `${this._pendingAlmanacActions.length} almanac ${this._pendingAlmanacActions.length === 1 ? 'update' : 'updates'}`
+      );
+    }
+    if (this._pendingQuestionResolutions.length > 0) {
+      parts.push(
+        `${this._pendingQuestionResolutions.length} ${this._pendingQuestionResolutions.length === 1 ? 'question' : 'questions'} resolved`
+      );
+    }
+    return parts;
+  }
+
+  private get _hasPendingChanges(): boolean {
+    return this._pendingSummaryParts.length > 0;
+  }
+
+  private _handleCancelClick(): void {
+    if (this._hasPendingChanges && !this._confirmDiscard) {
+      this._confirmDiscard = true;
+      return;
+    }
+    this._cancel();
+  }
+
   private _cancel(): void {
     this.dispatchEvent(
       new CustomEvent('close-brief', { bubbles: true, composed: true })
@@ -428,6 +500,7 @@ export class ButlerBriefModal extends LitElement {
     this._messages = nextMessages;
     this._draft = '';
     this._error = null;
+    this._confirmDiscard = false;
     this._sending = true;
     this._scrollToBottom();
 
@@ -446,6 +519,7 @@ export class ButlerBriefModal extends LitElement {
         ...nextMessages,
         { role: 'assistant', content: resp.reply || 'Noted.' }
       ];
+      this._readyToCommit = Boolean(resp.ready_to_commit);
       if (resp.ready_to_commit) {
         this._pendingActions = Array.isArray(resp.calendar_actions)
           ? resp.calendar_actions
@@ -609,6 +683,18 @@ export class ButlerBriefModal extends LitElement {
 
         ${this._error ? html`<div class="error-banner">${this._error}</div>` : nothing}
 
+        ${this._hasPendingChanges && !this._sending
+          ? html`
+              <div class="pending-banner" role="status">
+                <span class="pending-dot" aria-hidden="true"></span>
+                <span>
+                  Ready to apply (${this._pendingSummaryParts.join(', ')}) —
+                  click <strong>Save &amp; Apply</strong> to commit.
+                </span>
+              </div>
+            `
+          : nothing}
+
         <div class="composer">
           <textarea
             rows="2"
@@ -617,6 +703,7 @@ export class ButlerBriefModal extends LitElement {
             ?disabled=${busy}
             @input=${(e: Event) => {
               this._draft = (e.target as HTMLTextAreaElement).value;
+              this._confirmDiscard = false;
             }}
             @keydown=${(e: KeyboardEvent) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -636,18 +723,24 @@ export class ButlerBriefModal extends LitElement {
 
         <div class="footer">
           <button
-            class="cancel-btn"
+            class="cancel-btn ${this._confirmDiscard ? 'danger' : ''}"
             ?disabled=${this._committing}
-            @click=${this._cancel}
+            @click=${this._handleCancelClick}
           >
-            Cancel
+            ${this._confirmDiscard ? 'Discard changes?' : 'Cancel'}
           </button>
           <button
-            class="done-btn"
+            class="done-btn ${this._hasPendingChanges || this._readyToCommit
+              ? 'ready'
+              : ''}"
             ?disabled=${busy}
             @click=${() => void this._done()}
           >
-            ${this._committing ? 'Saving…' : 'Done'}
+            ${this._committing
+              ? 'Saving…'
+              : this._hasPendingChanges || this._readyToCommit
+                ? 'Save & Apply'
+                : 'Done'}
           </button>
         </div>
       </div>

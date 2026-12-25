@@ -445,11 +445,22 @@ async def async_run_nightly_plan_locked(
                 end_of_today_plan = (post_ai_local + timedelta(days=1)).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
+                end_of_tomorrow_plan = end_of_today_plan + timedelta(days=1)
                 today_cal_plan = [
                     ev.to_planner_dict()
                     for ev in coordinator.calendar_store.get_events_in_range(
                         post_ai_local, end_of_today_plan
                     )
+                    if ev.affected_space_ids() is None
+                    or space_id in (ev.affected_space_ids() or ())
+                ]
+                tomorrow_cal_plan = [
+                    ev.to_planner_dict()
+                    for ev in coordinator.calendar_store.get_events_in_range(
+                        end_of_today_plan, end_of_tomorrow_plan
+                    )
+                    if ev.affected_space_ids() is None
+                    or space_id in (ev.affected_space_ids() or ())
                 ]
                 coordinator._last_ai_fingerprint_by_space[space_id] = (
                     coordinator._build_space_fingerprint(
@@ -462,6 +473,7 @@ async def async_run_nightly_plan_locked(
                         outdoor_temp=outdoor_temp,
                         now_utc=post_ai_utc,
                         planned_tomorrow=(tomorrow_day, recorded_tomorrow),
+                        planned_tomorrow_calendar=(tomorrow_day, tomorrow_cal_plan),
                         indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
                     )
                 )

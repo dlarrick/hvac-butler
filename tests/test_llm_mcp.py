@@ -240,7 +240,7 @@ async def test_advisor_store_bundled_fallback_and_sha256_fail_closed(
         patch.object(advisor_store, "_get_clientsession_safe", return_value=None),
     ):
         idx = await async_get_advisor_guide(hass, topic="index")
-        assert idx["source"] == AdvisorGuideSource.BUNDLED.value
+        assert idx["index_source"] == AdvisorGuideSource.BUNDLED.value
         ids = {g["id"] for g in idx["guides"]}
         assert ids == {
             "butler_house_tour",
@@ -365,6 +365,7 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
     hass.states.async_set("weather.primary", "cloudy", {"temperature": 35.0})
     hass.states.async_set("weather.backup", "cloudy", {"temperature": 36.0})
     hass.states.async_set("alarm_control_panel.home", "disarmed")
+    hass.states.async_set("person.alice", "home")
     hass.states.async_set("binary_sensor.lr_motion", "off", {"device_class": "motion"})
     hass.states.async_set(
         "binary_sensor.lr_extra", "off", {"device_class": "occupancy"}
@@ -404,8 +405,10 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
                     CONF_UNOCCUPIED_SCHEDULE: unocc_ent.entity_id,
                     CONF_DEFAULT_MODE: "occupied",
                     CONF_PRESENCE_SENSORS: ["binary_sensor.lr_motion"],
+                    "space_notes": "Legacy stale note",
                 }
             ],
+            "house_notes": "Legacy house note",
         },
         options={},
     )
@@ -413,39 +416,120 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
+    # Seed one journal entry with block diffs + one briefing with messages to test compact flags
+    coord = next(iter(hass.data[DOMAIN].values()))
+    await coord.journal.async_append(
+        {
+            "kind": "intraday",
+            "trigger": {"type": "manual_intraday", "label": "Manual Check"},
+            "spaces": {
+                "living_room": {
+                    "name": "Living Room",
+                    "changed": True,
+                    "summary": "Warmed room",
+                    "before_blocks": {"monday": _baseline_week(68.0, 74.0)["monday"]},
+                    "after_blocks": {"monday": _baseline_week(69.0, 74.0)["monday"]},
+                }
+            },
+            "raw_response": '{"secret": true}',
+        }
+    )
+    await coord.journal.async_record_briefing(
+        {
+            "session_id": "sess_1",
+            "status": "committed",
+            "messages": [
+                {"role": "user", "content": "Heat loft to 68 for 2 hours"},
+                {
+                    "role": "assistant",
+                    "content": "Ready to apply — click Save & Apply.",
+                },
+            ],
+            "calendar_actions": [],
+            "note_actions": [],
+            "speaker": "Alice",
+        }
+    )
+
     llm_tools = async_get_tools(hass, _make_llm_ctx(), LLM_API_HOME_ASSISTANT)
     assert llm_tools is not None
     tools = {t.name: t for t in llm_tools.tools}
 
-    # 1. Snapshot includes seeded initial checkin, telemetry, spaces, guardrails
+    # 1. Snapshot: pending weather before first fetch, compact defaults vs. full detail flags
     snap = await _call_tool(hass, tools, "hvac_butler__get_snapshot", {})
     assert not snap.error
     assert snap.data["integration"] == DOMAIN
+    assert snap.data["weather_status"]["source"] == "pending"
     assert len(snap.data["advisor_checkins"]) == 1
     assert "by_context" in snap.data["telemetry"]
+    assert (
+        "before_blocks" not in snap.data["recent_journal"][0]["spaces"]["living_room"]
+    )
+    assert "messages" not in snap.data["recent_briefings"][0]
+    assert snap.data["recent_briefings"][0]["message_count"] == 2
+    assert "Heat loft" in snap.data["recent_briefings"][0]["last_user_message"]
     initial_checkin_uid = snap.data["advisor_checkins"][0]["uid"]
 
-    # 2. Export backup before edits
+    snap_full = await _call_tool(
+        hass,
+        tools,
+        "hvac_butler__get_snapshot",
+        {"include_journal_details": True, "include_briefing_transcripts": True},
+    )
+    assert not snap_full.error
+    assert (
+        "before_blocks" in snap_full.data["recent_journal"][0]["spaces"]["living_room"]
+    )
+    assert len(snap_full.data["recent_briefings"][0]["messages"]) == 2
+
+    # 2. Export backup before edits (legacy house_notes / space_notes stripped)
     backup_res = await _call_tool(hass, tools, "hvac_butler__export_config_backup", {})
     assert not backup_res.error
     backup_doc = backup_res.data
     assert backup_doc["integration"] == DOMAIN
+    assert "house_notes" not in backup_doc["options"]
+    assert "space_notes" not in backup_doc["options"][CONF_SPACES][0]
 
-    # 3. Almanac upsert + Notebook add + Check-in complete & re-schedule
+    # 3. Uniform batch actions: Almanac + Notebook + Check-ins (atomic multi-action)
     alm_res = await _call_tool(
         hass,
         tools,
         "hvac_butler__update_almanac",
         {
-            "action": "upsert",
-            "slug": "layout",
-            "title": "House Layout",
-            "summary": "Victorian with sunroom.",
-            "content": "Sunroom off kitchen is unconditioned.",
+            "actions": [
+                {
+                    "action": "upsert",
+                    "slug": "layout",
+                    "title": "House Layout",
+                    "summary": "Victorian with sunroom.",
+                    "content": "Sunroom off kitchen is unconditioned.",
+                }
+            ]
         },
     )
     assert not alm_res.error
-    assert alm_res.data["created"] is True
+    assert alm_res.data["counts"]["added"] == 1
+
+    # Atomic failure on Almanac batch leaves store untouched
+    bad_alm = await _call_tool(
+        hass,
+        tools,
+        "hvac_butler__update_almanac",
+        {
+            "actions": [
+                {
+                    "action": "upsert",
+                    "slug": "sensors",
+                    "title": "Sensors",
+                    "summary": "Sensor notes.",
+                    "content": "Should roll back.",
+                },
+                {"action": "delete", "slug": "nonexistent_slug"},
+            ]
+        },
+    )
+    assert bad_alm.error
+    assert coord.almanac_store.get_entry("sensors") is None
 
     nb_res = await _call_tool(
         hass,
@@ -464,30 +548,26 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
     assert not nb_res.error
     assert nb_res.data["counts"]["added"] == 1
 
-    del_chk = await _call_tool(
-        hass,
-        tools,
-        "hvac_butler__update_advisor_checkins",
-        {"action": "delete", "uid": initial_checkin_uid},
-    )
-    assert not del_chk.error
-    assert del_chk.data["deleted"] is True
-
-    new_chk = await _call_tool(
+    chk_batch = await _call_tool(
         hass,
         tools,
         "hvac_butler__update_advisor_checkins",
         {
-            "action": "upsert",
-            "summary": "HVAC Advisor: Spring Check-In",
-            "description": "Swap winter rules to summer.",
-            "start": "2027-04-15",
-            "all_day": True,
-            "advisor_topic": "butler_habit_and_tuneup_review",
+            "actions": [
+                {"action": "delete", "uid": initial_checkin_uid},
+                {
+                    "action": "upsert",
+                    "summary": "HVAC Advisor: Spring Check-In",
+                    "description": "Swap winter rules to summer.",
+                    "start": "2027-04-17",
+                    "all_day": True,
+                    "advisor_topic": "butler_habit_and_tuneup_review",
+                },
+            ]
         },
     )
-    assert not new_chk.error
-    assert new_chk.data["created"] is True
+    assert not chk_batch.error
+    assert chk_batch.data["counts"] == {"added": 1, "updated": 0, "deleted": 1}
 
     # 4. Schedule read + guarded writes (Butler-owned rejected, baseline updated)
     sched_read = await _call_tool(hass, tools, "hvac_butler__get_space_schedules", {})
@@ -597,19 +677,29 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
     assert bad_restore.error
     assert "Version mismatch" in bad_restore.data["error"]
 
-    # Reject unknown uid on advisor check-in upsert (never silently duplicate)
+    # Reject unknown uid on advisor check-in batch upsert (atomic — never mutates on failure)
     bad_chk = await _call_tool(
         hass,
         tools,
         "hvac_butler__update_advisor_checkins",
         {
-            "action": "upsert",
-            "uid": "adv_does_not_exist",
-            "summary": "Should Fail",
-            "start": "2027-05-01",
+            "actions": [
+                {
+                    "action": "upsert",
+                    "summary": "Should Roll Back",
+                    "start": "2027-05-01",
+                },
+                {
+                    "action": "upsert",
+                    "uid": "adv_does_not_exist",
+                    "summary": "Should Fail",
+                    "start": "2027-05-02",
+                },
+            ]
         },
     )
     assert bad_chk.error
+    assert len(coord.calendar_store.get_advisor_checkins()) == 1
 
     # Untouched weekdays preserve 24:00:00 even if schedule.get_schedule returns dt_time.max
     collection.data["occ_storage_uid"]["tuesday"] = [
@@ -680,7 +770,11 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
             "binary_sensor.lr_motion": [
                 {"state": "off", "last_updated": start_iso, "attributes": {}},
                 {"state": "on", "last_updated": now_iso, "attributes": {}},
-            ]
+            ],
+            "person.alice": [
+                {"state": "not_home", "last_updated": start_iso, "attributes": {}},
+                {"state": "home", "last_updated": now_iso, "attributes": {}},
+            ],
         }
     )
     with patch("homeassistant.components.recorder.get_instance", return_value=fake_rec):
@@ -691,10 +785,26 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
             {
                 "start_time": start_iso,
                 "end_time": now_iso,
-                "entity_ids": ["binary_sensor.lr_motion"],
+                "entity_ids": ["binary_sensor.lr_motion", "person.alice"],
                 "include_journal_days": 2,
             },
         )
     assert not ok_hist.error
-    assert ok_hist.data["total_events"] == 2
-    assert "journal_entries" in ok_hist.data
+    assert ok_hist.data["total_events"] == 4
+    assert ok_hist.data["entities"]["person.alice"]["role"] == "person"
+    assert "recent_journal" in ok_hist.data
+    assert (
+        "before_blocks"
+        not in ok_hist.data["recent_journal"][0]["spaces"]["living_room"]
+    )
+
+    # Default entity_ids query includes person.* alongside presence sensors and alarm
+    with patch("homeassistant.components.recorder.get_instance", return_value=fake_rec):
+        default_hist = await _call_tool(
+            hass,
+            tools,
+            "hvac_butler__get_presence_history",
+            {"start_time": start_iso, "end_time": now_iso},
+        )
+    assert not default_hist.error
+    assert "person.alice" in default_hist.data["entities"]
