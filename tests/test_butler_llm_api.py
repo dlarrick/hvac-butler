@@ -138,6 +138,7 @@ async def test_butler_lookup_api_wraps_native_read_only_tools(
             "search__search",
             "homeassistant__render_template",
             "history__get_history",
+            "get_setup_help",
         }
         hist_tool = next(
             t for t in brief_with_rec.tools if t.name == "history__get_history"

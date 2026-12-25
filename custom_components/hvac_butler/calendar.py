@@ -62,7 +62,7 @@ class HvacButlerCalendarEntity(CalendarEntity):
     def event(self) -> CalendarEvent | None:
         """Return the current or next upcoming Butler calendar event."""
         ev = self._coordinator.calendar_store.get_current_or_next_event(
-            datetime.now(UTC)
+            datetime.now(UTC), include_advisor_checkins=True
         )
         return ev.to_ha_calendar_event() if ev is not None else None
 
@@ -74,7 +74,7 @@ class HvacButlerCalendarEntity(CalendarEntity):
     ) -> list[CalendarEvent]:
         """Return Butler calendar events within [start_date, end_date)."""
         events = self._coordinator.calendar_store.get_events_in_range(
-            start_date, end_date
+            start_date, end_date, include_advisor_checkins=True
         )
         return [ev.to_ha_calendar_event() for ev in events]
 

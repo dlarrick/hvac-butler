@@ -2,6 +2,7 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import type {
   ButlerSpaceSummary,
+  DueAdvisorCheckin,
   HomeAssistant,
   HomeAssistantConnection,
   HvacButlerCardConfig,
@@ -32,6 +33,7 @@ export class HvacButlerCard extends LitElement {
   @state() private _showBriefModal = false;
   @state() private _briefInitialFocus: 'general' | 'questions' = 'general';
   @state() private _pendingQuestions: PendingCalendarQuestion[] = [];
+  @state() private _dueAdvisorCheckins: DueAdvisorCheckin[] = [];
   @state() private _loading = true;
   @state() private _reconnecting = false;
   @state() private _runningPlan = false;
@@ -501,6 +503,7 @@ export class HvacButlerCard extends LitElement {
       this._entries = resp.entries || [];
       this._latestPlan = resp.latest_plan ?? null;
       this._pendingQuestions = resp.pending_questions || [];
+      this._dueAdvisorCheckins = resp.due_advisor_checkins || [];
       this._error = null;
       this._runningPlan = this._status === 'planning' || this._status === 'revising';
       if (!this._unsubUpdatedEvent) {
@@ -798,6 +801,7 @@ export class HvacButlerCard extends LitElement {
             <butler-brief-modal
               .hass=${this.hass}
               .pendingQuestions=${this._pendingQuestions}
+              .dueAdvisorCheckins=${this._dueAdvisorCheckins}
               .initialFocus=${this._briefInitialFocus}
               @close-brief=${() => {
                 this._showBriefModal = false;

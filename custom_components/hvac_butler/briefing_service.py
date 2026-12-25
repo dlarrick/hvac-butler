@@ -25,17 +25,25 @@ from .const import (
     EXTERNAL_CALENDAR_URGENT_HOURS,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
+    AlmanacActor,
     BriefingEntityCategory,
+    BriefingMode,
     BriefingSessionStatus,
     CalendarBoundaryPhase,
     ChatRole,
     ExternalEventState,
     NotebookScope,
+    TelemetryContext,
     TriageDecision,
     TriggerType,
 )
 from .external_calendars import async_fetch_external_events, mark_recurring_events
-from .prompts import build_briefing_prompt, build_calendar_triage_prompt
+from .prompts import (
+    build_briefing_context_payload,
+    build_briefing_prompt,
+    build_calendar_triage_prompt,
+)
+from .telemetry import ACTIVE_TELEMETRY_CONTEXT, measure_prompt_sections
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -210,6 +218,9 @@ async def async_delete_calendar_event(
     if not deleted:
         return False
 
+    await coordinator.async_sync_advisor_checkin_notification(
+        now_utc=dt_util.as_utc(now_local)
+    )
     coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
 
@@ -238,6 +249,7 @@ async def async_brief_butler(
     finalize: bool = False,
     user_name: str | None = None,
     session_id: str | None = None,
+    mode: BriefingMode = BriefingMode.GENERAL,
     now_local_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Run one conversational briefing turn via ai_task.generate_data."""
@@ -257,30 +269,50 @@ async def async_brief_butler(
         rec.to_question_dict()
         for rec in coordinator.external_calendars.get_pending_questions(now_local)
     ]
-    prompt = build_briefing_prompt(
-        now_iso=now_local.isoformat(),
-        today_day=today_day,
-        spaces=spaces_info,
-        entities=entities,
-        guardrails=coordinator.guardrails,
-        standing_notes=standing_notes,
-        upcoming_events=upcoming,
-        pending_calendar_questions=pending_questions,
-        location_context=coordinator._get_location_context(),
-        speaker=user_name,
-        messages=messages,
-        finalize=finalize,
+    almanac_index = (
+        coordinator.almanac_store.get_index() if mode == BriefingMode.GENERAL else []
     )
+    due_checkins = (
+        coordinator.get_due_advisor_checkins_payload(now_utc=dt_util.as_utc(now_local))
+        if mode == BriefingMode.GENERAL
+        else []
+    )
+    prompt_kwargs: dict[str, Any] = {
+        "now_iso": now_local.isoformat(),
+        "today_day": today_day,
+        "spaces": spaces_info,
+        "entities": entities,
+        "guardrails": coordinator.guardrails,
+        "standing_notes": standing_notes,
+        "upcoming_events": upcoming,
+        "pending_calendar_questions": pending_questions,
+        "location_context": coordinator._get_location_context(),
+        "speaker": user_name,
+        "almanac_index": almanac_index,
+        "due_advisor_checkins": due_checkins,
+        "mode": mode,
+        "messages": messages,
+        "finalize": finalize,
+    }
+    briefing_payload = build_briefing_context_payload(**prompt_kwargs)
+    prompt = build_briefing_prompt(**prompt_kwargs, prebuilt_payload=briefing_payload)
+    section_chars = measure_prompt_sections(prompt, briefing_payload)
+    telemetry_ctx = f"call_butler:{mode.value}"
+
     valid_space_ids = {s["space_id"] for s in spaces_info}
-    parsed = await coordinator._async_call_ai_task(
-        "hvac_butler_briefing",
-        prompt,
-        validator=lambda res: coordinator._validate_briefing_emission(
-            res, valid_space_ids
-        ),
-        enable_lookup_tools=True,
-        include_history_tool=True,
-    )
+    ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(telemetry_ctx)
+    try:
+        parsed = await coordinator._async_call_ai_task(
+            "hvac_butler_briefing",
+            prompt,
+            validator=lambda res: coordinator._validate_briefing_emission(
+                res, valid_space_ids
+            ),
+            enable_lookup_tools=True,
+            include_history_tool=True,
+        )
+    finally:
+        ACTIVE_TELEMETRY_CONTEXT.reset(ctx_tok)
     reply = str(parsed.get("reply") or "Noted.")
     ready = bool(parsed.get("ready_to_commit", False))
     actions = parsed.get("calendar_actions")
@@ -289,9 +321,19 @@ async def async_brief_butler(
     note_actions = parsed.get("note_actions")
     if not isinstance(note_actions, list):
         note_actions = []
+    almanac_actions = parsed.get("almanac_actions")
+    if not isinstance(almanac_actions, list):
+        almanac_actions = []
     question_resolutions = parsed.get("question_resolutions")
     if not isinstance(question_resolutions, list):
         question_resolutions = []
+    await coordinator.telemetry.async_record_run(
+        telemetry_ctx,
+        section_chars=section_chars,
+        changed=bool(
+            actions or note_actions or almanac_actions or question_resolutions
+        ),
+    )
     if not finalize:
         transcript = [
             *messages,
@@ -303,11 +345,13 @@ async def async_brief_butler(
                 "timestamp": now_local.isoformat(),
                 "status": BriefingSessionStatus.OPEN.value,
                 "user": user_name,
+                "mode": mode.value,
                 "messages": transcript,
                 "ready_to_commit": ready,
                 "proposed": {
                     "calendar_actions": actions,
                     "note_actions": note_actions,
+                    "almanac_actions": almanac_actions,
                     "question_resolutions": question_resolutions,
                 },
             }
@@ -317,6 +361,7 @@ async def async_brief_butler(
         "ready_to_commit": ready,
         "calendar_actions": actions,
         "note_actions": note_actions,
+        "almanac_actions": almanac_actions,
         "question_resolutions": question_resolutions,
     }
 
@@ -327,16 +372,19 @@ async def async_commit_briefing(
     proposed_actions: list[dict[str, Any]] | None = None,
     proposed_note_actions: list[dict[str, Any]] | None = None,
     proposed_question_resolutions: list[dict[str, Any]] | None = None,
+    proposed_almanac_actions: list[dict[str, Any]] | None = None,
     *,
     user_name: str | None = None,
     session_id: str | None = None,
+    mode: BriefingMode = BriefingMode.GENERAL,
     derive_space_fn: Callable[[HomeAssistant, str], tuple[str, str]],
     now_local_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Finalize and commit calendar, standing notebook & question resolution actions."""
+    """Finalize and commit calendar, standing notebook, Almanac & question resolution actions."""
     actions = list(proposed_actions or [])
     note_actions = list(proposed_note_actions or [])
     q_resolutions = list(proposed_question_resolutions or [])
+    almanac_actions = list(proposed_almanac_actions or [])
     summary_reply = ""
     finalize_ran = False
     has_user_msg = any(
@@ -344,16 +392,24 @@ async def async_commit_briefing(
         and str(m.get("content", "")).strip()
         for m in messages
     )
-    if not actions and not note_actions and not q_resolutions and has_user_msg:
+    if (
+        not actions
+        and not note_actions
+        and not q_resolutions
+        and not almanac_actions
+        and has_user_msg
+    ):
         finalize_ran = True
         final_res = await coordinator.async_brief_butler(
             messages,
             finalize=True,
             user_name=user_name,
             session_id=session_id,
+            mode=mode,
         )
         actions = list(final_res.get("calendar_actions") or [])
         note_actions = list(final_res.get("note_actions") or [])
+        almanac_actions = list(final_res.get("almanac_actions") or [])
         q_resolutions = list(final_res.get("question_resolutions") or [])
         summary_reply = str(final_res.get("reply") or "")
 
@@ -380,6 +436,14 @@ async def async_commit_briefing(
     )
     note_counts, affected_notes = await coordinator.notebook_store.async_apply_actions(
         note_actions, now=now_local, valid_space_ids=valid_space_ids
+    )
+    (
+        almanac_counts,
+        affected_almanac,
+    ) = await coordinator.almanac_store.async_apply_actions(
+        almanac_actions,
+        updated_by=AlmanacActor.CALL_BUTLER,
+        now_utc=dt_util.as_utc(now_local),
     )
 
     # Resolve any external calendar questions addressed in the briefing
@@ -436,6 +500,9 @@ async def async_commit_briefing(
             await coordinator.external_calendars.async_save()
             await coordinator.async_sync_urgent_notification()
 
+    await coordinator.async_sync_advisor_checkin_notification(
+        now_utc=dt_util.as_utc(now_local)
+    )
     coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
 
@@ -477,20 +544,23 @@ async def async_commit_briefing(
             "proposed": {
                 "calendar_actions": actions,
                 "note_actions": note_actions,
+                "almanac_actions": almanac_actions,
                 "question_resolutions": q_resolutions,
             },
             "committed": {
                 "calendar": counts,
                 "notes": note_counts,
+                "almanac": almanac_counts,
                 "questions_resolved": resolved_questions,
                 "triggered_reeval": triggered_reeval,
             },
             "affected_events": [ev.to_prompt_dict() for ev in affected],
             "affected_notes": [n.to_prompt_dict() for n in affected_notes],
+            "affected_almanac": [e.to_index_dict() for e in affected_almanac],
         }
     )
     _LOGGER.info(
-        "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, questions_resolved=%d, triggered_reeval=%s",
+        "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, almanac +%d/~%d/-%d, questions_resolved=%d, triggered_reeval=%s",
         user_name or "unknown",
         counts["added"],
         counts["updated"],
@@ -498,6 +568,9 @@ async def async_commit_briefing(
         note_counts["added"],
         note_counts["updated"],
         note_counts["deleted"],
+        almanac_counts["added"],
+        almanac_counts["updated"],
+        almanac_counts["deleted"],
         resolved_questions,
         triggered_reeval,
     )
@@ -505,6 +578,7 @@ async def async_commit_briefing(
     return {
         "committed": counts,
         "notes_committed": note_counts,
+        "almanac_committed": almanac_counts,
         "questions_resolved": resolved_questions,
         "summary_reply": summary_reply,
         "triggered_reeval": triggered_reeval,
@@ -745,6 +819,10 @@ async def async_scan_external_calendars(
                 existing_butler_events=existing_butler,
             )
             valid_space_ids = {s["space_id"] for s in spaces_info}
+            triage_failed = False
+            triage_ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(
+                TelemetryContext.CALENDAR_TRIAGE.value
+            )
             try:
                 parsed = await coordinator._async_call_ai_task(
                     "hvac_butler_calendar_triage",
@@ -754,8 +832,11 @@ async def async_scan_external_calendars(
                     ),
                 )
             except Exception as err:  # noqa: BLE001 - calendar triage must never crash loop
+                triage_failed = True
                 _LOGGER.warning("External calendar AI triage failed: %s", err)
                 parsed = {}
+            finally:
+                ACTIVE_TELEMETRY_CONTEXT.reset(triage_ctx_tok)
 
             decisions = (
                 parsed.get("decisions")
@@ -763,6 +844,23 @@ async def async_scan_external_calendars(
                 and isinstance(parsed.get("decisions"), list)
                 else []
             )
+            if not triage_failed:
+                await coordinator.telemetry.async_record_run(
+                    TelemetryContext.CALENDAR_TRIAGE.value,
+                    section_chars=measure_prompt_sections(
+                        prompt,
+                        {
+                            "standing_notes": standing_notes,
+                            "existing_calendar_events": existing_butler,
+                        },
+                    ),
+                    changed=any(
+                        isinstance(d, dict)
+                        and str(d.get("decision") or "").strip().lower()
+                        != TriageDecision.IGNORE
+                        for d in decisions
+                    ),
+                )
 
             for dec in decisions:
                 if not isinstance(dec, dict):

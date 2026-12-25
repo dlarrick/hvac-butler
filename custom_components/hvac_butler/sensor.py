@@ -38,6 +38,7 @@ async def async_setup_entry(
             HvacButlerDailyPlanSummarySensor(coordinator),
             HvacButlerIntradayExplanationSensor(coordinator),
             HvacButlerNotebookSensor(coordinator),
+            HvacButlerAlmanacSensor(coordinator),
         ]
     )
 
@@ -225,4 +226,26 @@ class HvacButlerNotebookSensor(HvacButlerSensorBase):
         space_names = self.coordinator.get_space_name_map()
         return {
             "markdown": self.coordinator.notebook_store.format_markdown(space_names),
+        }
+
+
+class HvacButlerAlmanacSensor(HvacButlerSensorBase):
+    """Exposes the co-managed House Almanac (Markdown-card ready, unrecorded body)."""
+
+    _attr_translation_key = "almanac"
+    _attr_icon = "mdi:book-open-page-variant-outline"
+    _unrecorded_attributes = frozenset({"markdown"})
+
+    def __init__(self, coordinator: HvacButlerCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry_id}_almanac"
+
+    @property
+    def native_value(self) -> int:
+        return len(self.coordinator.almanac_store.entries)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "markdown": self.coordinator.almanac_store.format_markdown(),
         }

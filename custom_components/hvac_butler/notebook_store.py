@@ -477,3 +477,22 @@ class ButlerNotebookStore:
             await self.async_save()
 
         return counts, affected
+
+    @staticmethod
+    def validate_notes(raw_notes: list[dict[str, Any]]) -> list[ButlerNote]:
+        """Validate a full replacement note list without mutating state."""
+        validated: list[ButlerNote] = []
+        for idx, raw in enumerate(raw_notes):
+            note = ButlerNote.from_storage_dict(raw)
+            if note is None:
+                raise ValueError(f"Invalid notebook entry at index {idx}.")
+            validated.append(note)
+        return validated
+
+    async def async_replace_all(self, raw_notes: list[dict[str, Any]]) -> int:
+        """Replace all notebook entries atomically (used by version-gated backup restore)."""
+        validated = self.validate_notes(raw_notes)
+        self._notes = validated
+        self._loaded = True
+        await self.async_save()
+        return len(validated)

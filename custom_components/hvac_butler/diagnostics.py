@@ -71,6 +71,7 @@ async def async_get_config_entry_diagnostics(
     payload["notebook"] = [
         n.to_storage_dict() for n in coordinator.notebook_store.notes
     ]
+    payload["almanac"] = [e.to_dict() for e in coordinator.almanac_store.entries]
     payload["calendar_events"] = [
         asdict(ev) for ev in coordinator.calendar_store.events
     ]
@@ -86,4 +87,5 @@ async def async_get_config_entry_diagnostics(
     }
     payload["recent_journal"] = recent_entries
     payload["recent_briefings"] = coordinator.journal.get_briefings(limit=25)
+    payload["telemetry"] = coordinator.telemetry.get_dual_window_summary()
     return payload

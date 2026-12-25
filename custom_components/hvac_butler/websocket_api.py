@@ -9,7 +9,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util.hass_dict import HassKey
 
-from .const import DOMAIN, EVENT_BUTLER_UPDATED, ButlerStatus, ChatRole
+from .const import DOMAIN, EVENT_BUTLER_UPDATED, BriefingMode, ButlerStatus, ChatRole
 from .coordinator import HvacButlerCoordinator
 
 _WS_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}.websocket_registered")
@@ -74,6 +74,7 @@ def ws_get_journal(
             "entries": entries,
             "latest_plan": latest_plan,
             "pending_questions": coordinator.get_pending_questions_payload(),
+            "due_advisor_checkins": coordinator.get_due_advisor_checkins_payload(),
         },
     )
 
@@ -178,6 +179,9 @@ def ws_subscribe(
             )
         ],
         vol.Optional("session_id"): str,
+        vol.Optional("mode", default=BriefingMode.GENERAL.value): vol.In(
+            [m.value for m in BriefingMode]
+        ),
     }
 )
 @websocket_api.async_response
@@ -195,11 +199,13 @@ async def ws_brief_butler(
         return
 
     user_name = connection.user.name if connection.user is not None else None
+    mode = BriefingMode(msg.get("mode", BriefingMode.GENERAL.value))
     try:
         result = await coordinator.async_brief_butler(
             msg["messages"],
             user_name=user_name,
             session_id=msg.get("session_id"),
+            mode=mode,
         )
     except Exception as err:
         connection.send_error(msg["id"], "brief_failed", str(err).splitlines()[0][:240])
@@ -221,8 +227,12 @@ async def ws_brief_butler(
         ],
         vol.Optional("calendar_actions", default=[]): list,
         vol.Optional("note_actions", default=[]): list,
+        vol.Optional("almanac_actions", default=[]): list,
         vol.Optional("question_resolutions", default=[]): list,
         vol.Optional("session_id"): str,
+        vol.Optional("mode", default=BriefingMode.GENERAL.value): vol.In(
+            [m.value for m in BriefingMode]
+        ),
     }
 )
 @websocket_api.async_response
@@ -231,7 +241,7 @@ async def ws_brief_commit(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Finalize and commit calendar & notebook notes from a 'Call Butler' conversation."""
+    """Finalize and commit calendar, notebook & Almanac notes from a 'Call Butler' conversation."""
     coordinator = _get_coordinator(hass)
     if coordinator is None:
         connection.send_error(
@@ -240,14 +250,17 @@ async def ws_brief_commit(
         return
 
     user_name = connection.user.name if connection.user is not None else None
+    mode = BriefingMode(msg.get("mode", BriefingMode.GENERAL.value))
     try:
         result = await coordinator.async_commit_briefing(
             msg["messages"],
             proposed_actions=msg.get("calendar_actions") or [],
             proposed_note_actions=msg.get("note_actions") or [],
             proposed_question_resolutions=msg.get("question_resolutions") or [],
+            proposed_almanac_actions=msg.get("almanac_actions") or [],
             user_name=user_name,
             session_id=msg.get("session_id"),
+            mode=mode,
         )
     except Exception as err:
         connection.send_error(

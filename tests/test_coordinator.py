@@ -909,7 +909,7 @@ async def test_nightly_plan_at_2100_preserves_earlier_today_and_clears_yesterday
     await hass.async_block_till_done()
 
     # Tuesday 2026-11-24 21:00 local time
-    fake_now = datetime(2026, 11, 24, 21, 0, 0)
+    fake_now = datetime(2026, 11, 24, 21, 0, 0, tzinfo=UTC)
     with patch(
         "custom_components.hvac_butler.coordinator.dt_util.now", return_value=fake_now
     ):

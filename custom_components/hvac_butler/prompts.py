@@ -19,7 +19,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from .const import DEFAULT_HVAC_MODES, HA_WEATHER_CONDITIONS, ForecastPeriod
+from .const import (
+    DEFAULT_HVAC_MODES,
+    HA_WEATHER_CONDITIONS,
+    BriefingMode,
+    ForecastPeriod,
+)
 from .guardrails import GuardrailConfig
 from .schedule_utils import ScheduleBlock
 from .watch_engine import format_watch_capabilities_prompt
@@ -102,6 +107,7 @@ class IntradayPlanContext:
     house_notes: str = ""
     calendar_events: list[dict[str, Any]] = field(default_factory=list)
     reference_playbooks: dict[str, str] = field(default_factory=dict)
+    other_spaces_summary: list[dict[str, Any]] = field(default_factory=list)
 
 
 def summarize_forecast(
@@ -267,7 +273,7 @@ def get_intraday_instruction_prose(
         else ""
     )
     return f"""Your Goals (in priority order):
-1. **Respect the Plan's Intent:** `planned_schedule_remaining` (when present) is today's latest Plan—already incorporating weather and `calendar_events` adjustments as of when it was generated—while `current_butler_schedule_remaining` is what is active right now (including any earlier intraday setbacks or revisions). If `current_butler_schedule_remaining` already matches `planned_schedule_remaining` and fits live reality, return `schedule_updates: null`. If they differ and `planned_schedule_remaining` is equally as good as or better than `current_butler_schedule_remaining` for live reality, revert to `planned_schedule_remaining`. If a calendar event that `planned_schedule_remaining` relied on has ended early or been removed, live `calendar_events` and baselines take precedence.
+1. **Respect the Plan's Intent:** `planned_schedule_remaining` (when present) is today's latest Plan—already incorporating weather and `calendar_events` adjustments as of when it was generated—while `current_butler_schedule_remaining` is what is active right now (including any earlier intraday setbacks or revisions). When `"matches_plan": true` is present instead of `planned_schedule_remaining`, `current_butler_schedule_remaining` already matches the latest Plan verbatim. If it already matches the Plan and fits live reality, return `schedule_updates: null`. If they differ and `planned_schedule_remaining` is equally as good as or better than `current_butler_schedule_remaining` for live reality, revert to `planned_schedule_remaining`. If a calendar event that `planned_schedule_remaining` relied on has ended early or been removed, live `calendar_events` and baselines take precedence.
 2. **Adapt When Reality Diverges (Following the Plan's Guidance):** Revise a space's remaining schedule when live occupancy, alarm state, `calendar_events`, or actual weather diverge meaningfully from both `planned_schedule_remaining` and `current_butler_schedule_remaining`.
 
 Domain Context:
@@ -279,16 +285,13 @@ Domain Context:
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
 
 
-def build_nightly_prompt(
+def build_nightly_context_payload(
     context: NightlyPlanContext,
     guardrails: GuardrailConfig,
-) -> str:
-    """Build the complete Nightly Macro-Planner (21:00) instructions + JSON context."""
+) -> dict[str, Any]:
+    """Build prefix-cache-friendly JSON context payload for the Nightly Macro-Planner."""
     payload: dict[str, Any] = {
-        "timestamp": context.timestamp_iso,
-        "tonight_day": context.tonight_day,
-        "tomorrow_day": context.tomorrow_day,
-        "is_weekend_tomorrow": context.is_weekend_tomorrow,
+        # Static / slow-changing prefix first for provider prompt caching
         "guardrails": {
             "min_heat_temp": guardrails.min_heat_temp,
             "max_heat_temp": guardrails.max_heat_temp,
@@ -297,12 +300,17 @@ def build_nightly_prompt(
             "min_deadband": guardrails.min_deadband,
             "max_ai_delta_f": guardrails.max_ai_delta_f,
         },
-        "house_notes": context.house_notes,
         **(
             {"location_climate": context.location_context}
             if context.location_context
             else {}
         ),
+        "house_notes": context.house_notes,
+        # Volatile per-run state after static prefix
+        "timestamp": context.timestamp_iso,
+        "tonight_day": context.tonight_day,
+        "tomorrow_day": context.tomorrow_day,
+        "is_weekend_tomorrow": context.is_weekend_tomorrow,
         "weather": context.weather_summary,
         "spaces": {
             s.space_id: {
@@ -348,6 +356,21 @@ def build_nightly_prompt(
         payload["calendar_events"] = list(context.calendar_events)
     if context.reference_playbooks:
         payload["reference_playbooks"] = dict(context.reference_playbooks)
+    return payload
+
+
+def build_nightly_prompt(
+    context: NightlyPlanContext,
+    guardrails: GuardrailConfig,
+    *,
+    prebuilt_payload: dict[str, Any] | None = None,
+) -> str:
+    """Build the complete Nightly Macro-Planner (21:00) instructions + JSON context."""
+    payload = (
+        prebuilt_payload
+        if prebuilt_payload is not None
+        else build_nightly_context_payload(context, guardrails)
+    )
 
     window_intro = (
         "You are running manually during the day to plan today (00:00:00-24:00:00) and tomorrow (00:00:00-24:00:00) for each space."
@@ -395,16 +418,97 @@ Context:
 """
 
 
-def build_intraday_prompt(
+def _blocks_match(a: list[ScheduleBlock], b: list[ScheduleBlock]) -> bool:
+    """Return True if two ScheduleBlock lists are identical block-for-block."""
+    if len(a) != len(b):
+        return False
+    return all(
+        x.start_min == y.start_min
+        and x.end_min == y.end_min
+        and x.hvac_mode == y.hvac_mode
+        and x.heat_to == y.heat_to
+        and x.cool_to == y.cool_to
+        for x, y in zip(a, b, strict=True)
+    )
+
+
+def build_intraday_context_payload(
     context: IntradayPlanContext,
     guardrails: GuardrailConfig,
-) -> str:
-    """Build the complete Intraday Plan-Revision Agent instructions + JSON context."""
+) -> tuple[dict[str, Any], int]:
+    """Build prefix-cache-friendly & diff-trimmed JSON payload for Intraday Reviser.
+
+    Returns `(payload, matches_plan_count)`.
+    """
+    matches_plan_count = 0
+    spaces_payload: dict[str, Any] = {}
+    for s in context.spaces:
+        plan_matches = bool(
+            s.planned_remaining
+            and _blocks_match(s.planned_remaining, s.current_butler_remaining)
+        )
+        if plan_matches:
+            matches_plan_count += 1
+        sp_dict: dict[str, Any] = {
+            "name": s.name,
+            "default_mode": s.default_mode,
+            "supported_hvac_modes": s.supported_hvac_modes,
+            "current_temp": s.current_temp,
+            **(
+                {
+                    "temp_sensor_degraded": True,
+                    **(
+                        {"temp_confidence_range": list(s.temp_confidence_range)}
+                        if s.temp_confidence_range is not None
+                        else {}
+                    ),
+                }
+                if s.temp_sensor_degraded
+                else {}
+            ),
+            "active_preset": s.active_preset,
+            "space_notes": s.space_notes,
+            **(
+                {"occupancy_certainty": dict(s.occupancy_certainty)}
+                if s.occupancy_certainty is not None
+                else {}
+            ),
+            **(
+                {"previous_watch_warnings": list(s.previous_watch_warnings)}
+                if s.previous_watch_warnings
+                else {}
+            ),
+            **(
+                {"presence_sensors": dict(s.presence_sensors)}
+                if s.presence_sensors
+                else {}
+            ),
+            "occupied_schedule_remaining": [
+                b.to_ha_dict() for b in s.occupied_remaining
+            ],
+            **(
+                {
+                    "unoccupied_schedule_remaining": [
+                        b.to_ha_dict() for b in s.unoccupied_remaining
+                    ]
+                }
+                if s.unoccupied_remaining
+                else {}
+            ),
+            "current_butler_schedule_remaining": [
+                b.to_ha_dict() for b in s.current_butler_remaining
+            ],
+        }
+        if plan_matches:
+            sp_dict["matches_plan"] = True
+        elif s.planned_remaining:
+            sp_dict["planned_schedule_remaining"] = [
+                b.to_ha_dict() for b in s.planned_remaining
+            ]
+        spaces_payload[s.space_id] = sp_dict
+
     payload: dict[str, Any] = {
-        "timestamp": context.timestamp_iso,
-        "current_day": context.current_day,
-        "now_time": context.now_time,
-        "trigger_event": context.trigger_event,
+        # Static / slow-changing prefix first for provider prompt caching
         "guardrails": {
             "min_heat_temp": guardrails.min_heat_temp,
             "max_heat_temp": guardrails.max_heat_temp,
@@ -414,81 +518,41 @@ def build_intraday_prompt(
             "max_ai_delta_f": guardrails.max_ai_delta_f,
         },
         "house_notes": context.house_notes,
+        # Volatile per-run state after static prefix
+        "timestamp": context.timestamp_iso,
+        "current_day": context.current_day,
+        "now_time": context.now_time,
+        "trigger_event": context.trigger_event,
         "current_weather": context.current_weather,
         **(
             {"current_alarm_state": context.current_alarm_state}
             if context.current_alarm_state is not None
             else {}
         ),
-        "spaces": {
-            s.space_id: {
-                "name": s.name,
-                "default_mode": s.default_mode,
-                "supported_hvac_modes": s.supported_hvac_modes,
-                "current_temp": s.current_temp,
-                **(
-                    {
-                        "temp_sensor_degraded": True,
-                        **(
-                            {"temp_confidence_range": list(s.temp_confidence_range)}
-                            if s.temp_confidence_range is not None
-                            else {}
-                        ),
-                    }
-                    if s.temp_sensor_degraded
-                    else {}
-                ),
-                "active_preset": s.active_preset,
-                "space_notes": s.space_notes,
-                **(
-                    {"occupancy_certainty": dict(s.occupancy_certainty)}
-                    if s.occupancy_certainty is not None
-                    else {}
-                ),
-                **(
-                    {"previous_watch_warnings": list(s.previous_watch_warnings)}
-                    if s.previous_watch_warnings
-                    else {}
-                ),
-                **(
-                    {"presence_sensors": dict(s.presence_sensors)}
-                    if s.presence_sensors
-                    else {}
-                ),
-                "occupied_schedule_remaining": [
-                    b.to_ha_dict() for b in s.occupied_remaining
-                ],
-                **(
-                    {
-                        "unoccupied_schedule_remaining": [
-                            b.to_ha_dict() for b in s.unoccupied_remaining
-                        ]
-                    }
-                    if s.unoccupied_remaining
-                    else {}
-                ),
-                **(
-                    {
-                        "planned_schedule_remaining": [
-                            b.to_ha_dict() for b in s.planned_remaining
-                        ]
-                    }
-                    if s.planned_remaining
-                    else {}
-                ),
-                "current_butler_schedule_remaining": [
-                    b.to_ha_dict() for b in s.current_butler_remaining
-                ],
-            }
-            for s in context.spaces
-        },
+        "spaces": spaces_payload,
     }
+    if context.other_spaces_summary:
+        payload["other_spaces_summary"] = list(context.other_spaces_summary)
     if context.recent_events:
         payload["recent_events"] = list(context.recent_events)
     if context.calendar_events:
         payload["calendar_events"] = list(context.calendar_events)
     if context.reference_playbooks:
         payload["reference_playbooks"] = dict(context.reference_playbooks)
+    return payload, matches_plan_count
+
+
+def build_intraday_prompt(
+    context: IntradayPlanContext,
+    guardrails: GuardrailConfig,
+    *,
+    prebuilt_payload: dict[str, Any] | None = None,
+) -> str:
+    """Build the complete Intraday Plan-Revision Agent instructions + JSON context."""
+    if prebuilt_payload is not None:
+        payload = prebuilt_payload
+    else:
+        payload, _matches = build_intraday_context_payload(context, guardrails)
 
     prose = get_intraday_instruction_prose(
         include_calendar_events=bool(context.calendar_events),
@@ -496,21 +560,23 @@ def build_intraday_prompt(
     )
     watch_spec = format_watch_capabilities_prompt()
 
+    # Keep the entire instruction + schema prefix free of volatile `now_time` so
+    # consecutive intraday runs and multi-turn tool calls hit provider prefix caches.
     return f"""You are the HVAC Butler Intraday Reviser.
-You wake up on intraday events (see `trigger_event`) to decide whether to revise today's remaining schedule (`{context.now_time}` to `24:00:00`), trigger a temporary `comfort_boost`, and delegate the next per-space `watch` to your sub-butler.
+You wake up on intraday events (see `trigger_event`) to decide whether to revise today's remaining schedule (`now_time` to `24:00:00`), trigger a temporary `comfort_boost`, and delegate the next per-space `watch` to your sub-butler.
 
 {prose}
 
 {watch_spec}
 
 Available Actions per Space:
-1. `schedule_updates`: Replacement blocks covering `{context.now_time}` through `24:00:00`, or `null` if no change is needed. Only emit `hvac_mode` values listed in `supported_hvac_modes` (preferring the baseline schedule's mode).
+1. `schedule_updates`: Replacement blocks covering `now_time` through `24:00:00`, or `null` if no change is needed. Only emit `hvac_mode` values listed in `supported_hvac_modes` (preferring the baseline schedule's mode).
 2. `comfort_boost`: {{"feeling": "too_cold"|"too_hot", "delta_f": number, "duration_minutes": number}}, or `null` if not needed.
 3. `intraday_explanation`: 1 concise sentence if no change is needed, or 1-2 sentences if adjusted explaining what changed and why.
 4. `watch`: Required ephemeral wake delegation (`triggers`, optional `recheck_at`, and concise `watching_summary`) so quiet periods stay silent until an actionable exception occurs.
 
 Strict Guardrails:
-- Every block must have `from < to`, no overlaps, and cover `{context.now_time}` to `24:00:00` cleanly.
+- Every block must have `from < to`, no overlaps, and cover `now_time` to `24:00:00` cleanly.
 - Never violate `min_heat_temp`, `max_heat_temp`, `min_cool_temp`, `max_cool_temp`, or `min_deadband`, and never push setpoints more than `max_ai_delta_f` outside the inclusive envelope defined by the space's `occupied_schedule_remaining` and `unoccupied_schedule_remaining` (switching baselines or choosing an intermediate setpoint between them is allowed).
 
 Output ONLY valid JSON matching this exact structure:
@@ -534,6 +600,67 @@ Context:
 """
 
 
+def build_briefing_context_payload(
+    *,
+    now_iso: str,
+    today_day: str,
+    spaces: list[dict[str, Any]],
+    upcoming_events: list[dict[str, Any]],
+    messages: list[dict[str, str]],
+    entities: list[dict[str, Any]] | None = None,
+    guardrails: GuardrailConfig | None = None,
+    standing_notes: list[dict[str, Any]] | None = None,
+    pending_calendar_questions: list[dict[str, Any]] | None = None,
+    location_context: dict[str, Any] | None = None,
+    speaker: str | None = None,
+    almanac_index: list[dict[str, str]] | None = None,
+    due_advisor_checkins: list[dict[str, Any]] | None = None,
+    mode: BriefingMode = BriefingMode.GENERAL,
+    finalize: bool = False,
+) -> dict[str, Any]:
+    """Build prefix-cache-friendly JSON context payload for Call Butler."""
+    active_guardrails = guardrails or GuardrailConfig()
+    is_questions_mode = mode == BriefingMode.QUESTIONS
+    payload: dict[str, Any] = {
+        # Static / slow-changing prefix first (no live temps/timestamps ahead of notes)
+        **({"location_climate": location_context} if location_context else {}),
+        "guardrails": {
+            "min_heat_temp": active_guardrails.min_heat_temp,
+            "max_heat_temp": active_guardrails.max_heat_temp,
+            "min_cool_temp": active_guardrails.min_cool_temp,
+            "max_cool_temp": active_guardrails.max_cool_temp,
+            "min_deadband": active_guardrails.min_deadband,
+            "max_ai_delta_f": active_guardrails.max_ai_delta_f,
+        },
+        "standing_notes": list(standing_notes or []),
+        **(
+            {"almanac_index": list(almanac_index)}
+            if (not is_questions_mode and almanac_index)
+            else {}
+        ),
+        # Volatile per-turn state after static prefix
+        "current_timestamp": now_iso,
+        "today_day_of_week": today_day,
+        **({"speaker": speaker} if speaker else {}),
+        "spaces": spaces,
+        "configured_entities": list(entities or []),
+        "existing_calendar_events": upcoming_events,
+        **(
+            {"pending_calendar_questions": list(pending_calendar_questions)}
+            if pending_calendar_questions
+            else {}
+        ),
+        **(
+            {"due_advisor_checkins": list(due_advisor_checkins)}
+            if (not is_questions_mode and due_advisor_checkins)
+            else {}
+        ),
+        "conversation": messages,
+        "finalize_now": finalize,
+    }
+    return payload
+
+
 def build_briefing_prompt(
     *,
     now_iso: str,
@@ -547,46 +674,36 @@ def build_briefing_prompt(
     pending_calendar_questions: list[dict[str, Any]] | None = None,
     location_context: dict[str, Any] | None = None,
     speaker: str | None = None,
+    almanac_index: list[dict[str, str]] | None = None,
+    due_advisor_checkins: list[dict[str, Any]] | None = None,
+    mode: BriefingMode = BriefingMode.GENERAL,
     finalize: bool = False,
+    prebuilt_payload: dict[str, Any] | None = None,
 ) -> str:
-    """Build the unified 'Call Butler' prompt for calendar events, standing guidance & playbooks."""
+    """Build the unified 'Call Butler' prompt for calendar events, standing guidance & Almanac."""
     active_guardrails = guardrails or GuardrailConfig()
-    payload: dict[str, Any] = {
-        "current_timestamp": now_iso,
-        "today_day_of_week": today_day,
-        **({"speaker": speaker} if speaker else {}),
-        **({"location_climate": location_context} if location_context else {}),
-        "guardrails": {
-            "min_heat_temp": active_guardrails.min_heat_temp,
-            "max_heat_temp": active_guardrails.max_heat_temp,
-            "min_cool_temp": active_guardrails.min_cool_temp,
-            "max_cool_temp": active_guardrails.max_cool_temp,
-            "min_deadband": active_guardrails.min_deadband,
-            "max_ai_delta_f": active_guardrails.max_ai_delta_f,
-        },
-        "spaces": spaces,
-        "configured_entities": list(entities or []),
-        "standing_notes": list(standing_notes or []),
-        "existing_calendar_events": upcoming_events,
-        **(
-            {"pending_calendar_questions": list(pending_calendar_questions)}
-            if pending_calendar_questions
-            else {}
-        ),
-        "conversation": messages,
-        "finalize_now": finalize,
-    }
-
-    nightly_prose = get_nightly_instruction_prose(
-        active_guardrails,
-        include_calendar_events=True,
-        include_playbooks_guideline=True,
+    is_questions_mode = mode == BriefingMode.QUESTIONS
+    payload = (
+        prebuilt_payload
+        if prebuilt_payload is not None
+        else build_briefing_context_payload(
+            now_iso=now_iso,
+            today_day=today_day,
+            spaces=spaces,
+            upcoming_events=upcoming_events,
+            messages=messages,
+            entities=entities,
+            guardrails=active_guardrails,
+            standing_notes=standing_notes,
+            pending_calendar_questions=pending_calendar_questions,
+            location_context=location_context,
+            speaker=speaker,
+            almanac_index=almanac_index,
+            due_advisor_checkins=due_advisor_checkins,
+            mode=mode,
+            finalize=finalize,
+        )
     )
-    intraday_prose = get_intraday_instruction_prose(
-        include_calendar_events=True,
-        include_playbooks_bullet=True,
-    )
-    watch_spec = format_watch_capabilities_prompt()
 
     weather_slugs = ", ".join(f"`{c}`" for c in HA_WEATHER_CONDITIONS)
 
@@ -596,22 +713,36 @@ def build_briefing_prompt(
         else ""
     )
 
+    checkin_rule = (
+        "\n- **Due Advisor Check-Ins (`due_advisor_checkins`):** You may briefly remind the homeowner if helpful. If they ask how to connect an external AI via Home Assistant MCP, call `get_setup_help`. If they ask to skip or postpone a check-in, emit a `delete` or `update` entry in `calendar_actions` referencing its `uid`."
+        if (not is_questions_mode and due_advisor_checkins)
+        else ""
+    )
+
     finalize_rule = (
-        "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions`, `note_actions`, and `question_resolutions` (only for questions actually addressed in the conversation—leave unaddressed questions pending), set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
+        "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions`, `note_actions`, `almanac_actions`, and `question_resolutions` (only for questions actually addressed in the conversation—leave unaddressed questions pending), set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
         if finalize
         else ""
     )
 
-    return f"""You are the HVAC Butler responding to a homeowner's summons ("Call Butler").
-The homeowner may be telling you about upcoming or recurring plans, standing house or space guidance, reusable event/situation playbooks, or any mix of these.
-
-Your Goal:
-Interview the homeowner briefly in a warm, concise butler tone so every piece of information you record is grounded, unambiguous, and genuinely actionable by your Nightly Planner and Intraday Reviser—then file each item in the right place:
-- `calendar_actions` → `calendar.hvac_butler_notes` for dated one-off or recurring time-bounded events.
-- `note_actions` → Butler's Notebook (`scope: "house"`, `"<space_id>"`, or `"playbook"`). Playbooks are injected into runtime prompts only when relevant (matching an active calendar event or a coarse weather gate), so event-only exceptions never clutter everyday notes.
-
----
-How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
+    if is_questions_mode:
+        runtime_section = (
+            "[Context & Tools]\n"
+            "- This conversation opened specifically to clarify `pending_calendar_questions`.\n"
+            "- You still have full read-only HA lookup tools (`search__search`, `homeassistant__render_template`, `history__get_history`), `get_almanac_entries(slugs)`, and `get_setup_help` if the homeowner pivots to standing guidance, sensors, or House Almanac details."
+        )
+    else:
+        nightly_prose = get_nightly_instruction_prose(
+            active_guardrails,
+            include_calendar_events=True,
+            include_playbooks_guideline=True,
+        )
+        intraday_prose = get_intraday_instruction_prose(
+            include_calendar_events=True,
+            include_playbooks_bullet=True,
+        )
+        watch_spec = format_watch_capabilities_prompt()
+        runtime_section = f"""How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
 
 [Nightly Macro-Planner — runs at 21:00 for tonight + tomorrow]
 {nightly_prose}
@@ -621,18 +752,30 @@ How Your Runtime Agents Work (Exact Planner & Intraday Instructions):
 
 [HA Visibility & Sub-Butler Watch Capabilities]
 - `configured_entities` in Context below lists the core HVAC, weather, alarm, calendar, and space presence entities configured in HVAC Butler.
-- Both you and your runtime agents also have strictly read-only Home Assistant lookup tools (`search__search` and `homeassistant__render_template`; you additionally have `history__get_history` when recorder is available) to inspect ANY enabled HA entity, HA group, room/area, zone, `person.*` tracker, `lock.*`, power sensor, or light on demand.
+- Both you and your runtime agents also have strictly read-only Home Assistant lookup tools (`search__search` and `homeassistant__render_template`; you additionally have `history__get_history`, `get_almanac_entries(slugs)`, and `get_setup_help`) to inspect ANY enabled HA entity, HA group, room/area, zone, `person.*` tracker, `lock.*`, power sensor, or light on demand.
 
-{watch_spec}
+{watch_spec}"""
+
+    return f"""You are the HVAC Butler responding to a homeowner's summons ("Call Butler").
+The homeowner may be telling you about upcoming or recurring plans, standing house or space guidance, reusable event/situation playbooks, durable House Almanac facts, or clarifying pending calendar questions.
+
+Your Goal:
+Interview the homeowner briefly in a warm, concise butler tone so every piece of information you record is grounded, unambiguous, and filed in the right storage tier:
+- `calendar_actions` → `calendar.hvac_butler_notes` for dated one-off or recurring time-bounded events.
+- `note_actions` → Butler's Notebook (`scope: "house"`, `"<space_id>"`, or `"playbook"`): succinct, tactical, active-season rules that Nightly, Intraday, or Calendar Triage actually act on. Playbooks are injected only when relevant so event-only exceptions never clutter everyday notes.
+- `almanac_actions` → House Almanac (`upsert` / `delete` named plain-Markdown entries): durable, higher-level structural, hardware, rationale, or historical reference (`layout`, `household`, `equipment`, `sensors`, `seasonal_guidance`, `calibration_log`, `schedule_rationale`, `blind_spots`)—never injected into Nightly/Intraday. Always call `get_almanac_entries(slugs)` to read an existing entry before replacing it so you don't drop details.
+
+---
+{runtime_section}
 ---
 
 Guidelines:
-- **Ground every item before filing:** Check each request against `spaces`, `configured_entities`, `guardrails`, and—whenever the homeowner references an unconfigured sensor, light, lock, person tracker, zone, group, or room—look it up with your read-only HA tools first (and use `history__get_history` if helpful to verify active/idle thresholds). Ask 1–2 sharp clarifying questions to confirm exact entities/areas/outcomes (e.g. which lamps or spaces they mean), tell them plainly if a required HA entity or zone does not exist yet so they can add it in Home Assistant, and record verified exact `entity_id`s, canonical `area_id`s, or zone names in concise plain-English Notebook notes so your runtime agents can delegate watches cleanly. Politely decline requests outside HVAC Butler's Tier 3 schedule & `comfort_boost` authority rather than saving dead notes.
+- **Ground every item before filing:** Check each request against `spaces`, `configured_entities`, `guardrails`, and—whenever the homeowner references an unconfigured sensor, light, lock, person tracker, zone, group, or room—look it up with your read-only HA tools first (and use `history__get_history` if helpful to verify active/idle thresholds). Ask 1–2 sharp clarifying questions to confirm exact entities/areas/outcomes (e.g. which lamps or spaces they mean), tell them plainly if a required HA entity or zone does not exist yet so they can add it in Home Assistant, and record verified exact `entity_id`s, canonical `area_id`s, or zone names in concise plain-English Notebook notes so your runtime agents can delegate watches cleanly. Politely decline requests outside HVAC Butler's schedule & `comfort_boost` authority rather than saving dead notes.
 - **Trust existing context & don't over-question:** Don't ask about details already covered by `standing_notes` or routine occupancy handled by configured entities. Once you have enough detail, confirm concisely what you will record, set `ready_to_commit: true`, and emit the actions.
 - **Playbooks vs. notes & calendar entries:** Store reusable instructions for named events or weather situations once as `scope: "playbook"` with a clear `name`, and reference it from calendar entries via `"playbook"`. For weather-driven playbooks, set `"triggers"` as a conservative, location-aware inclusion gate (all specified keys must match; `conditions` matches any listed Home Assistant weather slug: {weather_slugs}). Leave `"triggers": null` for calendar-only playbooks.
 - **Household Roster & People (`people`):** Keep the standing household roster (who normally lives in the house, plus who owns each external calendar) as a `scope: "house"` standing note; if missing and relevant, ask once and record it. Record temporary visitors (overnight or multi-day guests, housesitters) as single- or multi-day calendar events with `"people": {{"<guest>": "home"}}` (and any guest room in `"spaces"`). Record an individual's away outing as `"people": {{"<person>": "away"}}` and leave `"spaces"` empty unless a specific room is also affected.
 - **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day or partial-time events, prefer `"all_day": true` with an exclusive `"end"` date (`YYYY-MM-DD`, the day after the last day—spanning multiple days when applicable). Timed events (`"all_day": false`) are baked into the active schedule at Nightly Plan (or immediately when added/updated for today) and rely on runtime `watch` triggers or `recheck_at` when carrying uncertainty. Leave `"spaces": {{}}` for whole-house events; only populate `"spaces"` with configured `<space_id>` keys when an event carries room-specific occupancy or comfort guidance (in plain English).
-- **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` when modifying or removing existing items.{questions_rule}{finalize_rule}
+- **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` (or House Almanac entries by `slug`) when modifying or removing existing items.{questions_rule}{checkin_rule}{finalize_rule}
 
 Output ONLY valid JSON matching this exact structure:
 {{
@@ -662,6 +805,15 @@ Output ONLY valid JSON matching this exact structure:
       "name": "required short playbook name when scope='playbook' (omit otherwise)",
       "triggers": {{"conditions": ["snowy"], "temp_below_f": 36, "temp_above_f": null, "wind_above_mph": null}},
       "text": "Concise, self-contained standing HVAC guidance or playbook instructions"
+    }}
+  ],
+  "almanac_actions": [
+    {{
+      "action": "upsert" | "delete",
+      "slug": "lowercase_slug",
+      "title": "Human-readable title (required for upsert)",
+      "summary": "1-sentence summary for the Almanac index (required for upsert)",
+      "content": "Full plain-Markdown body replacing the entry (required for upsert)"
     }}
   ],
   "question_resolutions": [

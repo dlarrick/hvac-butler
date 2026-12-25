@@ -126,6 +126,9 @@
       },
       "notebook": {
         "name": "Notebook"
+      },
+      "almanac": {
+        "name": "House Almanac"
       }
     }
   },

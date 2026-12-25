@@ -32,6 +32,7 @@ from .const import (
     ButlerStatus,
     JournalKind,
     NotebookScope,
+    TelemetryContext,
     TriggerType,
     WatchWakeReason,
     WeatherStatus,
@@ -46,7 +47,9 @@ from .prompts import (
     NightlyPlanContext,
     SpaceIntradayContext,
     SpaceNightlyContext,
+    build_intraday_context_payload,
     build_intraday_prompt,
+    build_nightly_context_payload,
     build_nightly_prompt,
 )
 from .schedule_store import (
@@ -62,6 +65,7 @@ from .schedule_utils import (
     parse_ha_blocks,
     slice_blocks_to_window,
 )
+from .telemetry import ACTIVE_TELEMETRY_CONTEXT, measure_prompt_sections
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -234,7 +238,11 @@ async def async_run_nightly_plan_locked(
         calendar_events=nightly_calendar_events,
         reference_playbooks=nightly_playbooks,
     )
-    prompt = build_nightly_prompt(ctx, coordinator.guardrails)
+    prompt_payload = build_nightly_context_payload(ctx, coordinator.guardrails)
+    prompt = build_nightly_prompt(
+        ctx, coordinator.guardrails, prebuilt_payload=prompt_payload
+    )
+    nightly_section_chars = measure_prompt_sections(prompt, prompt_payload)
 
     ai_json: dict[str, Any] | None = None
     ai_spaces: dict[str, Any] = {}
@@ -243,6 +251,7 @@ async def async_run_nightly_plan_locked(
         sid for sid, meta in space_meta.items() if not meta["is_locked"]
     ]
     nightly_prompt_utc = get_utc_now()
+    ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(TelemetryContext.NIGHTLY.value)
     try:
         ai_json = await coordinator._async_call_ai_task(
             "hvac_butler_nightly_plan",
@@ -263,6 +272,8 @@ async def async_run_nightly_plan_locked(
         )
         ai_json = build_heuristic_nightly_plan(ctx, coordinator.guardrails)
         ai_spaces = ai_json.get("spaces", {})
+    finally:
+        ACTIVE_TELEMETRY_CONTEXT.reset(ctx_tok)
 
     if coordinator._unloaded:
         return False
@@ -536,6 +547,14 @@ async def async_run_nightly_plan_locked(
         }
     )
     if not coordinator._unloaded:
+        if not ai_failed:
+            await coordinator.telemetry.async_record_run(
+                TelemetryContext.NIGHTLY.value,
+                section_chars=nightly_section_chars,
+                changed=spaces_modified > 0,
+                total_spaces=total_spaces,
+                now_utc=get_utc_now(),
+            )
         coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
     return True
@@ -582,6 +601,7 @@ async def async_run_intraday_revision(
 
     space_contexts: list[SpaceIntradayContext] = []
     space_meta: dict[str, dict[str, Any]] = {}
+    other_spaces_summary: list[dict[str, Any]] = []
 
     for space_conf in coordinator.spaces:
         climate_eid = space_conf.get(CONF_CLIMATE_ENTITY)
@@ -592,6 +612,22 @@ async def async_run_intraday_revision(
 
         space_id, space_name = derive_space_fn(coordinator.hass, climate_eid)
         if target_space_ids is not None and space_id not in target_space_ids:
+            curr_temp, preset, _modes, _is_locked = coordinator._get_climate_info(
+                climate_eid
+            )
+            other_cert = coordinator.watch_manager.get_space_certainty(
+                space_id, now_utc=now_utc
+            )
+            other_spaces_summary.append(
+                {
+                    "space_id": space_id,
+                    "name": space_name,
+                    "current_temp": curr_temp,
+                    "active_preset": preset,
+                    "occupied_certainty": other_cert.occupied,
+                    "unoccupied_certainty": other_cert.unoccupied,
+                }
+            )
             continue
 
         if not bypass_cooldown:
@@ -768,6 +804,14 @@ async def async_run_intraday_revision(
     intraday_events = coordinator.calendar_store.get_events_in_range(
         now_local, end_of_today_dt
     )
+    if target_space_ids is not None:
+        target_set = set(space_meta.keys())
+        intraday_events = [
+            ev
+            for ev in intraday_events
+            if ev.affected_space_ids() is None
+            or bool(target_set.intersection(ev.affected_space_ids() or ()))
+        ]
     intraday_calendar_events = [ev.to_planner_dict() for ev in intraday_events]
     intraday_playbooks = coordinator.notebook_store.get_reference_playbooks(
         active_events=intraday_events, weather_summary=weather_summary
@@ -793,13 +837,22 @@ async def async_run_intraday_revision(
         ),
         calendar_events=intraday_calendar_events,
         reference_playbooks=intraday_playbooks,
+        other_spaces_summary=other_spaces_summary,
     )
-    prompt = build_intraday_prompt(ctx, coordinator.guardrails)
+    intraday_payload, matches_plan_count = build_intraday_context_payload(
+        ctx, coordinator.guardrails
+    )
+    prompt = build_intraday_prompt(
+        ctx, coordinator.guardrails, prebuilt_payload=intraday_payload
+    )
+    intraday_section_chars = measure_prompt_sections(prompt, intraday_payload)
+    intraday_telemetry_ctx = f"intraday:{raw_trigger_type}"
 
     ai_json: dict[str, Any] | None = None
     ai_failed = False
     target_watch_space_ids = list(space_meta.keys())
     intraday_prompt_utc = get_utc_now()
+    ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(intraday_telemetry_ctx)
     try:
         ai_json = await coordinator._async_call_ai_task(
             "hvac_butler_intraday_revision",
@@ -820,6 +873,8 @@ async def async_run_intraday_revision(
         )
         ai_json = build_heuristic_intraday_revision(ctx, coordinator.guardrails)
         ai_spaces = ai_json.get("spaces", {})
+    finally:
+        ACTIVE_TELEMETRY_CONTEXT.reset(ctx_tok)
 
     if coordinator._unloaded:
         return not ai_failed
@@ -1035,6 +1090,15 @@ async def async_run_intraday_revision(
         }
     )
     if not coordinator._unloaded:
+        if not ai_failed:
+            await coordinator.telemetry.async_record_run(
+                intraday_telemetry_ctx,
+                section_chars=intraday_section_chars,
+                changed=spaces_changed > 0,
+                matches_plan_spaces=matches_plan_count,
+                total_spaces=len(space_meta),
+                now_utc=get_utc_now(),
+            )
         coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
     return True
