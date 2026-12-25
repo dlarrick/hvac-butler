@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DEFAULT_NAME, DOMAIN
+from .const import DOMAIN
 from .coordinator import HvacButlerCoordinator
 
 
@@ -38,14 +36,8 @@ class HvacButlerRunNightlyPlanButton(ButtonEntity):
 
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         self.coordinator = coordinator
-        butler_name = coordinator.config.get(CONF_NAME, DEFAULT_NAME)
         self._attr_unique_id = f"{coordinator.entry_id}_run_nightly_plan"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.entry_id)},
-            name=butler_name,
-            manufacturer="HVAC Butler",
-            model="Contextual Climate Supervisor",
-        )
+        self._attr_device_info = coordinator.build_device_info()
 
     async def async_press(self) -> None:
         """Run the nightly macro-planner immediately."""
@@ -62,14 +54,8 @@ class HvacButlerRunIntradayButton(ButtonEntity):
 
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         self.coordinator = coordinator
-        butler_name = coordinator.config.get(CONF_NAME, DEFAULT_NAME)
         self._attr_unique_id = f"{coordinator.entry_id}_run_intraday"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.entry_id)},
-            name=butler_name,
-            manufacturer="HVAC Butler",
-            model="Contextual Climate Supervisor",
-        )
+        self._attr_device_info = coordinator.build_device_info()
 
     async def async_press(self) -> None:
         """Run an on-demand intraday evaluation immediately."""

@@ -1,9 +1,13 @@
-import type {
-  JournalEntry,
-  JournalSpaceRecord,
-  JournalTrigger,
-  ScheduleBlock,
-  WeatherSnapshot
+import {
+  ButlerStatus,
+  HvacMode,
+  JournalEntryKind,
+  JournalTriggerType,
+  type JournalEntry,
+  type JournalSpaceRecord,
+  type JournalTrigger,
+  type ScheduleBlock,
+  type WeatherSnapshot
 } from '../types';
 
 export const ALL_SPACES_ID = '__all__';
@@ -21,8 +25,12 @@ export function isCollapsibleUnchanged(
   entry: JournalEntry,
   spaceId: string
 ): boolean {
-  if (entry.kind === 'plan') return false;
-  if (entry.status === 'error' || entry.status === 'fallback' || entry.heuristic) {
+  if (entry.kind === JournalEntryKind.PLAN) return false;
+  if (
+    entry.status === ButlerStatus.ERROR ||
+    entry.status === ButlerStatus.FALLBACK ||
+    entry.heuristic
+  ) {
     return false;
   }
   if (spaceId === ALL_SPACES_ID) {
@@ -142,26 +150,47 @@ export function formatStreakRange(entries: JournalEntry[]): string {
   return `${formatShortTimestamp(oldest)} – ${formatShortTimestamp(newest)}`;
 }
 
+export function getTriggerBadgeClass(entry: JournalEntry): string {
+  const t = entry.trigger?.type;
+  if (
+    t === JournalTriggerType.PRESENCE_CHANGE ||
+    t === JournalTriggerType.WATCH_TRIGGERED
+  ) {
+    return 'badge-trigger-presence';
+  }
+  if (t === JournalTriggerType.ALARM_CHANGE) {
+    return 'badge-trigger-alarm';
+  }
+  if (
+    t === JournalTriggerType.CALENDAR_EVENT ||
+    t === JournalTriggerType.NOTEBOOK_UPDATED ||
+    t === JournalTriggerType.BASELINE_SCHEDULE_CHANGED
+  ) {
+    return 'badge-trigger-calendar';
+  }
+  return 'badge-trigger-plan';
+}
+
 export function formatTriggerLabel(trigger?: JournalTrigger): string {
   if (!trigger) return 'Event';
   if (trigger.label) return trigger.label;
   switch (trigger.type) {
-    case 'scheduled_plan':
-    case 'manual_plan':
+    case JournalTriggerType.SCHEDULED_PLAN:
+    case JournalTriggerType.MANUAL_PLAN:
       return 'Plan';
-    case 'watch_triggered':
+    case JournalTriggerType.WATCH_TRIGGERED:
       return trigger.reason === 'recheck_at' ? 'Recheck' : 'Watch';
-    case 'baseline_schedule_changed':
+    case JournalTriggerType.BASELINE_SCHEDULE_CHANGED:
       return 'Schedule Edit';
-    case 'presence_change':
+    case JournalTriggerType.PRESENCE_CHANGE:
       return 'Presence';
-    case 'alarm_change':
+    case JournalTriggerType.ALARM_CHANGE:
       return 'Arm/Disarm';
-    case 'manual_intraday':
+    case JournalTriggerType.MANUAL_INTRADAY:
       return 'Manual Check';
-    case 'calendar_event':
+    case JournalTriggerType.CALENDAR_EVENT:
       return 'Calendar';
-    case 'notebook_updated':
+    case JournalTriggerType.NOTEBOOK_UPDATED:
       return 'Notebook';
     default:
       return trigger.type.replace(/_/g, ' ');
@@ -170,16 +199,16 @@ export function formatTriggerLabel(trigger?: JournalTrigger): string {
 
 export function formatTriggerDetail(trigger?: JournalTrigger): string {
   if (!trigger) return '';
-  if (trigger.type === 'manual_plan') {
+  if (trigger.type === JournalTriggerType.MANUAL_PLAN) {
     return 'Triggered manually (Run Plan)';
   }
-  if (trigger.type === 'manual_intraday') {
+  if (trigger.type === JournalTriggerType.MANUAL_INTRADAY) {
     return 'Triggered manually (Check Now)';
   }
-  if (trigger.type === 'scheduled_plan') {
+  if (trigger.type === JournalTriggerType.SCHEDULED_PLAN) {
     return 'Scheduled nightly macro-plan';
   }
-  if (trigger.type === 'watch_triggered') {
+  if (trigger.type === JournalTriggerType.WATCH_TRIGGERED) {
     if (trigger.reason === 'recheck_at') {
       const ctx = trigger.watching_summary ? ` (${trigger.watching_summary})` : '';
       return `Scheduled watch recheck expired${ctx}`;
@@ -189,28 +218,28 @@ export function formatTriggerDetail(trigger?: JournalTrigger): string {
     }
     return 'Triggered by space watch';
   }
-  if (trigger.type === 'baseline_schedule_changed') {
+  if (trigger.type === JournalTriggerType.BASELINE_SCHEDULE_CHANGED) {
     const summary = trigger.summary ? `: ${trigger.summary}` : '';
     return `Triggered by baseline schedule edit${summary}`;
   }
-  if (trigger.type === 'presence_change') {
+  if (trigger.type === JournalTriggerType.PRESENCE_CHANGE) {
     const sensor = trigger.sensor || 'presence sensor';
     const to = trigger.to || trigger.state || '?';
     const transition = trigger.from ? `${trigger.from} → ${to}` : `→ ${to}`;
     const dur = trigger.for_minutes ? ` (${trigger.for_minutes}m)` : '';
     return `Triggered by ${sensor} ${transition}${dur}`;
   }
-  if (trigger.type === 'alarm_change') {
+  if (trigger.type === JournalTriggerType.ALARM_CHANGE) {
     const from = trigger.from || '?';
     const to = trigger.to || '?';
     return `Triggered by alarm ${from} → ${to}`;
   }
-  if (trigger.type === 'calendar_event') {
+  if (trigger.type === JournalTriggerType.CALENDAR_EVENT) {
     const summary = trigger.summary ? `: ${trigger.summary}` : '';
     const phase = trigger.phase ? ` (${trigger.phase})` : '';
     return `Triggered by calendar event${phase}${summary}`;
   }
-  if (trigger.type === 'notebook_updated') {
+  if (trigger.type === JournalTriggerType.NOTEBOOK_UPDATED) {
     const summary = trigger.summary ? `: ${trigger.summary}` : '';
     return `Triggered by standing Notebook update${summary}`;
   }
@@ -268,14 +297,14 @@ export function formatBlockLine(block: ScheduleBlock): string {
   const from = trimSeconds(block.from);
   const to = trimSeconds(block.to);
   const d = block.data || {};
-  const mode = String(d.hvac_mode || 'heat_cool').toLowerCase();
-  if (mode === 'off') {
+  const mode = String(d.hvac_mode || HvacMode.HEAT_COOL).toLowerCase();
+  if (mode === HvacMode.OFF) {
     return `${from}–${to}  Off`;
   }
-  if (mode === 'heat' && d.heat_to != null) {
+  if (mode === HvacMode.HEAT && d.heat_to != null) {
     return `${from}–${to}  Heat ${d.heat_to}°F`;
   }
-  if (mode === 'cool' && d.cool_to != null) {
+  if (mode === HvacMode.COOL && d.cool_to != null) {
     return `${from}–${to}  Cool ${d.cool_to}°F`;
   }
   if (d.heat_to != null && d.cool_to != null) {

@@ -9,6 +9,9 @@ import type {
   PendingCalendarQuestion
 } from '../types';
 import { BUTLER_HEAD_DATA_URI } from '../assets/butler-head';
+import { modalShellStyles } from '../styles/shared-styles';
+import { extractErrorMessage } from '../utils/ha';
+import { formatFullTimestamp } from '../utils/timeline';
 
 function greetingForHour(hour: number): string {
   if (hour < 12) return 'Good morning';
@@ -20,17 +23,10 @@ function formatQuestionWhen(q: PendingCalendarQuestion): string {
   if (q.all_day) {
     return q.start.slice(0, 10);
   }
-  const d = new Date(q.start);
-  if (Number.isNaN(d.getTime())) {
-    return q.start.slice(0, 16).replace('T', ' ');
-  }
-  return d.toLocaleString([], {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit'
-  });
+  const formatted = formatFullTimestamp(q.start);
+  return formatted === q.start
+    ? q.start.slice(0, 16).replace('T', ' ')
+    : formatted;
 }
 
 @customElement('butler-brief-modal')
@@ -59,31 +55,21 @@ export class ButlerBriefModal extends LitElement {
       ? crypto.randomUUID()
       : `brief_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-  static styles = css`
+  static styles = [
+    modalShellStyles,
+    css`
     :host {
-      position: fixed;
-      inset: 0;
-      z-index: 9999;
-      display: flex;
-      align-items: center;
-      justify-content: center;
       padding: 12px;
       background: rgba(0, 0, 0, 0.65);
-      backdrop-filter: blur(2px);
-      box-sizing: border-box;
     }
 
     .dialog {
       width: min(560px, 100%);
+      max-width: 560px;
       max-height: min(82vh, 640px);
-      display: flex;
-      flex-direction: column;
       background: var(--card-background-color, #1c1c1c);
-      color: var(--primary-text-color, #e1e1e1);
-      border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.14));
-      border-radius: 14px;
+      border-color: var(--divider-color, rgba(255, 255, 255, 0.14));
       box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-      overflow: hidden;
     }
 
     .header {
@@ -131,24 +117,8 @@ export class ButlerBriefModal extends LitElement {
     }
 
     .close-btn {
-      background: transparent;
-      border: none;
-      color: var(--secondary-text-color, #9e9e9e);
       font-size: 1.3rem;
-      line-height: 1;
-      cursor: pointer;
       padding: 4px 6px;
-      border-radius: 6px;
-    }
-
-    .close-btn:hover:not(:disabled) {
-      background: rgba(127, 127, 127, 0.18);
-      color: var(--primary-text-color, #fff);
-    }
-
-    .close-btn:disabled {
-      opacity: 0.45;
-      cursor: default;
     }
 
     .messages {
@@ -347,7 +317,8 @@ export class ButlerBriefModal extends LitElement {
       opacity: 0.5;
       cursor: default;
     }
-  `;
+  `
+  ];
 
   connectedCallback(): void {
     super.connectedCallback();
@@ -520,45 +491,37 @@ export class ButlerBriefModal extends LitElement {
         { role: 'assistant', content: resp.reply || 'Noted.' }
       ];
       this._readyToCommit = Boolean(resp.ready_to_commit);
-      if (resp.ready_to_commit) {
-        this._pendingActions = Array.isArray(resp.calendar_actions)
-          ? resp.calendar_actions
-          : [];
-        this._pendingNoteActions = Array.isArray(resp.note_actions)
-          ? resp.note_actions
-          : [];
-        this._pendingAlmanacActions = Array.isArray(resp.almanac_actions)
-          ? resp.almanac_actions
-          : [];
-        this._pendingQuestionResolutions = Array.isArray(resp.question_resolutions)
-          ? resp.question_resolutions
-          : [];
-      } else {
-        if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
-          this._pendingActions = resp.calendar_actions;
+      const mergeActions = (
+        incoming: Record<string, unknown>[] | undefined,
+        current: Record<string, unknown>[]
+      ): Record<string, unknown>[] => {
+        if (resp.ready_to_commit) {
+          return Array.isArray(incoming) ? incoming : [];
         }
-        if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
-          this._pendingNoteActions = resp.note_actions;
-        }
-        if (Array.isArray(resp.almanac_actions) && resp.almanac_actions.length > 0) {
-          this._pendingAlmanacActions = resp.almanac_actions;
-        }
-        if (
-          Array.isArray(resp.question_resolutions) &&
-          resp.question_resolutions.length > 0
-        ) {
-          this._pendingQuestionResolutions = resp.question_resolutions;
-        }
-      }
+        return Array.isArray(incoming) && incoming.length > 0 ? incoming : current;
+      };
+      this._pendingActions = mergeActions(
+        resp.calendar_actions,
+        this._pendingActions
+      );
+      this._pendingNoteActions = mergeActions(
+        resp.note_actions,
+        this._pendingNoteActions
+      );
+      this._pendingAlmanacActions = mergeActions(
+        resp.almanac_actions,
+        this._pendingAlmanacActions
+      );
+      this._pendingQuestionResolutions = mergeActions(
+        resp.question_resolutions,
+        this._pendingQuestionResolutions
+      );
       this._scrollToBottom();
     } catch (err) {
       if (seq !== this._sendSeq) {
         return;
       }
-      this._error =
-        err instanceof Error
-          ? err.message
-          : (err as { message?: string })?.message || 'Failed to reach HVAC Butler.';
+      this._error = extractErrorMessage(err, 'Failed to reach HVAC Butler.');
     } finally {
       if (seq === this._sendSeq) {
         this._sending = false;
@@ -619,11 +582,7 @@ export class ButlerBriefModal extends LitElement {
       );
       this._cancel();
     } catch (err) {
-      this._error =
-        err instanceof Error
-          ? err.message
-          : (err as { message?: string })?.message ||
-            'Failed to save calendar notes.';
+      this._error = extractErrorMessage(err, 'Failed to save calendar notes.');
       this._committing = false;
     }
   }

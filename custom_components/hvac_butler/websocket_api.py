@@ -9,21 +9,10 @@ from homeassistant.components import websocket_api
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.util.hass_dict import HassKey
 
+from .butler_mcp_io import get_coordinator as _get_coordinator
 from .const import DOMAIN, EVENT_BUTLER_UPDATED, BriefingMode, ButlerStatus, ChatRole
-from .coordinator import HvacButlerCoordinator
 
 _WS_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}.websocket_registered")
-
-
-def _get_coordinator(hass: HomeAssistant) -> HvacButlerCoordinator | None:
-    """Return the active HvacButlerCoordinator instance if loaded."""
-    domain_data = hass.data.get(DOMAIN)
-    if not isinstance(domain_data, dict):
-        return None
-    for val in domain_data.values():
-        if isinstance(val, HvacButlerCoordinator):
-            return val
-    return None
 
 
 @websocket_api.websocket_command(

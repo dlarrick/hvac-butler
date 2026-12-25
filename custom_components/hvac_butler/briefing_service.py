@@ -25,6 +25,7 @@ from .const import (
     EXTERNAL_CALENDAR_URGENT_HOURS,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
+    QUESTIONS_NOTIFICATION_ID,
     AlmanacActor,
     BriefingEntityCategory,
     BriefingMode,
@@ -192,6 +193,59 @@ def build_calendar_or_note_trigger(
     }
 
 
+class _CalendarReplanTracker:
+    """Capture today/tomorrow calendar snapshots before mutations and trigger replan on diff."""
+
+    def __init__(self, coordinator: HvacButlerCoordinator, now_local: datetime) -> None:
+        self._coordinator = coordinator
+        self._now_local = now_local
+        self.plan_period_start = coordinator._get_plan_period_start(now_local)
+        self.end_of_today = (now_local + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        self.tomorrow_end = self.end_of_today + timedelta(days=1)
+        self.before_today = coordinator._calendar_snapshot(
+            self.plan_period_start, self.end_of_today
+        )
+        self.before_tomorrow = coordinator._calendar_snapshot(
+            self.end_of_today, self.tomorrow_end
+        )
+
+    def maybe_trigger_replan(
+        self,
+        *,
+        affected_notes: list[Any] | None = None,
+        force_today: bool = False,
+        force_tomorrow: bool = False,
+    ) -> bool:
+        """Compare post-mutation calendar snapshots and spawn replan+reconcile if impacted."""
+        after_today = self._coordinator._calendar_snapshot(
+            self.plan_period_start, self.end_of_today
+        )
+        after_tomorrow = self._coordinator._calendar_snapshot(
+            self.end_of_today, self.tomorrow_end
+        )
+        today_changed = force_today or (self.before_today != after_today)
+        tomorrow_changed = force_tomorrow or (self.before_tomorrow != after_tomorrow)
+        if not (
+            today_changed
+            or (self._now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_changed)
+        ):
+            return False
+
+        trigger = build_calendar_or_note_trigger(
+            before_today_cal=self.before_today,
+            after_today_cal=after_today,
+            before_tomorrow_cal=self.before_tomorrow,
+            after_tomorrow_cal=after_tomorrow,
+            affected_notes=affected_notes or [],
+        )
+        self._coordinator._spawn_task(
+            self._coordinator.async_replan_and_reconcile(trigger_event=trigger)
+        )
+        return True
+
+
 async def async_delete_calendar_event(
     coordinator: HvacButlerCoordinator,
     uid: str,
@@ -202,13 +256,7 @@ async def async_delete_calendar_event(
 ) -> bool:
     """Delete a Butler calendar event and re-plan+reconcile if it touched the active planning period."""
     now_local = (now_local_fn or dt_util.now)()
-    plan_period_start = coordinator._get_plan_period_start(now_local)
-    end_of_today = (now_local + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    tomorrow_end = end_of_today + timedelta(days=1)
-    before_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    before_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
+    replan = _CalendarReplanTracker(coordinator, now_local)
 
     deleted = await coordinator.calendar_store.async_delete_event(
         uid,
@@ -223,22 +271,7 @@ async def async_delete_calendar_event(
     )
     coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
-
-    after_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    after_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
-    today_changed = before_today_cal != after_today_cal
-    tomorrow_changed = before_tomorrow_cal != after_tomorrow_cal
-    if today_changed or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_changed):
-        trigger = build_calendar_or_note_trigger(
-            before_today_cal=before_today_cal,
-            after_today_cal=after_today_cal,
-            before_tomorrow_cal=before_tomorrow_cal,
-            after_tomorrow_cal=after_tomorrow_cal,
-            affected_notes=[],
-        )
-        coordinator._spawn_task(
-            coordinator.async_replan_and_reconcile(trigger_event=trigger)
-        )
+    replan.maybe_trigger_replan()
     return True
 
 
@@ -419,13 +452,7 @@ async def async_commit_briefing(
         if sc.get(CONF_CLIMATE_ENTITY)
     }
     now_local = (now_local_fn or dt_util.now)()
-    plan_period_start = coordinator._get_plan_period_start(now_local)
-    end_of_today = (now_local + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    tomorrow_end = end_of_today + timedelta(days=1)
-    before_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    before_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
+    replan = _CalendarReplanTracker(coordinator, now_local)
 
     qid_to_butler_uid: dict[str, str] = {}
     counts, affected = await coordinator.calendar_store.async_apply_actions(
@@ -483,7 +510,7 @@ async def async_commit_briefing(
                         ev_obj.source_summary = rec.summary
                         if rec.source_uid:
                             ev_obj.source_uid = rec.source_uid
-                        await coordinator.calendar_store._async_save()
+                        await coordinator.calendar_store.async_save()
             coordinator.external_calendars.resolve_question(
                 qid,
                 resolution=(
@@ -506,31 +533,14 @@ async def async_commit_briefing(
     coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
 
-    # Immediate re-plan + intraday reconciliation if standing house/space notes
-    # changed, or if any calendar occurrence changed since yesterday's 21:00 plan
-    # (or tomorrow at/after 21:00).
-    triggered_reeval = False
     standing_notes_changed = any(
         n.scope != NotebookScope.PLAYBOOK for n in affected_notes
     )
-    after_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    after_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
-    today_calendar_changed = before_today_cal != after_today_cal
-    tomorrow_calendar_changed = before_tomorrow_cal != after_tomorrow_cal
-    affects_today = standing_notes_changed or today_calendar_changed
-    affects_tomorrow = standing_notes_changed or tomorrow_calendar_changed
-    if affects_today or (now_local.hour >= NIGHTLY_PLAN_HOUR and affects_tomorrow):
-        triggered_reeval = True
-        trigger = build_calendar_or_note_trigger(
-            before_today_cal=before_today_cal,
-            after_today_cal=after_today_cal,
-            before_tomorrow_cal=before_tomorrow_cal,
-            after_tomorrow_cal=after_tomorrow_cal,
-            affected_notes=affected_notes,
-        )
-        coordinator._spawn_task(
-            coordinator.async_replan_and_reconcile(trigger_event=trigger)
-        )
+    triggered_reeval = replan.maybe_trigger_replan(
+        affected_notes=affected_notes,
+        force_today=standing_notes_changed,
+        force_tomorrow=standing_notes_changed,
+    )
 
     await coordinator.journal.async_record_briefing(
         {
@@ -591,21 +601,11 @@ async def async_sync_urgent_notification(
     now_local_fn: Callable[[], datetime] | None = None,
 ) -> None:
     """Create/update persistent_notification for urgent (<48h) calendar questions, or dismiss when clear."""
-    notif_id = "hvac_butler_questions"
     urgent = coordinator.external_calendars.get_urgent_questions(
         (now_local_fn or dt_util.now)(), hours=EXTERNAL_CALENDAR_URGENT_HOURS
     )
     if not urgent:
-        if coordinator.hass.services.has_service("persistent_notification", "dismiss"):
-            await coordinator.hass.services.async_call(
-                "persistent_notification",
-                "dismiss",
-                {"notification_id": notif_id},
-                blocking=False,
-            )
-        return
-
-    if not coordinator.hass.services.has_service("persistent_notification", "create"):
+        await coordinator.async_sync_persistent_notification(QUESTIONS_NOTIFICATION_ID)
         return
 
     lines = [
@@ -622,15 +622,10 @@ async def async_sync_urgent_notification(
     else:
         body += "\n\nOpen your HVAC Butler card and select **Calendar Questions**."
 
-    await coordinator.hass.services.async_call(
-        "persistent_notification",
-        "create",
-        {
-            "notification_id": notif_id,
-            "title": f"HVAC Butler: {len(urgent)} Calendar Question{'s' if len(urgent) != 1 else ''}",
-            "message": body,
-        },
-        blocking=False,
+    await coordinator.async_sync_persistent_notification(
+        QUESTIONS_NOTIFICATION_ID,
+        title=f"HVAC Butler: {len(urgent)} Calendar Question{'s' if len(urgent) != 1 else ''}",
+        message=body,
     )
 
 
@@ -656,6 +651,7 @@ async def async_scan_external_calendars(
 
     async with coordinator._calendar_scan_lock:
         now_local = (now_local_fn or dt_util.now)()
+        now_utc = dt_util.as_utc(now_local)
         window_start = now_local
         if days <= 2:
             window_end = (now_local + timedelta(days=2)).replace(
@@ -663,9 +659,10 @@ async def async_scan_external_calendars(
             )
             fetch_end = window_end
         else:
-            window_end = now_local + timedelta(days=days)
-            fetch_end = now_local + timedelta(
-                days=max(days, EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS)
+            window_end = dt_util.as_local(now_utc + timedelta(days=days))
+            fetch_end = dt_util.as_local(
+                now_utc
+                + timedelta(days=max(days, EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS))
             )
 
         lookahead_fetched, succeeded = await async_fetch_external_events(
@@ -699,15 +696,8 @@ async def async_scan_external_calendars(
             butler_rrule_events=butler_rrule_events,
         )
 
-        plan_period_start = coordinator._get_plan_period_start(now_local)
-        end_of_today = (now_local + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        tomorrow_end = end_of_today + timedelta(days=1)
-        before_today_cal = coordinator._calendar_snapshot(
-            plan_period_start, end_of_today
-        )
-        before_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
+        replan = _CalendarReplanTracker(coordinator, now_local)
+        end_of_today = replan.end_of_today
         today_affected_summaries: list[str] = []
         butler_calendar_mutated = False
 
@@ -960,26 +950,6 @@ async def async_scan_external_calendars(
         if dirty or butler_calendar_mutated:
             coordinator._notify_entities()
 
-        after_today_cal = coordinator._calendar_snapshot(
-            plan_period_start, end_of_today
-        )
-        after_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
-        today_cal_changed = before_today_cal != after_today_cal
-        tomorrow_cal_changed = before_tomorrow_cal != after_tomorrow_cal
-        if (
-            today_cal_changed
-            or bool(today_affected_summaries)
-            or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_cal_changed)
-        ):
-            trigger = build_calendar_or_note_trigger(
-                before_today_cal=before_today_cal,
-                after_today_cal=after_today_cal,
-                before_tomorrow_cal=before_tomorrow_cal,
-                after_tomorrow_cal=after_tomorrow_cal,
-                affected_notes=[],
-            )
-            coordinator._spawn_task(
-                coordinator.async_replan_and_reconcile(trigger_event=trigger)
-            )
+        replan.maybe_trigger_replan(force_today=bool(today_affected_summaries))
 
         return stats

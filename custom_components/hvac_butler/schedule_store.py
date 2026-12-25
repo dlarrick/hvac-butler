@@ -82,17 +82,41 @@ async def async_read_schedule(
     return result
 
 
-def _resolve_storage_id(
-    hass: HomeAssistant, collection: Any, entity_id: str
+def resolve_storage_id(
+    hass: HomeAssistant,
+    collection: Any | None,
+    entity_id: str,
+    *,
+    strict: bool = False,
 ) -> str | None:
-    """Resolve entity_id -> storage item ID via entity registry unique_id first."""
-    ent_reg = er.async_get(hass)
-    reg_entry = ent_reg.async_get(entity_id)
-    if reg_entry and reg_entry.unique_id and reg_entry.unique_id in collection.data:
-        return reg_entry.unique_id
+    """Resolve `schedule.<id>` -> storage item ID via Entity Registry `unique_id`.
+
+    When `strict=True`, strictly requires an Entity Registry entry matching
+    `collection.data`. When `strict=False`, falls back to slug matching ONLY if
+    no Entity Registry entry exists for `entity_id` (preventing renamed-entity
+    collisions while supporting newly-created or in-memory test doubles).
+    """
+    if collection is None:
+        return None
+    data = getattr(collection, "data", None)
+    if not isinstance(data, dict):
+        return None
+    try:
+        ent_reg = er.async_get(hass)
+        reg_entry = ent_reg.async_get(entity_id) if ent_reg else None
+    except Exception:  # noqa: BLE001 - defensive guard for lightweight mock hass
+        reg_entry = None
+
+    if reg_entry is not None:
+        if reg_entry.unique_id and reg_entry.unique_id in data:
+            return str(reg_entry.unique_id)
+        return None
+
+    if strict:
+        return None
 
     slug = entity_id.removeprefix(f"{SCHEDULE_DOMAIN}.")
-    if slug in collection.data:
+    if slug in data:
         return slug
     return None
 
@@ -169,7 +193,7 @@ async def async_write_butler_schedule(
         )
         return False
 
-    storage_id = _resolve_storage_id(hass, collection, entity_id)
+    storage_id = resolve_storage_id(hass, collection, entity_id, strict=False)
     if storage_id is None:
         _LOGGER.warning(
             "Could not resolve storage ID for schedule %s; skipping update", entity_id

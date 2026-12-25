@@ -7,13 +7,12 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_NAME, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DEFAULT_NAME, DOMAIN, ButlerStatus
+from .const import DOMAIN, ButlerStatus
 from .coordinator import HvacButlerCoordinator
 
 MAX_STATE_LENGTH = 250
@@ -52,13 +51,7 @@ class HvacButlerSensorBase(SensorEntity, RestoreEntity):
     def __init__(self, coordinator: HvacButlerCoordinator) -> None:
         self.coordinator = coordinator
         self._unsub: Callable[[], None] | None = None
-        butler_name = coordinator.config.get(CONF_NAME, DEFAULT_NAME)
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.entry_id)},
-            name=butler_name,
-            manufacturer="HVAC Butler",
-            model="Contextual Climate Supervisor",
-        )
+        self._attr_device_info = coordinator.build_device_info()
 
     def _restore_from_last_state(self, last_state: State) -> None:
         """Hook for subclasses to restore persisted coordinator fields."""

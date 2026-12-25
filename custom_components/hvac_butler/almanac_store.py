@@ -15,7 +15,6 @@ It is strictly separated from Butler's Notebook ("the Little Black Book"):
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 from dataclasses import asdict, dataclass
@@ -23,9 +22,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, AlmanacAction, AlmanacActor
+from .store_utils import JsonStoreBase
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,33 +103,21 @@ class AlmanacEntry:
         )
 
 
-class HouseAlmanacStore:
+class HouseAlmanacStore(JsonStoreBase):
     """Lock-protected HA Store managing named plain-Markdown House Almanac entries."""
 
+    _store_log_name = "HVAC Butler House Almanac"
+
     def __init__(self, hass: HomeAssistant) -> None:
-        self._hass = hass
-        self._store: Store[dict[str, Any]] = Store(
-            hass, ALMANAC_STORAGE_VERSION, ALMANAC_STORAGE_KEY
-        )
+        super().__init__(hass, ALMANAC_STORAGE_VERSION, ALMANAC_STORAGE_KEY)
         self._entries: dict[str, AlmanacEntry] = {}
-        self._loaded = False
-        self._lock = asyncio.Lock()
 
     @property
     def entries(self) -> list[AlmanacEntry]:
         """Return all persisted Almanac entries sorted by slug."""
         return [self._entries[k] for k in sorted(self._entries)]
 
-    async def _async_ensure_loaded_locked(self) -> None:
-        """Load persisted entries while holding `self._lock` if not yet loaded."""
-        if self._loaded:
-            return
-        try:
-            data = await self._store.async_load()
-        except Exception as err:  # noqa: BLE001  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to load HVAC Butler House Almanac: %s", err)
-            data = None
-
+    def _load_from_data(self, data: dict[str, Any] | None) -> None:
         loaded: dict[str, AlmanacEntry] = {}
         if isinstance(data, dict) and isinstance(data.get("entries"), list):
             for raw in data["entries"]:
@@ -138,21 +125,13 @@ class HouseAlmanacStore:
                 if entry is not None:
                     loaded[entry.slug] = entry
         self._entries = loaded
-        self._loaded = True
 
-    async def async_load(self) -> None:
-        """Load House Almanac entries from HA storage."""
-        async with self._lock:
-            await self._async_ensure_loaded_locked()
+    def _dump_to_data(self) -> dict[str, Any]:
+        return {"entries": [e.to_dict() for e in self.entries]}
 
     async def _async_save_locked(self) -> None:
         """Persist current entries while holding `self._lock`."""
-        try:
-            await self._store.async_save(
-                {"entries": [e.to_dict() for e in self.entries]}
-            )
-        except Exception as err:  # noqa: BLE001  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to save HVAC Butler House Almanac: %s", err)
+        await self._async_save()
 
     def get_entry(self, slug: str) -> AlmanacEntry | None:
         """Return a single Almanac entry by slug, or None."""

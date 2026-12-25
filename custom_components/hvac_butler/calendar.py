@@ -12,10 +12,9 @@ from homeassistant.components.calendar import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DEFAULT_NAME, DOMAIN
+from .const import DOMAIN
 from .coordinator import HvacButlerCoordinator
 
 
@@ -40,12 +39,7 @@ class HvacButlerCalendarEntity(CalendarEntity):
     def __init__(self, coordinator: HvacButlerCoordinator, entry: ConfigEntry) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry.entry_id}_calendar_notes"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=entry.title or DEFAULT_NAME,
-            manufacturer="HVAC Butler",
-            model="Contextual Climate Supervisor",
-        )
+        self._attr_device_info = coordinator.build_device_info(name=entry.title)
         self._unsub: Callable[[], None] | None = None
 
     async def async_added_to_hass(self) -> None:

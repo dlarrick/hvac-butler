@@ -51,6 +51,7 @@ hvac-butler/
 │       ├── schedule_store.py           # Native HA schedule.get_schedule reader & ScheduleStorageCollection writer
 │       ├── schedule_utils.py           # Schedule block parsing, slicing, merging, HA payloads
 │       ├── sensor.py                   # Observability sensors (status, daily_plan_summary, intraday_explanation, notebook, almanac)
+│       ├── store_utils.py              # Shared serialization helpers, UTC/float parsing, calendar times & JsonStoreBase
 │       ├── strings.json                # Source UI translation strings
 │       ├── telemetry.py                # 90-day rolling prompt-section, no-op wake & tool-call telemetry store (30d/90d views)
 │       ├── translations/
@@ -71,8 +72,11 @@ hvac-butler/
 │       │   ├── butler-brief-modal.ts   # "Call Butler" interactive Q&A briefing modal
 │       │   ├── butler-detail-modal.ts  # Full-context modal (selected space + diffs, other spaces, raw JSON)
 │       │   └── butler-timeline-view.ts # Pinned latest Plan bar + scrollable space-scoped timeline
+│       ├── styles/
+│       │   └── shared-styles.ts        # Shared modal shell (z-index: 9999) and journal badge CSS
 │       ├── utils/
-│       │   └── timeline.ts             # Grouping, timestamp formatting, deterministic block diff helpers
+│       │   ├── ha.ts                   # Shared HA WebSocket error extraction & Butler sensor matching
+│       │   └── timeline.ts             # Grouping, timestamp formatting, trigger badges & block diff helpers
 │       ├── hvac-butler-card.ts         # Main card shell (compact header, Call Butler, space selector, actions)
 │       ├── index.ts                    # Card registration & HA card picker metadata
 │       └── types.ts                    # Versioned journal, briefing & HA TypeScript types

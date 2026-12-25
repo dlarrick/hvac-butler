@@ -8,6 +8,8 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
+from .const import SPACE_MENU_ADD_LABEL, SPACE_MENU_BACK_LABEL
+
 _STRINGS_PATH = Path(__file__).resolve().parent / "strings.json"
 _STRINGS_CACHE: dict[str, Any] | None = None
 
@@ -103,9 +105,9 @@ def build_ui_structure(strings_data: dict[str, Any]) -> dict[str, Any]:
                 options_steps,
                 "spaces_menu",
                 dynamic_actions=[
-                    "+ Add a new space",
-                    "<Space Name> (<climate_entity>) -> opens Edit Space directly",
-                    "Back to Main Menu",
+                    SPACE_MENU_ADD_LABEL,
+                    "<Space Name> -> opens Edit Space directly",
+                    SPACE_MENU_BACK_LABEL,
                 ],
                 children={
                     "space_add": _step_from_strings(
@@ -145,16 +147,16 @@ def build_ui_structure(strings_data: dict[str, Any]) -> dict[str, Any]:
                 f"Submit -> '{finish_label}'"
             ),
             "add_space": (
-                f"{entry_path} -> {spaces_label} -> '+ Add a new space' -> "
-                f"Submit -> 'Back to Main Menu' -> '{finish_label}'"
+                f"{entry_path} -> {spaces_label} -> '{SPACE_MENU_ADD_LABEL}' -> "
+                f"Submit -> '{SPACE_MENU_BACK_LABEL}' -> '{finish_label}'"
             ),
             "delete_space": (
                 f"{entry_path} -> {spaces_label} -> select space -> check "
-                f"'{delete_space_label}' -> Submit -> 'Back to Main Menu' -> '{finish_label}'"
+                f"'{delete_space_label}' -> Submit -> '{SPACE_MENU_BACK_LABEL}' -> '{finish_label}'"
             ),
             "change_space_climate_entity": (
                 f"{entry_path} -> {spaces_label} -> select space -> '{climate_entity_label}' -> "
-                f"Submit -> 'Back to Main Menu' -> '{finish_label}'"
+                f"Submit -> '{SPACE_MENU_BACK_LABEL}' -> '{finish_label}'"
             ),
         },
         "menus": menus,

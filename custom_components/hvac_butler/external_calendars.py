@@ -6,16 +6,20 @@ import hashlib
 import logging
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import BUTLER_CALENDAR_ENTITY_ID, DOMAIN, ExternalEventState
+from .store_utils import (
+    JsonStoreBase,
+    normalize_calendar_times,
+    parse_local_calendar_dt,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,56 +52,14 @@ def _compute_content_hash(summary: str, description: str, location: str) -> str:
 
 def _normalize_external_times(raw_start: Any, raw_end: Any) -> tuple[str, str, bool]:
     """Normalize start/end values returned by calendar.get_events."""
-    tz = dt_util.DEFAULT_TIME_ZONE
-    s_str = str(raw_start or "").strip()
-    e_str = str(raw_end or "").strip()
-    if not s_str:
-        raise ValueError("Missing event start")
-
-    is_date_only = len(s_str) == 10 and "T" not in s_str and " " not in s_str
-    if is_date_only:
-        s_date = date.fromisoformat(s_str[:10])
-        if e_str:
-            e_date = date.fromisoformat(e_str[:10])
-            if e_date <= s_date:
-                e_date = s_date + timedelta(days=1)
-        else:
-            e_date = s_date + timedelta(days=1)
-        return s_date.isoformat(), e_date.isoformat(), True
-
-    s_dt = dt_util.parse_datetime(s_str)
-    if s_dt is None:
-        s_date = date.fromisoformat(s_str[:10])
-        return s_date.isoformat(), (s_date + timedelta(days=1)).isoformat(), True
-    if s_dt.tzinfo is None:
-        s_dt = s_dt.replace(tzinfo=tz)
-    else:
-        s_dt = dt_util.as_local(s_dt)
-
-    e_dt = dt_util.parse_datetime(e_str) if e_str else None
-    if e_dt is None:
-        e_dt = dt_util.as_local(dt_util.as_utc(s_dt) + timedelta(hours=1))
-    elif e_dt.tzinfo is None:
-        e_dt = e_dt.replace(tzinfo=tz)
-    else:
-        e_dt = dt_util.as_local(e_dt)
-
-    if dt_util.as_utc(e_dt) <= dt_util.as_utc(s_dt):
-        e_dt = dt_util.as_local(dt_util.as_utc(s_dt) + timedelta(hours=1))
-    return s_dt.isoformat(), e_dt.isoformat(), False
+    return normalize_calendar_times(
+        raw_start, raw_end, all_day=None, default_duration_hours=1
+    )
 
 
 def _parse_dt(val: str, all_day: bool) -> datetime:
     """Parse stored start/end string into a timezone-aware local datetime."""
-    tz = dt_util.DEFAULT_TIME_ZONE
-    if all_day:
-        return datetime.combine(date.fromisoformat(val[:10]), time.min, tzinfo=tz)
-    parsed = dt_util.parse_datetime(val)
-    if parsed is None:
-        return datetime.combine(date.fromisoformat(val[:10]), time.min, tzinfo=tz)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=tz)
-    return dt_util.as_local(parsed)
+    return parse_local_calendar_dt(val, all_day)
 
 
 @dataclass(slots=True)
@@ -358,28 +320,17 @@ def mark_recurring_events(
             ev.recurring = True
 
 
-class ExternalCalendarStore:
+class ExternalCalendarStore(JsonStoreBase):
     """HA Store-backed tracker for external calendar events and pending questions."""
 
+    _store_log_name = "external calendar store"
+
     def __init__(self, hass: HomeAssistant) -> None:
-        self._hass = hass
-        self._store: Store[dict[str, Any]] = Store(
-            hass, EXTERNAL_STORAGE_VERSION, EXTERNAL_STORAGE_KEY
-        )
+        super().__init__(hass, EXTERNAL_STORAGE_VERSION, EXTERNAL_STORAGE_KEY)
         self._records: dict[str, ExternalEventRecord] = {}
         self.dashboard_path: str | None = None
-        self._loaded = False
 
-    async def async_load(self) -> None:
-        """Load persisted external tracking records and prune expired entries."""
-        if self._loaded:
-            return
-        try:
-            data = await self._store.async_load()
-        except Exception as err:  # noqa: BLE001 - defensive storage guard
-            _LOGGER.warning("Failed to load external calendar store: %s", err)
-            data = None
-
+    def _load_from_data(self, data: dict[str, Any] | None) -> None:
         records: dict[str, ExternalEventRecord] = {}
         if isinstance(data, dict):
             raw_path = data.get("dashboard_path")
@@ -424,7 +375,12 @@ class ExternalCalendarStore:
 
         self._records = records
         self._prune(datetime.now(UTC))
-        self._loaded = True
+
+    def _dump_to_data(self) -> dict[str, Any]:
+        return {
+            "dashboard_path": self.dashboard_path,
+            "records": [asdict(r) for r in self._records.values()],
+        }
 
     def _prune(self, now: datetime) -> None:
         cutoff_utc = dt_util.as_utc(now) - timedelta(days=EXTERNAL_RETENTION_DAYS)
@@ -439,15 +395,8 @@ class ExternalCalendarStore:
 
     async def async_save(self) -> None:
         """Persist current tracking records to HA storage."""
-        try:
-            await self._store.async_save(
-                {
-                    "dashboard_path": self.dashboard_path,
-                    "records": [asdict(r) for r in self._records.values()],
-                }
-            )
-        except Exception as err:  # noqa: BLE001 - defensive storage guard
-            _LOGGER.warning("Failed to save external calendar store: %s", err)
+        async with self._lock:
+            await self._async_save()
 
     async def async_set_dashboard_path(self, path: str) -> None:
         """Remember the last Lovelace dashboard path where hvac-butler-card was opened."""

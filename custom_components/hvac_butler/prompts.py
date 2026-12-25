@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, tzinfo
 from typing import Any
 
 from .const import (
@@ -28,6 +28,18 @@ from .const import (
 from .guardrails import GuardrailConfig
 from .schedule_utils import ScheduleBlock
 from .watch_engine import format_watch_capabilities_prompt
+
+
+def _degraded_temp_fields(
+    temp_sensor_degraded: bool, temp_confidence_range: list[float] | None
+) -> dict[str, Any]:
+    """Return optional degraded-sensor telemetry fields for prompt payloads."""
+    if not temp_sensor_degraded:
+        return {}
+    out: dict[str, Any] = {"temp_sensor_degraded": True}
+    if temp_confidence_range is not None:
+        out["temp_confidence_range"] = list(temp_confidence_range)
+    return out
 
 
 @dataclass(slots=True)
@@ -49,6 +61,30 @@ class SpaceNightlyContext:
     space_notes: str = ""
     temp_sensor_degraded: bool = False
     temp_confidence_range: list[float] | None = None
+
+    def to_prompt_dict(self) -> dict[str, Any]:
+        """Serialize per-space nightly context for the Nightly Macro-Planner prompt."""
+        out: dict[str, Any] = {
+            "name": self.name,
+            "default_mode": self.default_mode,
+            "supported_hvac_modes": self.supported_hvac_modes,
+            "current_temp": self.current_temp,
+            **_degraded_temp_fields(
+                self.temp_sensor_degraded, self.temp_confidence_range
+            ),
+            "active_preset": self.active_preset,
+            "space_notes": self.space_notes,
+            "occupied_schedule": {
+                "tonight_remaining": [b.to_ha_dict() for b in self.occupied_tonight],
+                "tomorrow": [b.to_ha_dict() for b in self.occupied_tomorrow],
+            },
+        }
+        if self.unoccupied_tonight or self.unoccupied_tomorrow:
+            out["unoccupied_schedule"] = {
+                "tonight_remaining": [b.to_ha_dict() for b in self.unoccupied_tonight],
+                "tomorrow": [b.to_ha_dict() for b in self.unoccupied_tomorrow],
+            }
+        return out
 
 
 @dataclass(slots=True)
@@ -91,6 +127,47 @@ class SpaceIntradayContext:
     temp_sensor_degraded: bool = False
     temp_confidence_range: list[float] | None = None
 
+    def to_prompt_dict(self) -> tuple[dict[str, Any], bool]:
+        """Serialize per-space intraday context; returns `(space_dict, matches_plan)`."""
+        plan_matches = bool(
+            self.planned_remaining
+            and self.planned_remaining == self.current_butler_remaining
+        )
+        out: dict[str, Any] = {
+            "name": self.name,
+            "default_mode": self.default_mode,
+            "supported_hvac_modes": self.supported_hvac_modes,
+            "current_temp": self.current_temp,
+            **_degraded_temp_fields(
+                self.temp_sensor_degraded, self.temp_confidence_range
+            ),
+            "active_preset": self.active_preset,
+            "space_notes": self.space_notes,
+        }
+        if self.occupancy_certainty is not None:
+            out["occupancy_certainty"] = dict(self.occupancy_certainty)
+        if self.previous_watch_warnings:
+            out["previous_watch_warnings"] = list(self.previous_watch_warnings)
+        if self.presence_sensors:
+            out["presence_sensors"] = dict(self.presence_sensors)
+        out["occupied_schedule_remaining"] = [
+            b.to_ha_dict() for b in self.occupied_remaining
+        ]
+        if self.unoccupied_remaining:
+            out["unoccupied_schedule_remaining"] = [
+                b.to_ha_dict() for b in self.unoccupied_remaining
+            ]
+        out["current_butler_schedule_remaining"] = [
+            b.to_ha_dict() for b in self.current_butler_remaining
+        ]
+        if plan_matches:
+            out["matches_plan"] = True
+        elif self.planned_remaining:
+            out["planned_schedule_remaining"] = [
+                b.to_ha_dict() for b in self.planned_remaining
+            ]
+        return out, plan_matches
+
 
 @dataclass(slots=True)
 class IntradayPlanContext:
@@ -117,6 +194,7 @@ def summarize_forecast(
     current_condition: str | None = None,
     current_wind_speed: float | None = None,
     tomorrow_date_str: str | None = None,
+    local_tz: tzinfo | None = None,
 ) -> dict[str, Any]:
     """Condense raw HA weather forecast entries into a compact token-friendly summary."""
     summary: dict[str, Any] = {
@@ -129,7 +207,7 @@ def summarize_forecast(
     if not forecast_entries:
         return summary
 
-    # Bucket hourly forecasts into overnight / morning / midday / evening when timestamps have hours
+    # Bucket hourly forecasts into overnight / morning / midday / evening (in local_tz when supplied)
     buckets: dict[str, list[dict[str, Any]]] = {
         ForecastPeriod.OVERNIGHT.value: [],
         ForecastPeriod.MORNING.value: [],
@@ -146,6 +224,8 @@ def summarize_forecast(
             dt = datetime.fromisoformat(dt_raw)
         except ValueError:
             continue
+        if dt.tzinfo is not None and local_tz is not None:
+            dt = dt.astimezone(local_tz)
 
         # Detect daily forecast entries (no time variance or templow present)
         if entry.get("templow") is not None:
@@ -292,14 +372,7 @@ def build_nightly_context_payload(
     """Build prefix-cache-friendly JSON context payload for the Nightly Macro-Planner."""
     payload: dict[str, Any] = {
         # Static / slow-changing prefix first for provider prompt caching
-        "guardrails": {
-            "min_heat_temp": guardrails.min_heat_temp,
-            "max_heat_temp": guardrails.max_heat_temp,
-            "min_cool_temp": guardrails.min_cool_temp,
-            "max_cool_temp": guardrails.max_cool_temp,
-            "min_deadband": guardrails.min_deadband,
-            "max_ai_delta_f": guardrails.max_ai_delta_f,
-        },
+        "guardrails": guardrails.to_dict(),
         **(
             {"location_climate": context.location_context}
             if context.location_context
@@ -312,45 +385,7 @@ def build_nightly_context_payload(
         "tomorrow_day": context.tomorrow_day,
         "is_weekend_tomorrow": context.is_weekend_tomorrow,
         "weather": context.weather_summary,
-        "spaces": {
-            s.space_id: {
-                "name": s.name,
-                "default_mode": s.default_mode,
-                "supported_hvac_modes": s.supported_hvac_modes,
-                "current_temp": s.current_temp,
-                **(
-                    {
-                        "temp_sensor_degraded": True,
-                        **(
-                            {"temp_confidence_range": list(s.temp_confidence_range)}
-                            if s.temp_confidence_range is not None
-                            else {}
-                        ),
-                    }
-                    if s.temp_sensor_degraded
-                    else {}
-                ),
-                "active_preset": s.active_preset,
-                "space_notes": s.space_notes,
-                "occupied_schedule": {
-                    "tonight_remaining": [b.to_ha_dict() for b in s.occupied_tonight],
-                    "tomorrow": [b.to_ha_dict() for b in s.occupied_tomorrow],
-                },
-                **(
-                    {
-                        "unoccupied_schedule": {
-                            "tonight_remaining": [
-                                b.to_ha_dict() for b in s.unoccupied_tonight
-                            ],
-                            "tomorrow": [b.to_ha_dict() for b in s.unoccupied_tomorrow],
-                        }
-                    }
-                    if (s.unoccupied_tonight or s.unoccupied_tomorrow)
-                    else {}
-                ),
-            }
-            for s in context.spaces
-        },
+        "spaces": {s.space_id: s.to_prompt_dict() for s in context.spaces},
     }
     if context.calendar_events:
         payload["calendar_events"] = list(context.calendar_events)
@@ -418,20 +453,6 @@ Context:
 """
 
 
-def _blocks_match(a: list[ScheduleBlock], b: list[ScheduleBlock]) -> bool:
-    """Return True if two ScheduleBlock lists are identical block-for-block."""
-    if len(a) != len(b):
-        return False
-    return all(
-        x.start_min == y.start_min
-        and x.end_min == y.end_min
-        and x.hvac_mode == y.hvac_mode
-        and x.heat_to == y.heat_to
-        and x.cool_to == y.cool_to
-        for x, y in zip(a, b, strict=True)
-    )
-
-
 def build_intraday_context_payload(
     context: IntradayPlanContext,
     guardrails: GuardrailConfig,
@@ -443,80 +464,14 @@ def build_intraday_context_payload(
     matches_plan_count = 0
     spaces_payload: dict[str, Any] = {}
     for s in context.spaces:
-        plan_matches = bool(
-            s.planned_remaining
-            and _blocks_match(s.planned_remaining, s.current_butler_remaining)
-        )
+        sp_dict, plan_matches = s.to_prompt_dict()
         if plan_matches:
             matches_plan_count += 1
-        sp_dict: dict[str, Any] = {
-            "name": s.name,
-            "default_mode": s.default_mode,
-            "supported_hvac_modes": s.supported_hvac_modes,
-            "current_temp": s.current_temp,
-            **(
-                {
-                    "temp_sensor_degraded": True,
-                    **(
-                        {"temp_confidence_range": list(s.temp_confidence_range)}
-                        if s.temp_confidence_range is not None
-                        else {}
-                    ),
-                }
-                if s.temp_sensor_degraded
-                else {}
-            ),
-            "active_preset": s.active_preset,
-            "space_notes": s.space_notes,
-            **(
-                {"occupancy_certainty": dict(s.occupancy_certainty)}
-                if s.occupancy_certainty is not None
-                else {}
-            ),
-            **(
-                {"previous_watch_warnings": list(s.previous_watch_warnings)}
-                if s.previous_watch_warnings
-                else {}
-            ),
-            **(
-                {"presence_sensors": dict(s.presence_sensors)}
-                if s.presence_sensors
-                else {}
-            ),
-            "occupied_schedule_remaining": [
-                b.to_ha_dict() for b in s.occupied_remaining
-            ],
-            **(
-                {
-                    "unoccupied_schedule_remaining": [
-                        b.to_ha_dict() for b in s.unoccupied_remaining
-                    ]
-                }
-                if s.unoccupied_remaining
-                else {}
-            ),
-            "current_butler_schedule_remaining": [
-                b.to_ha_dict() for b in s.current_butler_remaining
-            ],
-        }
-        if plan_matches:
-            sp_dict["matches_plan"] = True
-        elif s.planned_remaining:
-            sp_dict["planned_schedule_remaining"] = [
-                b.to_ha_dict() for b in s.planned_remaining
-            ]
         spaces_payload[s.space_id] = sp_dict
 
     payload: dict[str, Any] = {
         # Static / slow-changing prefix first for provider prompt caching
-        "guardrails": {
-            "min_heat_temp": guardrails.min_heat_temp,
-            "max_heat_temp": guardrails.max_heat_temp,
-            "min_cool_temp": guardrails.min_cool_temp,
-            "max_cool_temp": guardrails.max_cool_temp,
-            "min_deadband": guardrails.min_deadband,
-            "max_ai_delta_f": guardrails.max_ai_delta_f,
-        },
+        "guardrails": guardrails.to_dict(),
         "house_notes": context.house_notes,
         # Volatile per-run state after static prefix
         "timestamp": context.timestamp_iso,
@@ -624,14 +579,7 @@ def build_briefing_context_payload(
     payload: dict[str, Any] = {
         # Static / slow-changing prefix first (no live temps/timestamps ahead of notes)
         **({"location_climate": location_context} if location_context else {}),
-        "guardrails": {
-            "min_heat_temp": active_guardrails.min_heat_temp,
-            "max_heat_temp": active_guardrails.max_heat_temp,
-            "min_cool_temp": active_guardrails.min_cool_temp,
-            "max_cool_temp": active_guardrails.max_cool_temp,
-            "min_deadband": active_guardrails.min_deadband,
-            "max_ai_delta_f": active_guardrails.max_ai_delta_f,
-        },
+        "guardrails": active_guardrails.to_dict(),
         "standing_notes": list(standing_notes or []),
         **(
             {"almanac_index": list(almanac_index)}

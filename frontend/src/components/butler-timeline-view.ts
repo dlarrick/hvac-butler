@@ -1,11 +1,13 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import type { JournalEntry } from '../types';
+import { ButlerStatus, JournalEntryKind, type JournalEntry } from '../types';
+import { badgeStyles } from '../styles/shared-styles';
 import {
   ALL_SPACES_ID,
   formatShortTimestamp,
   formatStreakRange,
   formatTriggerLabel,
+  getTriggerBadgeClass,
   groupTimelineItems
 } from '../utils/timeline';
 
@@ -17,7 +19,9 @@ export class ButlerTimelineView extends LitElement {
 
   @state() private _expandedStreaks: Set<string> = new Set();
 
-  static styles = css`
+  static styles = [
+    badgeStyles,
+    css`
     :host {
       display: block;
     }
@@ -146,61 +150,6 @@ export class ButlerTimelineView extends LitElement {
       flex-wrap: wrap;
     }
 
-    .badges {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .badge {
-      font-size: 0.72rem;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      white-space: nowrap;
-    }
-
-    .badge-trigger-plan {
-      background: rgba(3, 169, 244, 0.18);
-      color: var(--primary-color, #29b6f6);
-    }
-
-    .badge-trigger-presence {
-      background: rgba(156, 39, 176, 0.18);
-      color: #ce93d8;
-    }
-
-    .badge-trigger-alarm {
-      background: rgba(255, 152, 0, 0.18);
-      color: #ffb74d;
-    }
-
-    .badge-trigger-calendar {
-      background: rgba(0, 188, 212, 0.18);
-      color: #4dd0e1;
-    }
-
-    .badge-adjusted {
-      background: rgba(76, 175, 80, 0.18);
-      color: #81c784;
-    }
-
-    .badge-boost {
-      background: rgba(255, 112, 67, 0.2);
-      color: #ff8a65;
-    }
-
-    .badge-fallback {
-      background: rgba(255, 152, 0, 0.22);
-      color: #ffb74d;
-    }
-
-    .badge-error {
-      background: rgba(244, 67, 54, 0.2);
-      color: #ef5350;
-    }
-
     .time {
       font-size: 0.76rem;
       color: var(--secondary-text-color, #9e9e9e);
@@ -250,7 +199,15 @@ export class ButlerTimelineView extends LitElement {
       padding-left: 12px;
       border-left: 2px solid var(--divider-color, rgba(255, 255, 255, 0.12));
     }
-  `;
+  `
+  ];
+
+  private _onActivateKey(ev: KeyboardEvent, action: () => void): void {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      action();
+    }
+  }
 
   private _toggleStreak(id: string): void {
     const next = new Set(this._expandedStreaks);
@@ -272,25 +229,9 @@ export class ButlerTimelineView extends LitElement {
     );
   }
 
-  private _triggerBadgeClass(entry: JournalEntry): string {
-    const t = entry.trigger?.type;
-    if (t === 'presence_change' || t === 'watch_triggered') {
-      return 'badge-trigger-presence';
-    }
-    if (t === 'alarm_change') return 'badge-trigger-alarm';
-    if (
-      t === 'calendar_event' ||
-      t === 'notebook_updated' ||
-      t === 'baseline_schedule_changed'
-    ) {
-      return 'badge-trigger-calendar';
-    }
-    return 'badge-trigger-plan';
-  }
-
   private _renderEntryRow(entry: JournalEntry) {
     const isAll = this.selectedSpaceId === ALL_SPACES_ID;
-    const isPlan = entry.kind === 'plan';
+    const isPlan = entry.kind === JournalEntryKind.PLAN;
     const allRecs = Object.values(entry.spaces || {});
     const rec = isAll ? undefined : entry.spaces?.[this.selectedSpaceId];
 
@@ -325,22 +266,18 @@ export class ButlerTimelineView extends LitElement {
         role="button"
         tabindex="0"
         @click=${() => this._selectEntry(entry)}
-        @keydown=${(e: KeyboardEvent) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            this._selectEntry(entry);
-          }
-        }}
+        @keydown=${(e: KeyboardEvent) =>
+          this._onActivateKey(e, () => this._selectEntry(entry))}
       >
         <div class="row-top">
           <div class="badges">
             <span
-              class="badge ${this._triggerBadgeClass(entry)}"
+              class="badge ${getTriggerBadgeClass(entry)}"
               title="Deterministic trigger that started this evaluation"
             >
               ${formatTriggerLabel(entry.trigger)}
             </span>
-            ${entry.status === 'error'
+            ${entry.status === ButlerStatus.ERROR
               ? html`<span class="badge badge-error">Error</span>`
               : nothing}
             ${isHeuristic
@@ -399,7 +336,7 @@ export class ButlerTimelineView extends LitElement {
         ? this.latestPlan
         : null;
     const latestPlan =
-      spaceEntries.find((e) => e.kind === 'plan') ?? fallbackPlan;
+      spaceEntries.find((e) => e.kind === JournalEntryKind.PLAN) ?? fallbackPlan;
     const showPinnedPlan = Boolean(latestPlan);
     const scrollEntries = latestPlan
       ? spaceEntries.filter((e) => e.id !== latestPlan.id)
@@ -423,12 +360,8 @@ export class ButlerTimelineView extends LitElement {
               tabindex="0"
               title="Latest daily plan — click for full schedule details"
               @click=${() => this._selectEntry(latestPlan)}
-              @keydown=${(e: KeyboardEvent) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  this._selectEntry(latestPlan);
-                }
-              }}
+              @keydown=${(e: KeyboardEvent) =>
+                this._onActivateKey(e, () => this._selectEntry(latestPlan))}
             >
               <div class="pinned-plan-left">
                 <span class="badge badge-trigger-plan">Plan</span>
@@ -461,12 +394,8 @@ export class ButlerTimelineView extends LitElement {
                       role="button"
                       tabindex="0"
                       @click=${() => this._toggleStreak(item.id)}
-                      @keydown=${(e: KeyboardEvent) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          this._toggleStreak(item.id);
-                        }
-                      }}
+                      @keydown=${(e: KeyboardEvent) =>
+                        this._onActivateKey(e, () => this._toggleStreak(item.id))}
                     >
                       <span class="collapsed-left">
                         <span>${expanded ? '▾' : '▸'}</span>

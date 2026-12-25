@@ -44,8 +44,70 @@ export interface ScheduleBlock {
   data?: ScheduleBlockData;
 }
 
+export const ButlerStatus = {
+  IDLE: 'idle',
+  PLANNING: 'planning',
+  REVISING: 'revising',
+  OK: 'ok',
+  FALLBACK: 'fallback',
+  ERROR: 'error'
+} as const;
+export type ButlerStatusValue = (typeof ButlerStatus)[keyof typeof ButlerStatus];
+
+export const JournalEntryKind = {
+  PLAN: 'plan',
+  INTRADAY: 'intraday'
+} as const;
+export type JournalEntryKindValue =
+  (typeof JournalEntryKind)[keyof typeof JournalEntryKind];
+
+export const JournalTriggerType = {
+  SCHEDULED_PLAN: 'scheduled_plan',
+  MANUAL_PLAN: 'manual_plan',
+  MANUAL_INTRADAY: 'manual_intraday',
+  WATCH_TRIGGERED: 'watch_triggered',
+  BASELINE_SCHEDULE_CHANGED: 'baseline_schedule_changed',
+  PRESENCE_CHANGE: 'presence_change',
+  ALARM_CHANGE: 'alarm_change',
+  CALENDAR_EVENT: 'calendar_event',
+  NOTEBOOK_UPDATED: 'notebook_updated'
+} as const;
+export type JournalTriggerTypeValue =
+  (typeof JournalTriggerType)[keyof typeof JournalTriggerType];
+
+export const HvacMode = {
+  OFF: 'off',
+  HEAT: 'heat',
+  COOL: 'cool',
+  HEAT_COOL: 'heat_cool'
+} as const;
+
+export const ComfortBoostFeeling = {
+  TOO_COLD: 'too_cold',
+  TOO_HOT: 'too_hot'
+} as const;
+export type ComfortBoostFeelingValue =
+  (typeof ComfortBoostFeeling)[keyof typeof ComfortBoostFeeling];
+
+export interface CustomCardEntry {
+  type: string;
+  name: string;
+  description: string;
+  preview?: boolean;
+  getEntitySuggestion?: (
+    hass: HomeAssistant | undefined,
+    entityId: string
+  ) => { config: Record<string, unknown> } | null;
+}
+
+declare global {
+  interface Window {
+    customCards?: CustomCardEntry[];
+  }
+}
+
 export interface ComfortBoostRecord {
-  feeling: 'too_cold' | 'too_hot' | string;
+  feeling: ComfortBoostFeelingValue | string;
   delta_f: number;
   duration_minutes: number;
   applied?: boolean;
@@ -75,17 +137,7 @@ export interface JournalSpaceRecord {
 }
 
 export interface JournalTrigger {
-  type:
-    | 'scheduled_plan'
-    | 'manual_plan'
-    | 'manual_intraday'
-    | 'watch_triggered'
-    | 'baseline_schedule_changed'
-    | 'presence_change'
-    | 'alarm_change'
-    | 'calendar_event'
-    | 'notebook_updated'
-    | string;
+  type: JournalTriggerTypeValue | string;
   label: string;
   manual?: boolean;
   space_id?: string;
@@ -131,8 +183,8 @@ export interface JournalEntry {
   schema_version: number;
   id: string;
   timestamp: string;
-  kind: 'plan' | 'intraday';
-  status: 'ok' | 'fallback' | 'error' | string;
+  kind: JournalEntryKindValue;
+  status: ButlerStatusValue | string;
   heuristic?: boolean;
   trigger: JournalTrigger;
   target_days?: string[];
