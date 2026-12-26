@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import ATTR_ENTITY_ID, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from .coordinator import HvacButlerCoordinator
 
 from .const import (
+    BUTLER_PRESET_NAME,
     CONF_ALARM_ENTITY,
     CONF_CLIMATE_ENTITY,
     CONF_DEFAULT_MODE,
@@ -23,21 +24,27 @@ from .const import (
     DAYS_OF_WEEK,
     EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_URGENT_HOURS,
+    HVAC_FUSION_DOMAIN,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
+    QUESTIONS_NOTIFICATION_ID,
     AlmanacActor,
     BriefingEntityCategory,
     BriefingMode,
     BriefingSessionStatus,
+    ButlerStatus,
     CalendarBoundaryPhase,
     ChatRole,
+    ComfortBoostFeeling,
     ExternalEventState,
+    JournalKind,
     NotebookScope,
     TelemetryContext,
     TriageDecision,
     TriggerType,
 )
 from .external_calendars import async_fetch_external_events, mark_recurring_events
+from .guardrails import validate_comfort_boost
 from .prompts import (
     build_briefing_context_payload,
     build_briefing_prompt,
@@ -101,6 +108,9 @@ def build_briefing_inventory(
     for cal_eid in coordinator.configured_calendars:
         _append_entity(cal_eid, BriefingEntityCategory.CALENDAR, NotebookScope.HOUSE)
 
+    has_comfort_boost = coordinator.hass.services.has_service(
+        HVAC_FUSION_DOMAIN, "comfort_boost"
+    )
     for space_conf in coordinator.spaces:
         climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
         if not climate_eid:
@@ -108,6 +118,13 @@ def build_briefing_inventory(
         space_id, space_name = derive_space_fn(coordinator.hass, climate_eid)
         curr_temp, preset, modes, _is_locked = coordinator._get_climate_info(
             climate_eid
+        )
+        st = coordinator.hass.states.get(climate_eid)
+        preset_modes = (
+            st.attributes.get("preset_modes") if st is not None else None
+        ) or []
+        in_shadow_mode = (
+            BUTLER_PRESET_NAME in preset_modes and preset != BUTLER_PRESET_NAME
         )
         temp_degraded, temp_range = coordinator._get_climate_temp_quality(climate_eid)
         space_info: dict[str, Any] = {
@@ -118,7 +135,12 @@ def build_briefing_inventory(
             "supported_hvac_modes": modes,
             "current_temp": curr_temp,
             "active_preset": preset,
+            "comfort_boost_available": bool(
+                has_comfort_boost and preset == BUTLER_PRESET_NAME
+            ),
         }
+        if in_shadow_mode:
+            space_info["shadow_mode"] = True
         if temp_degraded:
             space_info["temp_sensor_degraded"] = True
             if temp_range is not None:
@@ -192,6 +214,59 @@ def build_calendar_or_note_trigger(
     }
 
 
+class _CalendarReplanTracker:
+    """Capture today/tomorrow calendar snapshots before mutations and trigger replan on diff."""
+
+    def __init__(self, coordinator: HvacButlerCoordinator, now_local: datetime) -> None:
+        self._coordinator = coordinator
+        self._now_local = now_local
+        self.plan_period_start = coordinator._get_plan_period_start(now_local)
+        self.end_of_today = (now_local + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        self.tomorrow_end = self.end_of_today + timedelta(days=1)
+        self.before_today = coordinator._calendar_snapshot(
+            self.plan_period_start, self.end_of_today
+        )
+        self.before_tomorrow = coordinator._calendar_snapshot(
+            self.end_of_today, self.tomorrow_end
+        )
+
+    def maybe_trigger_replan(
+        self,
+        *,
+        affected_notes: list[Any] | None = None,
+        force_today: bool = False,
+        force_tomorrow: bool = False,
+    ) -> bool:
+        """Compare post-mutation calendar snapshots and spawn replan+reconcile if impacted."""
+        after_today = self._coordinator._calendar_snapshot(
+            self.plan_period_start, self.end_of_today
+        )
+        after_tomorrow = self._coordinator._calendar_snapshot(
+            self.end_of_today, self.tomorrow_end
+        )
+        today_changed = force_today or (self.before_today != after_today)
+        tomorrow_changed = force_tomorrow or (self.before_tomorrow != after_tomorrow)
+        if not (
+            today_changed
+            or (self._now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_changed)
+        ):
+            return False
+
+        trigger = build_calendar_or_note_trigger(
+            before_today_cal=self.before_today,
+            after_today_cal=after_today,
+            before_tomorrow_cal=self.before_tomorrow,
+            after_tomorrow_cal=after_tomorrow,
+            affected_notes=affected_notes or [],
+        )
+        self._coordinator._spawn_task(
+            self._coordinator.async_replan_and_reconcile(trigger_event=trigger)
+        )
+        return True
+
+
 async def async_delete_calendar_event(
     coordinator: HvacButlerCoordinator,
     uid: str,
@@ -202,13 +277,7 @@ async def async_delete_calendar_event(
 ) -> bool:
     """Delete a Butler calendar event and re-plan+reconcile if it touched the active planning period."""
     now_local = (now_local_fn or dt_util.now)()
-    plan_period_start = coordinator._get_plan_period_start(now_local)
-    end_of_today = (now_local + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    tomorrow_end = end_of_today + timedelta(days=1)
-    before_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    before_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
+    replan = _CalendarReplanTracker(coordinator, now_local)
 
     deleted = await coordinator.calendar_store.async_delete_event(
         uid,
@@ -223,22 +292,7 @@ async def async_delete_calendar_event(
     )
     coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
-
-    after_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    after_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
-    today_changed = before_today_cal != after_today_cal
-    tomorrow_changed = before_tomorrow_cal != after_tomorrow_cal
-    if today_changed or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_changed):
-        trigger = build_calendar_or_note_trigger(
-            before_today_cal=before_today_cal,
-            after_today_cal=after_today_cal,
-            before_tomorrow_cal=before_tomorrow_cal,
-            after_tomorrow_cal=after_tomorrow_cal,
-            affected_notes=[],
-        )
-        coordinator._spawn_task(
-            coordinator.async_replan_and_reconcile(trigger_event=trigger)
-        )
+    replan.maybe_trigger_replan()
     return True
 
 
@@ -324,6 +378,9 @@ async def async_brief_butler(
     almanac_actions = parsed.get("almanac_actions")
     if not isinstance(almanac_actions, list):
         almanac_actions = []
+    comfort_boost_actions = parsed.get("comfort_boost_actions")
+    if not isinstance(comfort_boost_actions, list):
+        comfort_boost_actions = []
     question_resolutions = parsed.get("question_resolutions")
     if not isinstance(question_resolutions, list):
         question_resolutions = []
@@ -331,7 +388,11 @@ async def async_brief_butler(
         telemetry_ctx,
         section_chars=section_chars,
         changed=bool(
-            actions or note_actions or almanac_actions or question_resolutions
+            actions
+            or note_actions
+            or almanac_actions
+            or comfort_boost_actions
+            or question_resolutions
         ),
     )
     if not finalize:
@@ -352,6 +413,7 @@ async def async_brief_butler(
                     "calendar_actions": actions,
                     "note_actions": note_actions,
                     "almanac_actions": almanac_actions,
+                    "comfort_boost_actions": comfort_boost_actions,
                     "question_resolutions": question_resolutions,
                 },
             }
@@ -362,6 +424,7 @@ async def async_brief_butler(
         "calendar_actions": actions,
         "note_actions": note_actions,
         "almanac_actions": almanac_actions,
+        "comfort_boost_actions": comfort_boost_actions,
         "question_resolutions": question_resolutions,
     }
 
@@ -373,6 +436,7 @@ async def async_commit_briefing(
     proposed_note_actions: list[dict[str, Any]] | None = None,
     proposed_question_resolutions: list[dict[str, Any]] | None = None,
     proposed_almanac_actions: list[dict[str, Any]] | None = None,
+    proposed_comfort_boost_actions: list[dict[str, Any]] | None = None,
     *,
     user_name: str | None = None,
     session_id: str | None = None,
@@ -380,11 +444,12 @@ async def async_commit_briefing(
     derive_space_fn: Callable[[HomeAssistant, str], tuple[str, str]],
     now_local_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Finalize and commit calendar, standing notebook, Almanac & question resolution actions."""
+    """Finalize and commit calendar, standing notebook, Almanac, comfort boost & question actions."""
     actions = list(proposed_actions or [])
     note_actions = list(proposed_note_actions or [])
     q_resolutions = list(proposed_question_resolutions or [])
     almanac_actions = list(proposed_almanac_actions or [])
+    comfort_boost_actions = list(proposed_comfort_boost_actions or [])
     summary_reply = ""
     finalize_ran = False
     has_user_msg = any(
@@ -397,6 +462,7 @@ async def async_commit_briefing(
         and not note_actions
         and not q_resolutions
         and not almanac_actions
+        and not comfort_boost_actions
         and has_user_msg
     ):
         finalize_ran = True
@@ -410,22 +476,20 @@ async def async_commit_briefing(
         actions = list(final_res.get("calendar_actions") or [])
         note_actions = list(final_res.get("note_actions") or [])
         almanac_actions = list(final_res.get("almanac_actions") or [])
+        comfort_boost_actions = list(final_res.get("comfort_boost_actions") or [])
         q_resolutions = list(final_res.get("question_resolutions") or [])
         summary_reply = str(final_res.get("reply") or "")
 
-    valid_space_ids = {
-        derive_space_fn(coordinator.hass, str(sc[CONF_CLIMATE_ENTITY]))[0]
-        for sc in coordinator.spaces
-        if sc.get(CONF_CLIMATE_ENTITY)
-    }
+    space_lookup: dict[str, tuple[str, str]] = {}
+    for sc in coordinator.spaces:
+        c_eid = str(sc.get(CONF_CLIMATE_ENTITY) or "").strip()
+        if not c_eid:
+            continue
+        sid, sname = derive_space_fn(coordinator.hass, c_eid)
+        space_lookup[sid] = (c_eid, sname)
+    valid_space_ids = set(space_lookup)
     now_local = (now_local_fn or dt_util.now)()
-    plan_period_start = coordinator._get_plan_period_start(now_local)
-    end_of_today = (now_local + timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    tomorrow_end = end_of_today + timedelta(days=1)
-    before_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    before_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
+    replan = _CalendarReplanTracker(coordinator, now_local)
 
     qid_to_butler_uid: dict[str, str] = {}
     counts, affected = await coordinator.calendar_store.async_apply_actions(
@@ -445,6 +509,87 @@ async def async_commit_briefing(
         updated_by=AlmanacActor.CALL_BUTLER,
         now_utc=dt_util.as_utc(now_local),
     )
+
+    # Progressive enhancement: dispatch hvac_fusion.comfort_boost only if space is on "Butler"
+    boost_counts = {"applied": 0, "skipped": 0}
+    affected_boosts: list[dict[str, Any]] = []
+    journal_boost_spaces: dict[str, dict[str, Any]] = {}
+    if comfort_boost_actions:
+        has_comfort_boost = coordinator.hass.services.has_service(
+            HVAC_FUSION_DOMAIN, "comfort_boost"
+        )
+        for raw_boost in comfort_boost_actions:
+            if not isinstance(raw_boost, dict):
+                continue
+            sid = str(raw_boost.get("space_id") or "").strip()
+            target = space_lookup.get(sid)
+            boost = validate_comfort_boost(raw_boost)
+            if target is None or boost is None:
+                boost_counts["skipped"] += 1
+                continue
+            climate_eid, space_name = target
+            _curr_temp, preset, _modes, _is_locked = coordinator._get_climate_info(
+                climate_eid
+            )
+            if (
+                not coordinator._unloaded
+                and has_comfort_boost
+                and preset == BUTLER_PRESET_NAME
+            ):
+                await coordinator.hass.services.async_call(
+                    HVAC_FUSION_DOMAIN,
+                    "comfort_boost",
+                    {ATTR_ENTITY_ID: climate_eid, **boost},
+                    blocking=False,
+                )
+                boost_counts["applied"] += 1
+                affected_boosts.append(
+                    {"space_id": sid, "name": space_name, **boost, "applied": True}
+                )
+                direction = (
+                    "warmer"
+                    if boost["feeling"] == ComfortBoostFeeling.TOO_COLD
+                    else "cooler"
+                )
+                journal_boost_spaces[sid] = {
+                    "name": space_name,
+                    "changed": True,
+                    "summary": (
+                        f"Call Butler applied {direction} comfort boost "
+                        f"({boost['delta_f']:.1f}°F for {boost['duration_minutes']} min)."
+                    ),
+                    "fallback": False,
+                    "locked": False,
+                    "comfort_boost": {**boost, "applied": True},
+                    "guardrail_notes": [],
+                }
+            else:
+                boost_counts["skipped"] += 1
+                affected_boosts.append(
+                    {"space_id": sid, "name": space_name, **boost, "applied": False}
+                )
+
+    if journal_boost_spaces:
+        boosted_names = ", ".join(r["name"] for r in journal_boost_spaces.values())
+        await coordinator.journal.async_append(
+            {
+                "timestamp": now_local.isoformat(),
+                "kind": JournalKind.INTRADAY.value,
+                "status": ButlerStatus.OK.value,
+                "heuristic": False,
+                "trigger": {
+                    "type": TriggerType.CALL_BUTLER.value,
+                    "label": "Call Butler",
+                    "summary": (
+                        f"Comfort boost requested by {user_name}"
+                        if user_name
+                        else "Comfort boost requested via Call Butler"
+                    ),
+                },
+                "headline": f"Call Butler comfort boost applied to {boosted_names}",
+                "spaces": journal_boost_spaces,
+            }
+        )
 
     # Resolve any external calendar questions addressed in the briefing
     resolved_questions = 0
@@ -483,7 +628,7 @@ async def async_commit_briefing(
                         ev_obj.source_summary = rec.summary
                         if rec.source_uid:
                             ev_obj.source_uid = rec.source_uid
-                        await coordinator.calendar_store._async_save()
+                        await coordinator.calendar_store.async_save()
             coordinator.external_calendars.resolve_question(
                 qid,
                 resolution=(
@@ -506,31 +651,14 @@ async def async_commit_briefing(
     coordinator.reschedule_calendar_boundary()
     coordinator._notify_entities()
 
-    # Immediate re-plan + intraday reconciliation if standing house/space notes
-    # changed, or if any calendar occurrence changed since yesterday's 21:00 plan
-    # (or tomorrow at/after 21:00).
-    triggered_reeval = False
     standing_notes_changed = any(
         n.scope != NotebookScope.PLAYBOOK for n in affected_notes
     )
-    after_today_cal = coordinator._calendar_snapshot(plan_period_start, end_of_today)
-    after_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
-    today_calendar_changed = before_today_cal != after_today_cal
-    tomorrow_calendar_changed = before_tomorrow_cal != after_tomorrow_cal
-    affects_today = standing_notes_changed or today_calendar_changed
-    affects_tomorrow = standing_notes_changed or tomorrow_calendar_changed
-    if affects_today or (now_local.hour >= NIGHTLY_PLAN_HOUR and affects_tomorrow):
-        triggered_reeval = True
-        trigger = build_calendar_or_note_trigger(
-            before_today_cal=before_today_cal,
-            after_today_cal=after_today_cal,
-            before_tomorrow_cal=before_tomorrow_cal,
-            after_tomorrow_cal=after_tomorrow_cal,
-            affected_notes=affected_notes,
-        )
-        coordinator._spawn_task(
-            coordinator.async_replan_and_reconcile(trigger_event=trigger)
-        )
+    triggered_reeval = replan.maybe_trigger_replan(
+        affected_notes=affected_notes,
+        force_today=standing_notes_changed,
+        force_tomorrow=standing_notes_changed,
+    )
 
     await coordinator.journal.async_record_briefing(
         {
@@ -545,22 +673,25 @@ async def async_commit_briefing(
                 "calendar_actions": actions,
                 "note_actions": note_actions,
                 "almanac_actions": almanac_actions,
+                "comfort_boost_actions": comfort_boost_actions,
                 "question_resolutions": q_resolutions,
             },
             "committed": {
                 "calendar": counts,
                 "notes": note_counts,
                 "almanac": almanac_counts,
+                "comfort_boosts": boost_counts,
                 "questions_resolved": resolved_questions,
                 "triggered_reeval": triggered_reeval,
             },
             "affected_events": [ev.to_prompt_dict() for ev in affected],
             "affected_notes": [n.to_prompt_dict() for n in affected_notes],
             "affected_almanac": [e.to_index_dict() for e in affected_almanac],
+            "affected_comfort_boosts": affected_boosts,
         }
     )
     _LOGGER.info(
-        "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, almanac +%d/~%d/-%d, questions_resolved=%d, triggered_reeval=%s",
+        "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, almanac +%d/~%d/-%d, boosts %d/%d, questions_resolved=%d, triggered_reeval=%s",
         user_name or "unknown",
         counts["added"],
         counts["updated"],
@@ -571,6 +702,8 @@ async def async_commit_briefing(
         almanac_counts["added"],
         almanac_counts["updated"],
         almanac_counts["deleted"],
+        boost_counts["applied"],
+        boost_counts["applied"] + boost_counts["skipped"],
         resolved_questions,
         triggered_reeval,
     )
@@ -579,6 +712,7 @@ async def async_commit_briefing(
         "committed": counts,
         "notes_committed": note_counts,
         "almanac_committed": almanac_counts,
+        "comfort_boosts_committed": boost_counts,
         "questions_resolved": resolved_questions,
         "summary_reply": summary_reply,
         "triggered_reeval": triggered_reeval,
@@ -591,21 +725,11 @@ async def async_sync_urgent_notification(
     now_local_fn: Callable[[], datetime] | None = None,
 ) -> None:
     """Create/update persistent_notification for urgent (<48h) calendar questions, or dismiss when clear."""
-    notif_id = "hvac_butler_questions"
     urgent = coordinator.external_calendars.get_urgent_questions(
         (now_local_fn or dt_util.now)(), hours=EXTERNAL_CALENDAR_URGENT_HOURS
     )
     if not urgent:
-        if coordinator.hass.services.has_service("persistent_notification", "dismiss"):
-            await coordinator.hass.services.async_call(
-                "persistent_notification",
-                "dismiss",
-                {"notification_id": notif_id},
-                blocking=False,
-            )
-        return
-
-    if not coordinator.hass.services.has_service("persistent_notification", "create"):
+        await coordinator.async_sync_persistent_notification(QUESTIONS_NOTIFICATION_ID)
         return
 
     lines = [
@@ -622,15 +746,10 @@ async def async_sync_urgent_notification(
     else:
         body += "\n\nOpen your HVAC Butler card and select **Calendar Questions**."
 
-    await coordinator.hass.services.async_call(
-        "persistent_notification",
-        "create",
-        {
-            "notification_id": notif_id,
-            "title": f"HVAC Butler: {len(urgent)} Calendar Question{'s' if len(urgent) != 1 else ''}",
-            "message": body,
-        },
-        blocking=False,
+    await coordinator.async_sync_persistent_notification(
+        QUESTIONS_NOTIFICATION_ID,
+        title=f"HVAC Butler: {len(urgent)} Calendar Question{'s' if len(urgent) != 1 else ''}",
+        message=body,
     )
 
 
@@ -656,6 +775,7 @@ async def async_scan_external_calendars(
 
     async with coordinator._calendar_scan_lock:
         now_local = (now_local_fn or dt_util.now)()
+        now_utc = dt_util.as_utc(now_local)
         window_start = now_local
         if days <= 2:
             window_end = (now_local + timedelta(days=2)).replace(
@@ -663,9 +783,10 @@ async def async_scan_external_calendars(
             )
             fetch_end = window_end
         else:
-            window_end = now_local + timedelta(days=days)
-            fetch_end = now_local + timedelta(
-                days=max(days, EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS)
+            window_end = dt_util.as_local(now_utc + timedelta(days=days))
+            fetch_end = dt_util.as_local(
+                now_utc
+                + timedelta(days=max(days, EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS))
             )
 
         lookahead_fetched, succeeded = await async_fetch_external_events(
@@ -699,15 +820,8 @@ async def async_scan_external_calendars(
             butler_rrule_events=butler_rrule_events,
         )
 
-        plan_period_start = coordinator._get_plan_period_start(now_local)
-        end_of_today = (now_local + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        tomorrow_end = end_of_today + timedelta(days=1)
-        before_today_cal = coordinator._calendar_snapshot(
-            plan_period_start, end_of_today
-        )
-        before_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
+        replan = _CalendarReplanTracker(coordinator, now_local)
+        end_of_today = replan.end_of_today
         today_affected_summaries: list[str] = []
         butler_calendar_mutated = False
 
@@ -960,26 +1074,6 @@ async def async_scan_external_calendars(
         if dirty or butler_calendar_mutated:
             coordinator._notify_entities()
 
-        after_today_cal = coordinator._calendar_snapshot(
-            plan_period_start, end_of_today
-        )
-        after_tomorrow_cal = coordinator._calendar_snapshot(end_of_today, tomorrow_end)
-        today_cal_changed = before_today_cal != after_today_cal
-        tomorrow_cal_changed = before_tomorrow_cal != after_tomorrow_cal
-        if (
-            today_cal_changed
-            or bool(today_affected_summaries)
-            or (now_local.hour >= NIGHTLY_PLAN_HOUR and tomorrow_cal_changed)
-        ):
-            trigger = build_calendar_or_note_trigger(
-                before_today_cal=before_today_cal,
-                after_today_cal=after_today_cal,
-                before_tomorrow_cal=before_tomorrow_cal,
-                after_tomorrow_cal=after_tomorrow_cal,
-                affected_notes=[],
-            )
-            coordinator._spawn_task(
-                coordinator.async_replan_and_reconcile(trigger_event=trigger)
-            )
+        replan.maybe_trigger_replan(force_today=bool(today_affected_summaries))
 
         return stats

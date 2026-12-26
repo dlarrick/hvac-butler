@@ -14,6 +14,7 @@ from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
 )
+from homeassistant.util import dt as dt_util
 
 from .ai_validation import parse_finite_float
 from .const import (
@@ -331,6 +332,7 @@ class WeatherRuntime:
             current_condition=current_condition,
             current_wind_speed=current_wind,
             tomorrow_date_str=tomorrow_date_str,
+            local_tz=dt_util.DEFAULT_TIME_ZONE,
         )
         summary["current"]["entity_id"] = current_eid or active_eid
         summary["source"] = source.value

@@ -13,7 +13,6 @@ from typing import Any
 from dateutil.rrule import rrulestr
 from homeassistant.components.calendar import CalendarEvent
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -25,6 +24,12 @@ from .const import (
     CrudAction,
     EventKind,
     PersonPresenceStatus,
+)
+from .store_utils import (
+    JsonStoreBase,
+    as_utc,
+    normalize_calendar_times,
+    parse_local_calendar_dt,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -187,31 +192,17 @@ class ButlerCalendarEvent:
 
     def start_dt(self) -> datetime:
         """Return timezone-aware local start datetime for range comparisons."""
-        tz = dt_util.DEFAULT_TIME_ZONE
-        if self.all_day:
-            d = date.fromisoformat(self.start[:10])
-            return datetime.combine(d, time.min, tzinfo=tz)
-        parsed = dt_util.parse_datetime(self.start)
-        if parsed is None:
-            d = date.fromisoformat(self.start[:10])
-            return datetime.combine(d, time.min, tzinfo=tz)
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=tz)
-        return dt_util.as_local(parsed)
+        return parse_local_calendar_dt(self.start, self.all_day)
 
     def end_dt(self) -> datetime:
         """Return timezone-aware local end datetime for range comparisons."""
-        tz = dt_util.DEFAULT_TIME_ZONE
         if self.all_day:
-            d = date.fromisoformat(self.end[:10])
-            return datetime.combine(d, time.min, tzinfo=tz)
+            return parse_local_calendar_dt(self.end, True)
         parsed = dt_util.parse_datetime(self.end)
         if parsed is None:
             d = date.fromisoformat(self.end[:10])
-            return datetime.combine(d, time.max, tzinfo=tz)
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=tz)
-        return dt_util.as_local(parsed)
+            return datetime.combine(d, time.max, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        return parse_local_calendar_dt(self.end, False)
 
     def expand_occurrences(
         self, window_start: datetime, window_end: datetime
@@ -466,45 +457,9 @@ def _normalize_event_times(
     raw_start: str, raw_end: str | None, all_day: bool
 ) -> tuple[str, str, bool]:
     """Normalize AI-emitted start/end strings into consistent ISO or YYYY-MM-DD values."""
-    tz = dt_util.DEFAULT_TIME_ZONE
-    raw_start = str(raw_start).strip()
-    raw_end_str = str(raw_end).strip() if raw_end else ""
-
-    # Detect date-only strings as all-day automatically
-    is_date_only = (
-        len(raw_start) == 10 and "T" not in raw_start and " " not in raw_start
+    return normalize_calendar_times(
+        raw_start, raw_end, all_day=all_day, default_duration_hours=2
     )
-    if all_day or is_date_only:
-        s_date = date.fromisoformat(raw_start[:10])
-        if raw_end_str:
-            e_date = date.fromisoformat(raw_end_str[:10])
-            if e_date <= s_date:
-                e_date = s_date + timedelta(days=1)
-        else:
-            e_date = s_date + timedelta(days=1)
-        return s_date.isoformat(), e_date.isoformat(), True
-
-    s_dt = dt_util.parse_datetime(raw_start)
-    if s_dt is None:
-        s_date = date.fromisoformat(raw_start[:10])
-        return s_date.isoformat(), (s_date + timedelta(days=1)).isoformat(), True
-    if s_dt.tzinfo is None:
-        s_dt = s_dt.replace(tzinfo=tz)
-    else:
-        s_dt = dt_util.as_local(s_dt)
-
-    e_dt = dt_util.parse_datetime(raw_end_str) if raw_end_str else None
-    if e_dt is None:
-        e_dt = dt_util.as_local(dt_util.as_utc(s_dt) + timedelta(hours=2))
-    elif e_dt.tzinfo is None:
-        e_dt = e_dt.replace(tzinfo=tz)
-    else:
-        e_dt = dt_util.as_local(e_dt)
-
-    if dt_util.as_utc(e_dt) <= dt_util.as_utc(s_dt):
-        e_dt = dt_util.as_local(dt_util.as_utc(s_dt) + timedelta(hours=1))
-
-    return s_dt.isoformat(), e_dt.isoformat(), False
 
 
 def _normalize_rrule(raw_rrule: Any, start_iso: str, all_day: bool) -> str | None:
@@ -533,17 +488,15 @@ def _normalize_rrule(raw_rrule: Any, start_iso: str, all_day: bool) -> str | Non
     return cleaned
 
 
-class ButlerCalendarStore:
+class ButlerCalendarStore(JsonStoreBase):
     """Persisted store for HVAC Butler's private, self-maintained calendar events."""
 
+    _store_log_name = "HVAC Butler calendar notes"
+
     def __init__(self, hass: HomeAssistant) -> None:
-        self._hass = hass
-        self._store: Store[dict[str, Any]] = Store(
-            hass, CALENDAR_STORAGE_VERSION, CALENDAR_STORAGE_KEY
-        )
+        super().__init__(hass, CALENDAR_STORAGE_VERSION, CALENDAR_STORAGE_KEY)
         self._events: list[ButlerCalendarEvent] = []
         self._initial_checkin_seeded: bool = False
-        self._loaded = False
 
     @property
     def events(self) -> list[ButlerCalendarEvent]:
@@ -555,16 +508,7 @@ class ButlerCalendarStore:
         """Return True if the one-shot post-install Advisor check-in has been seeded."""
         return self._initial_checkin_seeded
 
-    async def async_load(self) -> None:
-        """Load persisted calendar events and prune stale entries."""
-        if self._loaded:
-            return
-        try:
-            data = await self._store.async_load()
-        except Exception as err:  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to load HVAC Butler calendar notes: %s", err)
-            data = None
-
+    def _load_from_data(self, data: dict[str, Any] | None) -> None:
         loaded: list[ButlerCalendarEvent] = []
         if isinstance(data, dict):
             self._initial_checkin_seeded = bool(
@@ -638,7 +582,12 @@ class ButlerCalendarStore:
 
         self._events = loaded
         self._prune_and_sort(datetime.now(UTC))
-        self._loaded = True
+
+    def _dump_to_data(self) -> dict[str, Any]:
+        return {
+            "events": [asdict(ev) for ev in self._events],
+            "initial_checkin_seeded": self._initial_checkin_seeded,
+        }
 
     def _prune_and_sort(self, now: datetime) -> None:
         cutoff_utc = dt_util.as_utc(now) - timedelta(days=CALENDAR_RETENTION_DAYS)
@@ -653,16 +602,10 @@ class ButlerCalendarStore:
         kept.sort(key=lambda e: (dt_util.as_utc(e.start_dt()), e.summary))
         self._events = kept
 
-    async def _async_save(self) -> None:
-        try:
-            await self._store.async_save(
-                {
-                    "events": [asdict(ev) for ev in self._events],
-                    "initial_checkin_seeded": self._initial_checkin_seeded,
-                }
-            )
-        except Exception as err:  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to save HVAC Butler calendar notes: %s", err)
+    async def async_save(self) -> None:
+        """Persist current calendar events to HA storage."""
+        async with self._lock:
+            await self._async_save()
 
     def get_events_in_range(
         self,
@@ -813,58 +756,27 @@ class ButlerCalendarStore:
         now: datetime | None = None,
     ) -> tuple[ButlerCalendarEvent, bool]:
         """Create or update a calendar-backed Advisor check-in reminder."""
-        if not self._loaded:
-            await self.async_load()
-        clean_summary = str(summary or "").strip()
-        if not clean_summary:
-            raise ValueError("'summary' must be a non-empty string.")
-        norm_start, norm_end, norm_all_day = _normalize_event_times(start, end, all_day)
-        now_local = dt_util.as_local(now) if now is not None else dt_util.now()
-        clean_desc = str(description or "").strip()
-        clean_topic = (
-            str(advisor_topic).strip()
-            if isinstance(advisor_topic, str) and advisor_topic.strip()
-            else None
-        )
+        action: dict[str, Any] = {
+            "action": AlmanacAction.UPSERT.value,
+            "summary": summary,
+            "description": description,
+            "start": start,
+            "all_day": all_day,
+        }
+        if end is not None:
+            action["end"] = end
+        if advisor_topic is not None:
+            action["advisor_topic"] = advisor_topic
+        if uid is not None:
+            action["uid"] = uid
 
-        target = self.get_event(uid) if uid else None
-        if uid and (target is None or not target.is_advisor_checkin):
-            raise ValueError(f"Unknown advisor check-in uid {uid!r}.")
-        if target is not None and target.is_advisor_checkin:
-            old_start = target.start
-            target.summary = clean_summary
-            target.description = clean_desc
-            target.start = norm_start
-            target.end = norm_end
-            target.all_day = norm_all_day
-            if advisor_topic is not None:
-                target.advisor_topic = clean_topic
-            if norm_start != old_start and dt_util.as_utc(
-                target.start_dt()
-            ) > dt_util.as_utc(now_local):
-                target.notified_at = None
-            target.updated_at = now_local.isoformat()
-            self._prune_and_sort(now_local)
-            await self._async_save()
-            return target, False
-
-        ev = ButlerCalendarEvent(
-            uid=f"adv_{uuid.uuid4().hex[:12]}",
-            summary=clean_summary,
-            description=clean_desc,
-            start=norm_start,
-            end=norm_end,
-            all_day=norm_all_day,
-            created_at=now_local.isoformat(),
-            updated_at=now_local.isoformat(),
-            kind=EventKind.ADVISOR_CHECKIN.value,
-            advisor_topic=clean_topic,
+        counts, affected = await self.async_apply_advisor_checkin_actions(
+            [action], now=now
         )
-        self._events.append(ev)
-        self._initial_checkin_seeded = True
-        self._prune_and_sort(now_local)
-        await self._async_save()
-        return ev, True
+        target_uid = affected[0]["uid"]
+        ev = self.get_event(target_uid)
+        assert ev is not None
+        return ev, counts["added"] > 0
 
     async def async_apply_advisor_checkin_actions(
         self,
@@ -877,120 +789,130 @@ class ButlerCalendarStore:
         Validates every action against a working copy before mutating `self._events`
         or saving, raising `ValueError` on any invalid item.
         """
-        if not self._loaded:
-            await self.async_load()
         if not isinstance(actions, list) or not actions:
             raise ValueError("'actions' must be a non-empty list.")
 
-        now_local = dt_util.as_local(now) if now is not None else dt_util.now()
-        working = [copy.deepcopy(ev) for ev in self._events]
-        counts = {"added": 0, "updated": 0, "deleted": 0}
-        affected: list[dict[str, Any]] = []
-        seeded = self._initial_checkin_seeded
+        async with self._lock:
+            await self._async_ensure_loaded_locked()
+            now_local = dt_util.as_local(now) if now is not None else dt_util.now()
+            now_utc_iso = as_utc(now_local).isoformat()
+            working = [copy.deepcopy(ev) for ev in self._events]
+            counts = {"added": 0, "updated": 0, "deleted": 0}
+            affected: list[dict[str, Any]] = []
+            seeded = self._initial_checkin_seeded
 
-        for idx, raw in enumerate(actions):
-            if not isinstance(raw, dict):
-                raise ValueError(f"actions[{idx}] must be an object.")
-            action = str(raw.get("action") or "").strip().lower()
-            if action == CrudAction.DELETE:
-                uid = str(raw.get("uid") or "").strip()
-                if not uid:
-                    raise ValueError(
-                        f"actions[{idx}]: 'uid' is required when action is 'delete'."
-                    )
-                existing_idx = next(
-                    (
-                        i
-                        for i, ev in enumerate(working)
-                        if ev.uid == uid and ev.is_advisor_checkin
-                    ),
-                    None,
-                )
-                if existing_idx is None:
-                    raise ValueError(
-                        f"actions[{idx}]: No Advisor check-in found with uid {uid!r}."
-                    )
-                removed = working.pop(existing_idx)
-                counts["deleted"] += 1
-                affected.append({"action": "delete", **removed.to_checkin_dict()})
-                continue
-
-            if action == AlmanacAction.UPSERT:
-                summary = str(raw.get("summary") or "").strip()
-                raw_start = raw.get("start")
-                if not summary or not raw_start:
-                    raise ValueError(
-                        f"actions[{idx}]: 'summary' and 'start' are required for 'upsert'."
-                    )
-                norm_start, norm_end, norm_all_day = _normalize_event_times(
-                    str(raw_start),
-                    str(raw["end"]) if raw.get("end") else None,
-                    bool(raw.get("all_day", True)),
-                )
-                clean_desc = str(raw.get("description") or "").strip()
-                raw_topic = raw.get("advisor_topic")
-                clean_topic = (
-                    str(raw_topic).strip()
-                    if isinstance(raw_topic, str) and raw_topic.strip()
-                    else None
-                )
-                uid = str(raw.get("uid") or "").strip() or None
-                if uid is not None:
-                    target = next(
+            for idx, raw in enumerate(actions):
+                if not isinstance(raw, dict):
+                    raise ValueError(f"actions[{idx}] must be an object.")
+                action = str(raw.get("action") or "").strip().lower()
+                if action == CrudAction.DELETE:
+                    uid = str(raw.get("uid") or "").strip()
+                    if not uid:
+                        raise ValueError(
+                            f"actions[{idx}]: 'uid' is required when action is 'delete'."
+                        )
+                    existing_idx = next(
                         (
-                            ev
-                            for ev in working
+                            i
+                            for i, ev in enumerate(working)
                             if ev.uid == uid and ev.is_advisor_checkin
                         ),
                         None,
                     )
-                    if target is None:
+                    if existing_idx is None:
                         raise ValueError(
-                            f"actions[{idx}]: Unknown advisor check-in uid {uid!r}."
+                            f"actions[{idx}]: No Advisor check-in found with uid {uid!r}."
                         )
-                    old_start = target.start
-                    target.summary = summary
-                    target.description = clean_desc
-                    target.start = norm_start
-                    target.end = norm_end
-                    target.all_day = norm_all_day
-                    if raw_topic is not None:
-                        target.advisor_topic = clean_topic
-                    if norm_start != old_start and dt_util.as_utc(
-                        target.start_dt()
-                    ) > dt_util.as_utc(now_local):
-                        target.notified_at = None
-                    target.updated_at = now_local.isoformat()
-                    counts["updated"] += 1
-                    affected.append({"action": "update", **target.to_checkin_dict()})
-                else:
-                    ev = ButlerCalendarEvent(
-                        uid=f"adv_{uuid.uuid4().hex[:12]}",
-                        summary=summary,
-                        description=clean_desc,
-                        start=norm_start,
-                        end=norm_end,
-                        all_day=norm_all_day,
-                        created_at=now_local.isoformat(),
-                        updated_at=now_local.isoformat(),
-                        kind=EventKind.ADVISOR_CHECKIN.value,
-                        advisor_topic=clean_topic,
+                    removed = working.pop(existing_idx)
+                    counts["deleted"] += 1
+                    affected.append(
+                        {"action": CrudAction.DELETE.value, **removed.to_checkin_dict()}
                     )
-                    working.append(ev)
-                    seeded = True
-                    counts["added"] += 1
-                    affected.append({"action": "add", **ev.to_checkin_dict()})
-                continue
+                    continue
 
-            raise ValueError(
-                f"actions[{idx}]: Unknown advisor check-in action {action!r}."
-            )
+                if action == AlmanacAction.UPSERT:
+                    summary = str(raw.get("summary") or "").strip()
+                    raw_start = raw.get("start")
+                    if not summary or not raw_start:
+                        raise ValueError(
+                            f"actions[{idx}]: 'summary' and 'start' are required for 'upsert'."
+                        )
+                    norm_start, norm_end, norm_all_day = _normalize_event_times(
+                        str(raw_start),
+                        str(raw["end"]) if raw.get("end") else None,
+                        bool(raw.get("all_day", True)),
+                    )
+                    clean_desc = str(raw.get("description") or "").strip()
+                    raw_topic = raw.get("advisor_topic")
+                    clean_topic = (
+                        str(raw_topic).strip()
+                        if isinstance(raw_topic, str) and raw_topic.strip()
+                        else None
+                    )
+                    uid = str(raw.get("uid") or "").strip() or None
+                    if uid is not None:
+                        target = next(
+                            (
+                                ev
+                                for ev in working
+                                if ev.uid == uid and ev.is_advisor_checkin
+                            ),
+                            None,
+                        )
+                        if target is None:
+                            raise ValueError(
+                                f"actions[{idx}]: Unknown advisor check-in uid {uid!r}."
+                            )
+                        old_start = target.start
+                        target.summary = summary
+                        target.description = clean_desc
+                        target.start = norm_start
+                        target.end = norm_end
+                        target.all_day = norm_all_day
+                        if raw_topic is not None:
+                            target.advisor_topic = clean_topic
+                        if norm_start != old_start and dt_util.as_utc(
+                            target.start_dt()
+                        ) > dt_util.as_utc(now_local):
+                            target.notified_at = None
+                        target.updated_at = now_utc_iso
+                        counts["updated"] += 1
+                        affected.append(
+                            {
+                                "action": CrudAction.UPDATE.value,
+                                **target.to_checkin_dict(),
+                            }
+                        )
+                    else:
+                        ev = ButlerCalendarEvent(
+                            uid=f"adv_{uuid.uuid4().hex[:12]}",
+                            summary=summary,
+                            description=clean_desc,
+                            start=norm_start,
+                            end=norm_end,
+                            all_day=norm_all_day,
+                            created_at=now_utc_iso,
+                            updated_at=now_utc_iso,
+                            kind=EventKind.ADVISOR_CHECKIN.value,
+                            advisor_topic=clean_topic,
+                        )
+                        working.append(ev)
+                        seeded = True
+                        counts["added"] += 1
+                        affected.append(
+                            {"action": CrudAction.ADD.value, **ev.to_checkin_dict()}
+                        )
+                    continue
 
-        self._events = working
-        self._initial_checkin_seeded = seeded
-        self._prune_and_sort(now_local)
-        await self._async_save()
-        return counts, affected
+                raise ValueError(
+                    f"actions[{idx}]: Unknown advisor check-in action {action!r}."
+                )
+
+            self._events = working
+            self._initial_checkin_seeded = seeded
+            self._prune_and_sort(now_local)
+            await self._async_save()
+            return counts, affected
 
     async def async_mark_checkins_notified(
         self, uids: list[str], *, now_utc: datetime | None = None
@@ -1213,118 +1135,125 @@ class ButlerCalendarStore:
 
         Returns (counts_dict, affected_events).
         """
-        now_dt = dt_util.as_local(now or dt_util.now())
-        counts = {"added": 0, "updated": 0, "deleted": 0}
-        affected: list[ButlerCalendarEvent] = []
+        async with self._lock:
+            await self._async_ensure_loaded_locked()
+            now_dt = dt_util.as_local(now or dt_util.now())
+            now_utc_iso = as_utc(now_dt).isoformat()
+            counts = {"added": 0, "updated": 0, "deleted": 0}
+            affected: list[ButlerCalendarEvent] = []
 
-        for raw in actions or []:
-            if not isinstance(raw, dict):
-                continue
-            action = str(raw.get("action", CrudAction.ADD)).lower().strip()
-            if action not in (CrudAction.ADD, CrudAction.UPDATE, CrudAction.DELETE):
-                _LOGGER.warning("Ignoring unknown calendar action %r", action)
-                continue
+            for raw in actions or []:
+                if not isinstance(raw, dict):
+                    continue
+                action = str(raw.get("action", CrudAction.ADD)).lower().strip()
+                if action not in (CrudAction.ADD, CrudAction.UPDATE, CrudAction.DELETE):
+                    _LOGGER.warning("Ignoring unknown calendar action %r", action)
+                    continue
 
-            if action == CrudAction.DELETE:
-                uid = str(raw.get("uid", "")).strip()
-                if uid:
-                    before = len(self._events)
-                    self._events = [ev for ev in self._events if ev.uid != uid]
-                    if len(self._events) < before:
-                        counts["deleted"] += 1
-                continue
+                if action == CrudAction.DELETE:
+                    uid = str(raw.get("uid", "")).strip()
+                    if uid:
+                        before = len(self._events)
+                        self._events = [ev for ev in self._events if ev.uid != uid]
+                        if len(self._events) < before:
+                            counts["deleted"] += 1
+                    continue
 
-            summary = str(raw.get("summary", "")).strip()
-            description = str(raw.get("description", "")).strip()
-            raw_start = raw.get("start")
-            if not summary or not raw_start:
-                _LOGGER.warning(
-                    "Skipping calendar %s action missing summary or start: %r",
-                    action,
-                    raw,
-                )
-                continue
-            try:
-                start_iso, end_iso, all_day = _normalize_event_times(
-                    str(raw_start),
-                    str(raw.get("end")) if raw.get("end") else None,
-                    bool(raw.get("all_day", False)),
-                )
-            except ValueError as err:
-                _LOGGER.warning("Skipping invalid calendar event %r: %s", summary, err)
-                continue
-
-            has_spaces_field = "spaces" in raw
-            spaces = normalize_event_spaces(
-                raw.get("spaces"),
-                valid_space_ids=valid_space_ids,
-            )
-            has_people_field = "people" in raw
-            people = normalize_event_people(raw.get("people"))
-
-            rrule = _normalize_rrule(raw.get("rrule"), start_iso, all_day)
-            raw_pb = raw.get("playbook")
-            playbook = (
-                str(raw_pb).strip()
-                if isinstance(raw_pb, str) and raw_pb.strip()
-                else None
-            )
-
-            if action == CrudAction.UPDATE:
-                uid = str(raw.get("uid", "")).strip()
-                existing = next((ev for ev in self._events if ev.uid == uid), None)
-                if existing is None:
+                summary = str(raw.get("summary", "")).strip()
+                description = str(raw.get("description", "")).strip()
+                raw_start = raw.get("start")
+                if not summary or not raw_start:
                     _LOGGER.warning(
-                        "Skipping calendar update for unknown uid %r (%s)", uid, summary
+                        "Skipping calendar %s action missing summary or start: %r",
+                        action,
+                        raw,
                     )
                     continue
-                old_start = existing.start
-                existing.summary = summary
-                if "description" in raw:
-                    existing.description = description
-                existing.start = start_iso
-                existing.end = end_iso
-                existing.all_day = all_day
-                if has_spaces_field:
-                    existing.spaces = spaces
-                if has_people_field:
-                    existing.people = people
-                existing.rrule = rrule
-                existing.playbook = playbook
-                if (
-                    existing.is_advisor_checkin
-                    and start_iso != old_start
-                    and dt_util.as_utc(existing.start_dt()) > dt_util.as_utc(now_dt)
-                ):
-                    existing.notified_at = None
-                existing.updated_at = now_dt.isoformat()
-                counts["updated"] += 1
-                affected.append(existing)
+                try:
+                    start_iso, end_iso, all_day = _normalize_event_times(
+                        str(raw_start),
+                        str(raw.get("end")) if raw.get("end") else None,
+                        bool(raw.get("all_day", False)),
+                    )
+                except ValueError as err:
+                    _LOGGER.warning(
+                        "Skipping invalid calendar event %r: %s", summary, err
+                    )
+                    continue
+
+                has_spaces_field = "spaces" in raw
+                spaces = normalize_event_spaces(
+                    raw.get("spaces"),
+                    valid_space_ids=valid_space_ids,
+                )
+                has_people_field = "people" in raw
+                people = normalize_event_people(raw.get("people"))
+
+                rrule = _normalize_rrule(raw.get("rrule"), start_iso, all_day)
+                raw_pb = raw.get("playbook")
+                playbook = (
+                    str(raw_pb).strip()
+                    if isinstance(raw_pb, str) and raw_pb.strip()
+                    else None
+                )
+
+                if action == CrudAction.UPDATE:
+                    uid = str(raw.get("uid", "")).strip()
+                    existing = next((ev for ev in self._events if ev.uid == uid), None)
+                    if existing is None:
+                        _LOGGER.warning(
+                            "Skipping calendar update for unknown uid %r (%s)",
+                            uid,
+                            summary,
+                        )
+                        continue
+                    old_start = existing.start
+                    existing.summary = summary
+                    if "description" in raw:
+                        existing.description = description
+                    existing.start = start_iso
+                    existing.end = end_iso
+                    existing.all_day = all_day
+                    if has_spaces_field:
+                        existing.spaces = spaces
+                    if has_people_field:
+                        existing.people = people
+                    existing.rrule = rrule
+                    existing.playbook = playbook
+                    if (
+                        existing.is_advisor_checkin
+                        and start_iso != old_start
+                        and dt_util.as_utc(existing.start_dt()) > dt_util.as_utc(now_dt)
+                    ):
+                        existing.notified_at = None
+                    existing.updated_at = now_utc_iso
+                    counts["updated"] += 1
+                    affected.append(existing)
+                    if question_links is not None and raw.get("question_id"):
+                        question_links[str(raw["question_id"]).strip()] = existing.uid
+                    continue
+
+                new_ev = ButlerCalendarEvent(
+                    uid=uuid.uuid4().hex[:12],
+                    summary=summary,
+                    description=description,
+                    start=start_iso,
+                    end=end_iso,
+                    all_day=all_day,
+                    spaces=spaces,
+                    people=people,
+                    created_at=now_utc_iso,
+                    updated_at=now_utc_iso,
+                    rrule=rrule,
+                    playbook=playbook,
+                )
+                self._events.append(new_ev)
+                counts["added"] += 1
+                affected.append(new_ev)
                 if question_links is not None and raw.get("question_id"):
-                    question_links[str(raw["question_id"]).strip()] = existing.uid
-                continue
+                    question_links[str(raw["question_id"]).strip()] = new_ev.uid
 
-            new_ev = ButlerCalendarEvent(
-                uid=uuid.uuid4().hex[:12],
-                summary=summary,
-                description=description,
-                start=start_iso,
-                end=end_iso,
-                all_day=all_day,
-                spaces=spaces,
-                people=people,
-                created_at=now_dt.isoformat(),
-                updated_at=now_dt.isoformat(),
-                rrule=rrule,
-                playbook=playbook,
-            )
-            self._events.append(new_ev)
-            counts["added"] += 1
-            affected.append(new_ev)
-            if question_links is not None and raw.get("question_id"):
-                question_links[str(raw["question_id"]).strip()] = new_ev.uid
-
-        self._prune_and_sort(now_dt)
-        if any(counts.values()):
-            await self._async_save()
-        return counts, affected
+            self._prune_and_sort(now_dt)
+            if any(counts.values()):
+                await self._async_save()
+            return counts, affected

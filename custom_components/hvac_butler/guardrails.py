@@ -19,6 +19,7 @@ from .const import (
     ComfortBoostFeeling,
 )
 from .schedule_utils import ScheduleBlock, parse_ha_blocks, slice_blocks_to_window
+from .store_utils import serialize_dataclass
 
 
 @dataclass(slots=True)
@@ -31,6 +32,10 @@ class GuardrailConfig:
     max_cool_temp: float = DEFAULT_MAX_COOL_TEMP
     min_deadband: float = MIN_DEADBAND_F
     max_ai_delta_f: float = DEFAULT_MAX_AI_DELTA_F
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize guardrail safety bounds to a JSON-safe dict."""
+        return serialize_dataclass(self)
 
 
 @dataclass(slots=True)

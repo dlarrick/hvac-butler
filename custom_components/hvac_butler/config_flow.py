@@ -40,11 +40,33 @@ from .const import (
     DOMAIN,
     MODE_OCCUPIED,
     MODE_UNOCCUPIED,
+    SPACE_MENU_ADD_LABEL,
+    SPACE_MENU_BACK_LABEL,
     SUPPLEMENTAL_PRESENCE_DOMAINS,
     SpaceMenuAction,
 )
 from .coordinator import derive_space_id_and_name
 from .external_calendars import get_own_calendar_entity_ids
+
+
+def _num_box(
+    min_val: float, max_val: float, step: float = 1
+) -> selector.NumberSelector:
+    """Build a compact numeric box selector."""
+    return selector.NumberSelector(
+        selector.NumberSelectorConfig(
+            min=min_val,
+            max=max_val,
+            step=step,
+            mode=selector.NumberSelectorMode.BOX,
+        )
+    )
+
+
+_DEFAULT_MODE_OPTIONS: list[selector.SelectOptionDict] = [
+    selector.SelectOptionDict(value=MODE_OCCUPIED, label="Occupied"),
+    selector.SelectOptionDict(value=MODE_UNOCCUPIED, label="Unoccupied"),
+]
 
 _PRESENCE_SENSOR_FILTERS: list[selector.EntityFilterSelectorConfig] = [
     selector.EntityFilterSelectorConfig(
@@ -171,7 +193,7 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
     async def async_step_global_settings(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Menu 1: Global Settings, House Notes, and collapsible Temperature Safety Bounds."""
+        """Menu 1: Global Settings and collapsible Temperature Safety Bounds."""
         opts = self._ensure_working_options()
         errors: dict[str, str] = {}
 
@@ -265,60 +287,25 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                         vol.Required(
                             CONF_MIN_HEAT_TEMP,
                             default=opts.get(CONF_MIN_HEAT_TEMP, DEFAULT_MIN_HEAT_TEMP),
-                        ): selector.NumberSelector(
-                            selector.NumberSelectorConfig(
-                                min=40,
-                                max=70,
-                                step=1,
-                                mode=selector.NumberSelectorMode.BOX,
-                            )
-                        ),
+                        ): _num_box(40, 70),
                         vol.Required(
                             CONF_MAX_HEAT_TEMP,
                             default=opts.get(CONF_MAX_HEAT_TEMP, DEFAULT_MAX_HEAT_TEMP),
-                        ): selector.NumberSelector(
-                            selector.NumberSelectorConfig(
-                                min=60,
-                                max=85,
-                                step=1,
-                                mode=selector.NumberSelectorMode.BOX,
-                            )
-                        ),
+                        ): _num_box(60, 85),
                         vol.Required(
                             CONF_MIN_COOL_TEMP,
                             default=opts.get(CONF_MIN_COOL_TEMP, DEFAULT_MIN_COOL_TEMP),
-                        ): selector.NumberSelector(
-                            selector.NumberSelectorConfig(
-                                min=60,
-                                max=80,
-                                step=1,
-                                mode=selector.NumberSelectorMode.BOX,
-                            )
-                        ),
+                        ): _num_box(60, 80),
                         vol.Required(
                             CONF_MAX_COOL_TEMP,
                             default=opts.get(CONF_MAX_COOL_TEMP, DEFAULT_MAX_COOL_TEMP),
-                        ): selector.NumberSelector(
-                            selector.NumberSelectorConfig(
-                                min=70,
-                                max=95,
-                                step=1,
-                                mode=selector.NumberSelectorMode.BOX,
-                            )
-                        ),
+                        ): _num_box(70, 95),
                         vol.Required(
                             CONF_MAX_AI_DELTA_F,
                             default=opts.get(
                                 CONF_MAX_AI_DELTA_F, DEFAULT_MAX_AI_DELTA_F
                             ),
-                        ): selector.NumberSelector(
-                            selector.NumberSelectorConfig(
-                                min=1,
-                                max=10,
-                                step=0.5,
-                                mode=selector.NumberSelectorMode.BOX,
-                            )
-                        ),
+                        ): _num_box(1, 10, step=0.5),
                     }
                 ),
                 {"collapsed": True},
@@ -366,11 +353,13 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 )
             )
         options.append(
-            selector.SelectOptionDict(value=SpaceMenuAction.ADD, label="+ Add space")
+            selector.SelectOptionDict(
+                value=SpaceMenuAction.ADD, label=SPACE_MENU_ADD_LABEL
+            )
         )
         options.append(
             selector.SelectOptionDict(
-                value=SpaceMenuAction.BACK, label="← Back to main menu"
+                value=SpaceMenuAction.BACK, label=SPACE_MENU_BACK_LABEL
             )
         )
 
@@ -390,6 +379,101 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             ),
         )
 
+    @staticmethod
+    def _validate_space_input(
+        user_input: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, dict[str, str]]:
+        """Validate space_add/space_edit submission and return `(space_dict, errors)`."""
+        errors: dict[str, str] = {}
+        climate_eid = user_input.get(CONF_CLIMATE_ENTITY)
+        occ_eid = user_input.get(CONF_OCCUPIED_SCHEDULE)
+        unocc_eid = user_input.get(CONF_UNOCCUPIED_SCHEDULE) or ""
+        default_mode = user_input.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
+        if not climate_eid:
+            errors[CONF_CLIMATE_ENTITY] = "required"
+        if not occ_eid:
+            errors[CONF_OCCUPIED_SCHEDULE] = "required"
+        if default_mode == MODE_UNOCCUPIED and not unocc_eid:
+            errors[CONF_UNOCCUPIED_SCHEDULE] = "unoccupied_schedule_required"
+        if errors:
+            return None, errors
+        return (
+            {
+                CONF_CLIMATE_ENTITY: climate_eid,
+                CONF_OCCUPIED_SCHEDULE: occ_eid,
+                CONF_UNOCCUPIED_SCHEDULE: unocc_eid,
+                CONF_DEFAULT_MODE: default_mode,
+                CONF_PRESENCE_SENSORS: list(
+                    user_input.get(CONF_PRESENCE_SENSORS) or []
+                ),
+            },
+            {},
+        )
+
+    @staticmethod
+    def _build_space_schema(*, current: dict[str, Any] | None = None) -> vol.Schema:
+        """Build shared Voluptuous schema for `space_add` and `space_edit`."""
+        is_edit = current is not None
+        cur = current or {}
+        climate_key: Any = (
+            vol.Required(CONF_CLIMATE_ENTITY, default=cur.get(CONF_CLIMATE_ENTITY, ""))
+            if is_edit
+            else vol.Optional(CONF_CLIMATE_ENTITY)
+        )
+        occ_key: Any = (
+            vol.Optional(
+                CONF_OCCUPIED_SCHEDULE,
+                description={
+                    "suggested_value": cur.get(CONF_OCCUPIED_SCHEDULE) or None
+                },
+            )
+            if is_edit
+            else vol.Optional(CONF_OCCUPIED_SCHEDULE)
+        )
+        unocc_key: Any = (
+            vol.Optional(
+                CONF_UNOCCUPIED_SCHEDULE,
+                description={
+                    "suggested_value": cur.get(CONF_UNOCCUPIED_SCHEDULE) or None
+                },
+            )
+            if is_edit
+            else vol.Optional(CONF_UNOCCUPIED_SCHEDULE)
+        )
+        fields: dict[Any, Any] = {
+            climate_key: selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=Platform.CLIMATE)
+            ),
+            occ_key: selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
+            ),
+            unocc_key: selector.EntitySelector(
+                selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
+            ),
+            vol.Required(
+                CONF_DEFAULT_MODE, default=cur.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=_DEFAULT_MODE_OPTIONS,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(
+                CONF_PRESENCE_SENSORS,
+                default=list(cur.get(CONF_PRESENCE_SENSORS) or []),
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    filter=_PRESENCE_SENSOR_FILTERS, multiple=True
+                )
+            ),
+        }
+        if is_edit:
+            fields[vol.Optional("delete_space", default=False)] = (
+                selector.BooleanSelector()
+            )
+        fields[vol.Optional("cancel", default=False)] = selector.BooleanSelector()
+        return vol.Schema(fields)
+
     async def async_step_space_add(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -400,68 +484,12 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
         if user_input is not None:
             if user_input.get("cancel"):
                 return await self.async_step_spaces_menu()
-
-            climate_eid = user_input.get(CONF_CLIMATE_ENTITY)
-            occ_eid = user_input.get(CONF_OCCUPIED_SCHEDULE)
-            unocc_eid = user_input.get(CONF_UNOCCUPIED_SCHEDULE) or ""
-            default_mode = user_input.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
-            if not climate_eid:
-                errors[CONF_CLIMATE_ENTITY] = "required"
-            if not occ_eid:
-                errors[CONF_OCCUPIED_SCHEDULE] = "required"
-            if default_mode == MODE_UNOCCUPIED and not unocc_eid:
-                errors[CONF_UNOCCUPIED_SCHEDULE] = "unoccupied_schedule_required"
-
-            if not errors:
-                opts[CONF_SPACES].append(
-                    {
-                        CONF_CLIMATE_ENTITY: climate_eid,
-                        CONF_OCCUPIED_SCHEDULE: occ_eid,
-                        CONF_UNOCCUPIED_SCHEDULE: unocc_eid,
-                        CONF_DEFAULT_MODE: default_mode,
-                        CONF_PRESENCE_SENSORS: list(
-                            user_input.get(CONF_PRESENCE_SENSORS) or []
-                        ),
-                    }
-                )
+            space_entry, errors = self._validate_space_input(user_input)
+            if space_entry is not None:
+                opts[CONF_SPACES].append(space_entry)
                 return await self.async_step_spaces_menu()
 
-        schema = vol.Schema(
-            {
-                vol.Optional(CONF_CLIMATE_ENTITY): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=Platform.CLIMATE)
-                ),
-                vol.Optional(CONF_OCCUPIED_SCHEDULE): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
-                ),
-                vol.Optional(CONF_UNOCCUPIED_SCHEDULE): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
-                ),
-                vol.Required(
-                    CONF_DEFAULT_MODE, default=MODE_OCCUPIED
-                ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=[
-                            selector.SelectOptionDict(
-                                value=MODE_OCCUPIED, label="Occupied"
-                            ),
-                            selector.SelectOptionDict(
-                                value=MODE_UNOCCUPIED, label="Unoccupied"
-                            ),
-                        ],
-                        mode=selector.SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                vol.Optional(
-                    CONF_PRESENCE_SENSORS, default=[]
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        filter=_PRESENCE_SENSOR_FILTERS, multiple=True
-                    )
-                ),
-                vol.Optional("cancel", default=False): selector.BooleanSelector(),
-            }
-        )
+        schema = self._build_space_schema()
         if user_input is not None:
             schema = self.add_suggested_values_to_schema(schema, user_input)
         return self.async_show_form(
@@ -489,82 +517,12 @@ class HvacButlerOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                 spaces.pop(self._selected_space_index)
                 self._selected_space_index = None
                 return await self.async_step_spaces_menu()
-
-            climate_eid = user_input.get(CONF_CLIMATE_ENTITY)
-            occ_eid = user_input.get(CONF_OCCUPIED_SCHEDULE)
-            unocc_eid = user_input.get(CONF_UNOCCUPIED_SCHEDULE) or ""
-            default_mode = user_input.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
-            if not climate_eid:
-                errors[CONF_CLIMATE_ENTITY] = "required"
-            if not occ_eid:
-                errors[CONF_OCCUPIED_SCHEDULE] = "required"
-            if default_mode == MODE_UNOCCUPIED and not unocc_eid:
-                errors[CONF_UNOCCUPIED_SCHEDULE] = "unoccupied_schedule_required"
-
-            if not errors:
-                spaces[self._selected_space_index] = {
-                    CONF_CLIMATE_ENTITY: climate_eid,
-                    CONF_OCCUPIED_SCHEDULE: occ_eid,
-                    CONF_UNOCCUPIED_SCHEDULE: unocc_eid,
-                    CONF_DEFAULT_MODE: default_mode,
-                    CONF_PRESENCE_SENSORS: list(
-                        user_input.get(CONF_PRESENCE_SENSORS) or []
-                    ),
-                }
+            space_entry, errors = self._validate_space_input(user_input)
+            if space_entry is not None:
+                spaces[self._selected_space_index] = space_entry
                 return await self.async_step_spaces_menu()
 
-        schema = vol.Schema(
-            {
-                vol.Required(
-                    CONF_CLIMATE_ENTITY,
-                    default=current.get(CONF_CLIMATE_ENTITY, ""),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=Platform.CLIMATE)
-                ),
-                vol.Optional(
-                    CONF_OCCUPIED_SCHEDULE,
-                    description={
-                        "suggested_value": current.get(CONF_OCCUPIED_SCHEDULE) or None
-                    },
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
-                ),
-                vol.Optional(
-                    CONF_UNOCCUPIED_SCHEDULE,
-                    description={
-                        "suggested_value": current.get(CONF_UNOCCUPIED_SCHEDULE) or None
-                    },
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain=SCHEDULE_DOMAIN)
-                ),
-                vol.Required(
-                    CONF_DEFAULT_MODE,
-                    default=current.get(CONF_DEFAULT_MODE, MODE_OCCUPIED),
-                ): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=[
-                            selector.SelectOptionDict(
-                                value=MODE_OCCUPIED, label="Occupied"
-                            ),
-                            selector.SelectOptionDict(
-                                value=MODE_UNOCCUPIED, label="Unoccupied"
-                            ),
-                        ],
-                        mode=selector.SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                vol.Optional(
-                    CONF_PRESENCE_SENSORS,
-                    default=list(current.get(CONF_PRESENCE_SENSORS) or []),
-                ): selector.EntitySelector(
-                    selector.EntitySelectorConfig(
-                        filter=_PRESENCE_SENSOR_FILTERS, multiple=True
-                    )
-                ),
-                vol.Optional("delete_space", default=False): selector.BooleanSelector(),
-                vol.Optional("cancel", default=False): selector.BooleanSelector(),
-            }
-        )
+        schema = self._build_space_schema(current=current)
         if user_input is not None:
             schema = self.add_suggested_values_to_schema(schema, user_input)
         return self.async_show_form(

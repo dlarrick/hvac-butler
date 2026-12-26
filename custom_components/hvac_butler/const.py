@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from enum import StrEnum
+from typing import Any
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
 from homeassistant.components.climate import HVACMode
@@ -28,8 +29,26 @@ from homeassistant.components.weather.const import (
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN, Platform
 
 DOMAIN = "hvac_butler"
+HVAC_FUSION_DOMAIN = "hvac_fusion"
 DEFAULT_NAME = "HVAC Butler"
 EVENT_BUTLER_UPDATED = f"{DOMAIN}_updated"
+CONFIG_BACKUP_SCHEMA_VERSION = 1
+
+
+def is_hvac_fusion_installed(hass: Any) -> bool:
+    """Return True if Tier 2 `hvac_fusion` is installed/registered in Home Assistant."""
+    components = getattr(getattr(hass, "config", None), "components", None) or ()
+    if HVAC_FUSION_DOMAIN in components:
+        return True
+    services = getattr(hass, "services", None)
+    has_service = getattr(services, "has_service", None)
+    if callable(has_service):
+        return bool(
+            has_service(HVAC_FUSION_DOMAIN, "comfort_boost")
+            or has_service(HVAC_FUSION_DOMAIN, "register_space_preset")
+        )
+    return False
+
 
 # Config keys — Global
 CONF_AI_TASK_ENTITY = "ai_task_entity"
@@ -98,6 +117,7 @@ class TriggerType(StrEnum):
     MANUAL_PLAN = "manual_plan"
     SCHEDULED_PLAN = "scheduled_plan"
     WEATHER_RECOVERED = "weather_recovered"
+    CALL_BUTLER = "call_butler"
 
 
 class CrudAction(StrEnum):
@@ -307,6 +327,10 @@ class SpaceMenuAction(StrEnum):
     EDIT_PREFIX = "edit_"
 
 
+SPACE_MENU_ADD_LABEL = "+ Add space"
+SPACE_MENU_BACK_LABEL = "← Back to main menu"
+
+
 class WatchTriggerKind(StrEnum):
     """Supported ephemeral watch trigger types."""
 
@@ -481,6 +505,7 @@ EXTERNAL_CALENDAR_URGENT_HOURS = 48
 # Tier-4 External AI + HA MCP Advisor & Calendar Check-In defaults
 DEFAULT_ADVISOR_BASE_URL = "https://dlarrick.github.io/hvac-profiles/advisor/v1/"
 ADVISOR_CHECKIN_NOTIFICATION_ID = f"{DOMAIN}_advisor_checkin"
+QUESTIONS_NOTIFICATION_ID = f"{DOMAIN}_questions"
 INITIAL_CHECKIN_DELAY_DAYS = 3
 TELEMETRY_RETENTION_DAYS = 90
 TELEMETRY_RECENT_WINDOW_DAYS = 30

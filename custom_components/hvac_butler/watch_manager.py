@@ -66,6 +66,7 @@ from .const import (
     UNAVAILABLE_GRACE_PERIOD,
     CertaintyAxis,
     SensorProfileKind,
+    TriggerType,
     WatchWakeReason,
 )
 from .watch_engine import (
@@ -83,7 +84,6 @@ from .watch_engine import (
     classify_entity_archetype,
     compute_space_certainty,
     evaluate_watch,
-    is_entity_active,
     parse_space_watch,
 )
 
@@ -110,6 +110,24 @@ class WatchWakeEvent:
     matched_trigger: str | None
     watch: SpaceWatch
     certainty: SpaceCertainty
+
+    def to_trigger_dict(self) -> dict[str, Any]:
+        """Serialize as a standard `watch_triggered` trigger_event dict."""
+        return {
+            "type": TriggerType.WATCH_TRIGGERED.value,
+            "space_id": self.space_id,
+            "reason": self.reason.value,
+            "matched_trigger": self.matched_trigger,
+            "watching_summary": self.watch.watching_summary,
+        }
+
+    def to_recheck_entry(self) -> dict[str, Any]:
+        """Serialize as a compact coalesced recheck item."""
+        return {
+            "space_id": self.space_id,
+            "matched_trigger": self.matched_trigger,
+            "watching_summary": self.watch.watching_summary,
+        }
 
 
 @dataclass(slots=True)
@@ -304,10 +322,6 @@ class WatchManager:
         rt = self._spaces.get(space_id)
         return rt.previous_warnings if rt is not None else ()
 
-    def get_sensors_for_space(self, space_id: str) -> list[str]:
-        rt = self._spaces.get(space_id)
-        return list(rt.config.sensors) if rt is not None else []
-
     def is_known_entity(self, entity_id: str, *, space_id: str | None = None) -> bool:
         """O(1) check whether an entity is configured for the space or exists in HA."""
         eid = str(entity_id or "").strip().lower()
@@ -322,17 +336,6 @@ class WatchManager:
     def is_known_area(self, area_id: str) -> bool:
         """O(1) check whether an exact canonical HA area_id is registered."""
         return area_exists(self._hass, area_id)
-
-    def is_space_active(self, space_id: str) -> bool:
-        """Return True if ANY configured sensor for the space is currently active."""
-        rt = self._spaces.get(space_id)
-        if rt is None:
-            return False
-        now_utc = datetime.now(UTC)
-        return any(
-            is_entity_active(eid, self._build_entity_snapshot(eid, now_utc).state)
-            for eid in rt.config.sensors
-        )
 
     def get_space_certainty(
         self, space_id: str, *, now_utc: datetime | None = None

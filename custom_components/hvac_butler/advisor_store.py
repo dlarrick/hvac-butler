@@ -214,7 +214,10 @@ async def _fetch_with_etag(
         if resp.status == 304:
             return 304, None, new_etag or cached_etag
         if resp.status == 200:
-            body = await resp.text()
+            try:
+                body = await resp.text(encoding="utf-8")
+            except TypeError:
+                body = await resp.text()
             return 200, body, new_etag
         return resp.status, None, new_etag
 
@@ -347,14 +350,12 @@ async def _async_fetch_advisor_index(
     return None, AdvisorGuideSource.BUNDLED
 
 
-async def async_list_advisor_guides(
-    hass: HomeAssistant,
-    base_url: str = DEFAULT_ADVISOR_BASE_URL,
-) -> dict[str, Any]:
-    """List compatible Advisor guides from hosted/cached index merged with bundled fallback."""
-    installed_version = await _async_get_installed_butler_version(hass)
-    index_data, idx_source = await _async_fetch_advisor_index(hass, base_url=base_url)
-
+def _build_guides_list(
+    index_data: dict[str, Any] | None,
+    idx_source: AdvisorGuideSource,
+    installed_version: tuple[int, int, int] | None,
+) -> list[dict[str, Any]]:
+    """Build merged compatible guide metadata list from fetched index + bundled guides."""
     guides_by_id: dict[str, dict[str, Any]] = {}
     if index_data is not None:
         for raw_skill in index_data.get("skills", []):
@@ -380,13 +381,23 @@ async def async_list_advisor_guides(
                 "description": meta["description"],
                 "source": AdvisorGuideSource.BUNDLED.value,
             }
+    return [guides_by_id[k] for k in sorted(guides_by_id)]
+
+
+async def async_list_advisor_guides(
+    hass: HomeAssistant,
+    base_url: str = DEFAULT_ADVISOR_BASE_URL,
+) -> dict[str, Any]:
+    """List compatible Advisor guides from hosted/cached index merged with bundled fallback."""
+    installed_version = await _async_get_installed_butler_version(hass)
+    index_data, idx_source = await _async_fetch_advisor_index(hass, base_url=base_url)
 
     return {
         "topic": "index",
         "index_source": idx_source.value
         if index_data is not None
         else AdvisorGuideSource.BUNDLED.value,
-        "guides": [guides_by_id[k] for k in sorted(guides_by_id)],
+        "guides": _build_guides_list(index_data, idx_source, installed_version),
     }
 
 
@@ -403,9 +414,10 @@ async def async_get_advisor_guide(
         return {"error": f"Invalid advisor guide topic {topic!r}."}
 
     installed_version = await _async_get_installed_butler_version(hass)
-    index_data, _idx_source = await _async_fetch_advisor_index(hass, base_url=base_url)
+    index_data, idx_source = await _async_fetch_advisor_index(hass, base_url=base_url)
 
     if index_data is not None:
+        url_template = index_data.get("url_template")
         skill = next(
             (
                 s
@@ -418,7 +430,10 @@ async def async_get_advisor_guide(
         )
         if skill is not None:
             expected_sha = _normalize_sha256(skill.get("sha256"))
-            skill_url = _resolve_safe_skill_url(base_url, skill.get("url"))
+            raw_rel_url = skill.get("url")
+            if not raw_rel_url and isinstance(url_template, str):
+                raw_rel_url = url_template.replace("{id}", cleaned)
+            skill_url = _resolve_safe_skill_url(base_url, raw_rel_url)
             cache_dir = get_advisor_cache_dir(hass)
             cached_md_path = (
                 safe_contained_path(cache_dir, "skills", f"{cleaned}.md")
@@ -482,6 +497,15 @@ async def async_get_advisor_guide(
                             cleaned,
                         )
                     elif status == 304 and cached_text is not None:
+                        if (
+                            etags_path is not None
+                            and new_etag
+                            and new_etag != cached_etag
+                        ):
+                            etags[etag_key] = new_etag
+                            await hass.async_add_executor_job(
+                                _write_json_file, etags_path, etags
+                            )
                         return {
                             "topic": cleaned,
                             "title": str(skill.get("title") or cleaned),
@@ -516,8 +540,8 @@ async def async_get_advisor_guide(
                 "content": bundled_text,
             }
 
-    available = await async_list_advisor_guides(hass, base_url=base_url)
+    available_guides = _build_guides_list(index_data, idx_source, installed_version)
     return {
         "error": f"Unknown or unavailable advisor guide topic {topic!r}.",
-        "available_topics": [g["id"] for g in available.get("guides", [])],
+        "available_topics": [g["id"] for g in available_guides],
     }

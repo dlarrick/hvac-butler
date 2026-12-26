@@ -1321,3 +1321,162 @@ async def test_calendar_mutation_paths_advance_updated_at(
     assert ext2 is not None
     ext_mod2 = ext2.last_modified_utc()
     assert ext_mod2 is not None and ext_mod2 > ext_mod1
+
+
+@pytest.mark.asyncio
+async def test_briefing_comfort_boost_commit_and_shadow_mode_gating(
+    hass: HomeAssistant,
+) -> None:
+    """Call Butler exposes comfort_boost_available, clamps & dispatches on Butler preset, skips shadow mode."""
+    hass.states.async_set(
+        "climate.first_floor_space",
+        "heat_cool",
+        {
+            "friendly_name": "First Floor Space",
+            "space_id": "first_floor",
+            "current_temperature": 67.0,
+            "preset_mode": "Butler",
+            "preset_modes": ["Baseline", "Butler"],
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            "schedule_editing": False,
+        },
+    )
+    hass.states.async_set(
+        "climate.loft_space",
+        "heat_cool",
+        {
+            "friendly_name": "Loft Space",
+            "space_id": "loft",
+            "current_temperature": 62.0,
+            "preset_mode": "Baseline",
+            "preset_modes": ["Baseline", "Butler"],
+            "hvac_modes": ["heat_cool", "heat", "cool", "off"],
+            "schedule_editing": False,
+        },
+    )
+
+    boost_calls: list[dict[str, Any]] = []
+
+    async def _handle_comfort_boost(call: ServiceCall) -> None:
+        boost_calls.append(dict(call.data))
+
+    async def _handle_generate_data(call: ServiceCall) -> dict[str, Any]:
+        return {
+            "data": json.dumps(
+                {
+                    "reply": "Ready to apply a warmer comfort boost on the First Floor—click Save & Apply.",
+                    "ready_to_commit": True,
+                    "calendar_actions": [],
+                    "note_actions": [],
+                    "almanac_actions": [],
+                    "comfort_boost_actions": [
+                        {
+                            "space_id": "first_floor",
+                            "feeling": "too_cold",
+                            "delta_f": 9.0,
+                            "duration_minutes": 300,
+                        },
+                        {
+                            "space_id": "loft",
+                            "feeling": "too_cold",
+                            "delta_f": 2.0,
+                            "duration_minutes": 60,
+                        },
+                    ],
+                    "question_resolutions": [],
+                }
+            )
+        }
+
+    hass.services.async_register("hvac_fusion", "comfort_boost", _handle_comfort_boost)
+    hass.services.async_register(
+        "ai_task",
+        "generate_data",
+        _handle_generate_data,
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="HVAC Butler",
+        data={
+            CONF_NAME: "HVAC Butler",
+            CONF_AI_TASK_ENTITY: "ai_task.gemini",
+            CONF_WEATHER_ENTITY: "",
+            CONF_ALARM_ENTITY: "",
+            CONF_SPACES: [
+                {
+                    CONF_CLIMATE_ENTITY: "climate.first_floor_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.first_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.first_unocc",
+                    CONF_DEFAULT_MODE: "occupied",
+                    CONF_PRESENCE_SENSORS: [],
+                },
+                {
+                    CONF_CLIMATE_ENTITY: "climate.loft_space",
+                    CONF_OCCUPIED_SCHEDULE: "schedule.loft_occ",
+                    CONF_UNOCCUPIED_SCHEDULE: "schedule.loft_unocc",
+                    CONF_DEFAULT_MODE: "unoccupied",
+                    CONF_PRESENCE_SENSORS: [],
+                },
+            ],
+        },
+        options={},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+
+    # Inventory reports comfort_boost_available only for Butler-preset spaces and flags shadow_mode
+    spaces_info, _entities = coordinator._build_briefing_inventory()
+    by_id = {s["space_id"]: s for s in spaces_info}
+    assert by_id["first_floor"]["comfort_boost_available"] is True
+    assert "shadow_mode" not in by_id["first_floor"]
+    assert by_id["loft"]["comfort_boost_available"] is False
+    assert by_id["loft"]["shadow_mode"] is True
+
+    # Turn 1: brief returns comfort_boost_actions and logs open session
+    msgs = [{"role": "user", "content": "Make it warmer"}]
+    turn = await coordinator.async_brief_butler(
+        msgs, user_name="Doug", session_id="boost-sess-1"
+    )
+    assert len(turn["comfort_boost_actions"]) == 2
+    assert len(boost_calls) == 0
+
+    # Commit: dispatches clamped boost for First Floor, skips shadow-mode Loft
+    res = await coordinator.async_commit_briefing(
+        msgs,
+        proposed_comfort_boost_actions=turn["comfort_boost_actions"],
+        user_name="Doug",
+        session_id="boost-sess-1",
+    )
+    await hass.async_block_till_done()
+
+    assert res["comfort_boosts_committed"] == {"applied": 1, "skipped": 1}
+    assert len(boost_calls) == 1
+    assert boost_calls[0] == {
+        "entity_id": "climate.first_floor_space",
+        "feeling": "too_cold",
+        "delta_f": 4.0,
+        "duration_minutes": 180,
+        "decay": True,
+    }
+
+    # Activity journal records a Call Butler entry with applied comfort_boost
+    entries = coordinator.journal.get_entries(space_id="first_floor", limit=5)
+    assert entries
+    assert entries[0]["trigger"]["type"] == "call_butler"
+    assert entries[0]["spaces"]["first_floor"]["comfort_boost"]["applied"] is True
+
+    # Finalize pass also picks up comfort_boost_actions when none were pre-supplied
+    boost_calls.clear()
+    fin_res = await coordinator.async_commit_briefing(
+        msgs,
+        user_name="Doug",
+        session_id="boost-sess-2",
+    )
+    await hass.async_block_till_done()
+    assert fin_res["comfort_boosts_committed"] == {"applied": 1, "skipped": 1}
+    assert len(boost_calls) == 1

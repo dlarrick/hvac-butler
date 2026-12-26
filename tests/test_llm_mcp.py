@@ -808,3 +808,74 @@ async def test_mcp_tools_end_to_end_snapshot_memory_schedules_config_and_backup(
         )
     assert not default_hist.error
     assert "person.alice" in default_hist.data["entities"]
+    # Verify 9-arg get_significant_states (significant_changes_only=False, minimal_response=False)
+    call_args = fake_rec.async_add_executor_job.call_args.args
+    assert call_args[-2:] == (False, False)
+
+    # Global max_events cap reserves fair baseline across entities
+    with patch("homeassistant.components.recorder.get_instance", return_value=fake_rec):
+        capped_hist = await _call_tool(
+            hass,
+            tools,
+            "hvac_butler__get_presence_history",
+            {
+                "start_time": start_iso,
+                "end_time": now_iso,
+                "entity_ids": ["binary_sensor.lr_motion", "person.alice"],
+                "max_events": 2,
+            },
+        )
+    assert not capped_hist.error
+    assert capped_hist.data["total_events"] == 2
+    assert capped_hist.data["truncated"] is True
+    assert capped_hist.data["entities"]["binary_sensor.lr_motion"]["event_count"] == 1
+    assert capped_hist.data["entities"]["person.alice"]["event_count"] == 1
+
+    # 8. Weather-gated playbook triggers dict round-trips through MCP schema
+    pb_res = await _call_tool(
+        hass,
+        tools,
+        "hvac_butler__update_notebook",
+        {
+            "actions": [
+                {
+                    "action": "add",
+                    "scope": "playbook",
+                    "name": "Snowstorm",
+                    "triggers": {"conditions": ["snowy"], "temp_below_f": 32},
+                    "text": "Pre-heat +2F before heavy snow.",
+                }
+            ]
+        },
+    )
+    assert not pb_res.error
+    assert pb_res.data["counts"]["added"] == 1
+    assert pb_res.data["affected"][0]["triggers"] == {
+        "conditions": ["snowy"],
+        "temp_below_f": 32.0,
+    }
+
+    # 9. Schedule update enforces configured Butler guardrails (min_heat_temp=55.0)
+    below_min = await _call_tool(
+        hass,
+        tools,
+        "hvac_butler__update_space_schedule",
+        {
+            "entity_id": occ_ent.entity_id,
+            "days": {
+                "monday": [
+                    {
+                        "from": "00:00:00",
+                        "to": "24:00:00",
+                        "data": {
+                            "hvac_mode": "heat_cool",
+                            "heat_to": 50.0,
+                            "cool_to": 74.0,
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    assert below_min.error
+    assert "55.0" in below_min.data["error"]

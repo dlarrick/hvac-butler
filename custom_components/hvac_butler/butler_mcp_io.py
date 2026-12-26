@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
 import re
 from datetime import UTC, datetime, timedelta
 from datetime import time as dt_time
 from typing import Any
 
 from homeassistant.components.climate import HVACMode
+from homeassistant.components.person import DOMAIN as PERSON_DOMAIN
 from homeassistant.components.schedule.const import (
     CONF_DATA,
     CONF_FROM,
@@ -30,7 +30,6 @@ from homeassistant.components.schedule.const import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ICON, CONF_NAME, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
 from .advisor_store import async_get_installed_butler_version_str
@@ -52,19 +51,27 @@ from .const import (
     CONF_UNOCCUPIED_SCHEDULE,
     CONF_WEATHER_ENTITY,
     CONF_WEATHER_FALLBACK_ENTITIES,
+    CONFIG_BACKUP_SCHEMA_VERSION,
     DAYS_OF_WEEK,
     DOMAIN,
-    MIN_DEADBAND_F,
     MODE_OCCUPIED,
     MODE_UNOCCUPIED,
     VALID_HVAC_MODES,
+    ChatRole,
     PresenceHistoryRole,
     ScheduleOrigin,
     ScheduleRole,
     SpaceDefaultMode,
+    is_hvac_fusion_installed,
 )
 from .coordinator import HvacButlerCoordinator, derive_space_id_and_name
-from .schedule_store import BUTLER_SCHEDULE_ICON, get_schedule_storage_collection
+from .guardrails import GuardrailConfig
+from .schedule_store import (
+    BUTLER_SCHEDULE_ICON,
+    get_schedule_storage_collection,
+    resolve_storage_id,
+)
+from .store_utils import as_utc, parse_finite_float, parse_utc_timestamp
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -147,9 +154,9 @@ def _format_briefing_for_mcp(
         if not content:
             continue
         clipped = content if len(content) <= 240 else f"{content[:237]}..."
-        if role == "user":
+        if role == ChatRole.USER.value:
             last_user = clipped
-        elif role == "assistant":
+        elif role == ChatRole.ASSISTANT.value:
             last_assistant = clipped
     out = {k: v for k, v in item.items() if k != "messages"}
     out["message_count"] = len(messages)
@@ -195,9 +202,7 @@ async def async_build_butler_snapshot(
     now_local = dt_util.now()
     now_utc = datetime.now(UTC)
     version = await async_get_installed_butler_version_str(hass)
-    has_fusion = "hvac_fusion" in hass.config.components or hass.services.has_service(
-        "hvac_fusion", "register_space_preset"
-    )
+    has_fusion = is_hvac_fusion_installed(hass)
 
     spaces_summary = coordinator.get_spaces_summary()
     spaces_by_id = coordinator._get_spaces_by_id()
@@ -259,14 +264,7 @@ async def async_build_butler_snapshot(
             ),
             "alarm_entity": coordinator.config.get(CONF_ALARM_ENTITY) or "",
             "calendars": coordinator.configured_calendars,
-            "guardrails": {
-                "min_heat_temp": coordinator.guardrails.min_heat_temp,
-                "max_heat_temp": coordinator.guardrails.max_heat_temp,
-                "min_cool_temp": coordinator.guardrails.min_cool_temp,
-                "max_cool_temp": coordinator.guardrails.max_cool_temp,
-                "min_deadband": coordinator.guardrails.min_deadband,
-                "max_ai_delta_f": coordinator.guardrails.max_ai_delta_f,
-            },
+            "guardrails": coordinator.guardrails.to_dict(),
             "spaces": spaces_out,
         },
         "notebook": [n.to_prompt_dict() for n in coordinator.notebook_store.notes],
@@ -284,17 +282,6 @@ async def async_build_butler_snapshot(
     }
 
 
-def _parse_utc_timestamp(raw: str, field_name: str) -> datetime:
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError(f"'{field_name}' must be a non-empty ISO-8601 timestamp.")
-    parsed = dt_util.parse_datetime(raw.strip())
-    if parsed is None:
-        raise ValueError(f"'{field_name}' is not a valid ISO-8601 timestamp: {raw!r}")
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
-
-
 def get_scoped_presence_entities(
     hass: HomeAssistant, coordinator: HvacButlerCoordinator
 ) -> dict[str, PresenceHistoryRole]:
@@ -303,7 +290,7 @@ def get_scoped_presence_entities(
     alarm_eid = str(coordinator.config.get(CONF_ALARM_ENTITY) or "").strip()
     if alarm_eid:
         scoped[alarm_eid] = PresenceHistoryRole.ALARM
-    for person_eid in sorted(hass.states.async_entity_ids("person")):
+    for person_eid in sorted(hass.states.async_entity_ids(PERSON_DOMAIN)):
         if person_eid:
             scoped.setdefault(person_eid, PresenceHistoryRole.PERSON)
     for s_conf in coordinator.spaces:
@@ -332,16 +319,12 @@ def _compact_presence_row(entity_id: str, state_obj: Any) -> dict[str, Any]:
         )
 
     if isinstance(raw_ts, datetime):
-        ts_str = (
-            raw_ts.astimezone(UTC).isoformat()
-            if raw_ts.tzinfo is not None
-            else raw_ts.replace(tzinfo=UTC).isoformat()
-        )
+        ts_str = as_utc(raw_ts).isoformat()
     else:
         ts_str = str(raw_ts) if raw_ts is not None else ""
 
     row: dict[str, Any] = {"ts": ts_str, "state": raw_state}
-    if entity_id.startswith("climate.") and isinstance(raw_attrs, dict):
+    if entity_id.startswith(f"{Platform.CLIMATE}.") and isinstance(raw_attrs, dict):
         attrs = {
             k: raw_attrs[k]
             for k in (
@@ -369,9 +352,9 @@ async def async_get_presence_history(
 ) -> dict[str, Any]:
     """Query Recorder state transitions strictly for Butler presence/person/alarm/climate entities."""
     try:
-        start_dt = _parse_utc_timestamp(start_time, "start_time")
+        start_dt = parse_utc_timestamp(start_time, "start_time")
         end_dt = (
-            _parse_utc_timestamp(end_time, "end_time")
+            parse_utc_timestamp(end_time, "end_time")
             if end_time is not None and str(end_time).strip()
             else datetime.now(UTC)
         )
@@ -401,6 +384,8 @@ async def async_get_presence_history(
         if not isinstance(entity_ids, list) or not entity_ids:
             return {"error": "'entity_ids' must be a non-empty list of entity IDs."}
         cleaned = [str(e).strip() for e in entity_ids if str(e).strip()]
+        if not cleaned:
+            return {"error": "'entity_ids' must be a non-empty list of entity IDs."}
         disallowed = [e for e in cleaned if e not in scoped_map]
         if disallowed:
             return {
@@ -433,22 +418,27 @@ async def async_get_presence_history(
         return {"error": f"Home Assistant Recorder is unavailable: {err}"}
 
     try:
-        raw_history = await recorder_instance.async_add_executor_job(
-            history.get_significant_states,
-            hass,
-            start_dt,
-            end_dt,
-            target_entities,
-            None,
-            True,
-            True,
+        raw_history = (
+            await recorder_instance.async_add_executor_job(
+                history.get_significant_states,
+                hass,
+                start_dt,
+                end_dt,
+                target_entities,
+                None,
+                True,
+                False,
+                False,
+                False,
+            )
+            or {}
         )
     except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Recorder presence history query failed: %s", err)
         return {"error": f"Recorder query failed: {err}"}
 
-    entities_out: dict[str, Any] = {}
-    total_events = 0
-    truncated = False
+    # Deduplicate per entity and enforce global max_events cap with fair baseline reservation
+    per_entity_rows: dict[str, list[dict[str, Any]]] = {}
     for eid in target_entities:
         states = raw_history.get(eid) or []
         rows: list[dict[str, Any]] = []
@@ -460,8 +450,40 @@ async def async_get_presence_history(
                 continue
             prev_sig = sig
             rows.append(row)
-        if len(rows) > clamped_max:
-            rows = rows[:clamped_max]
+        rows.sort(key=lambda r: r.get("ts") or "")
+        per_entity_rows[eid] = rows
+
+    non_empty_eids = [eid for eid in target_entities if per_entity_rows[eid]]
+    reserved_slots = (
+        max(1, clamped_max // len(non_empty_eids)) if non_empty_eids else clamped_max
+    )
+    remaining_budget = clamped_max
+    entities_out: dict[str, Any] = {}
+    total_events = 0
+    truncated = False
+
+    # Pass 1: fair baseline per non-empty entity; Pass 2: distribute leftover budget
+    allocated: dict[str, int] = {eid: 0 for eid in target_entities}
+    for eid in non_empty_eids:
+        take = min(len(per_entity_rows[eid]), reserved_slots, remaining_budget)
+        allocated[eid] = take
+        remaining_budget -= take
+    if remaining_budget > 0:
+        for eid in non_empty_eids:
+            extra_avail = len(per_entity_rows[eid]) - allocated[eid]
+            if extra_avail <= 0:
+                continue
+            add = min(extra_avail, remaining_budget)
+            allocated[eid] += add
+            remaining_budget -= add
+            if remaining_budget <= 0:
+                break
+
+    for eid in target_entities:
+        rows = per_entity_rows[eid]
+        limit = allocated[eid]
+        if len(rows) > limit:
+            rows = rows[:limit]
             truncated = True
         total_events += len(rows)
         entities_out[eid] = {
@@ -489,25 +511,6 @@ async def async_get_presence_history(
 # ---------------------------------------------------------------------------
 # Guarded 7-day native schedule.* read/write (standalone-safe parity)
 # ---------------------------------------------------------------------------
-
-
-def _resolve_strict_storage_id(
-    hass: HomeAssistant, collection: Any | None, entity_id: str
-) -> str | None:
-    """Resolve `schedule.<id>` strictly via entity registry `unique_id`."""
-    if collection is None:
-        return None
-    data = getattr(collection, "data", None)
-    if not isinstance(data, dict):
-        return None
-    try:
-        ent_reg = er.async_get(hass)
-        reg_entry = ent_reg.async_get(entity_id) if ent_reg else None
-    except Exception:  # noqa: BLE001
-        return None
-    if reg_entry and reg_entry.unique_id and reg_entry.unique_id in data:
-        return str(reg_entry.unique_id)
-    return None
 
 
 def _format_time_value(raw: Any, *, is_end: bool = False) -> str:
@@ -540,18 +543,19 @@ def _parse_time_to_seconds(raw: Any, *, field: str) -> tuple[int, str]:
     return hour * 3600 + minute * 60 + second, f"{hour:02d}:{minute:02d}:{second:02d}"
 
 
-def _parse_setpoint(raw: Any, field: str) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
-        raise ValueError(f"'{field}' must be a finite number.")  # noqa: TRY004
-    try:
-        val = float(raw)
-    except (ValueError, TypeError, OverflowError) as err:
-        raise ValueError(f"'{field}' is not a valid number: {raw!r}") from err
-    if not math.isfinite(val):
-        raise ValueError(f"'{field}' must be finite.")
-    if not (_MIN_SETPOINT_F <= val <= _MAX_SETPOINT_F):
+def _parse_setpoint(
+    raw: Any,
+    field: str,
+    *,
+    min_temp: float = _MIN_SETPOINT_F,
+    max_temp: float = _MAX_SETPOINT_F,
+) -> float:
+    val = parse_finite_float(raw)
+    if val is None:
+        raise ValueError(f"'{field}' must be a finite number: {raw!r}")
+    if not (min_temp <= val <= max_temp):
         raise ValueError(
-            f"'{field}' ({val}) must be between {_MIN_SETPOINT_F} and {_MAX_SETPOINT_F}°F."
+            f"'{field}' ({val}) must be between {min_temp} and {max_temp}°F."
         )
     return round(val, 1)
 
@@ -683,7 +687,7 @@ async def async_get_space_schedules(
     for sp in spaces_info:
         sched_list: list[dict[str, Any]] = []
         for role, sched_eid in sp["bindings"]:
-            storage_id = _resolve_strict_storage_id(hass, collection, sched_eid)
+            storage_id = resolve_storage_id(hass, collection, sched_eid, strict=True)
             storage_item = (
                 collection.data.get(storage_id)
                 if (collection is not None and storage_id is not None)
@@ -696,7 +700,10 @@ async def async_get_space_schedules(
             else:
                 origin = ScheduleOrigin.UNKNOWN
             days = await _async_read_raw_schedule_days(hass, sched_eid, storage_item)
-            foreign = is_foreign_schedule(days)
+            foreign = is_foreign_schedule(days) or (
+                isinstance(storage_item, dict)
+                and is_foreign_schedule(_normalize_raw_blocks(storage_item))
+            )
             is_butler = role == ScheduleRole.BUTLER.value or sched_eid in butler_owned
             editable = (
                 origin == ScheduleOrigin.STORAGE
@@ -730,14 +737,20 @@ async def async_get_space_schedules(
 
 
 def _validate_schedule_days(
-    days: dict[str, Any], *, min_deadband: float = MIN_DEADBAND_F
+    days: dict[str, Any], *, guardrails: GuardrailConfig
 ) -> dict[str, list[dict[str, Any]]]:
-    """Validate 7-day HVAC schedule blocks (non-overlapping, finite, deadband-safe)."""
+    """Validate 7-day HVAC schedule blocks (non-overlapping, finite, guardrail & deadband safe)."""
     if not isinstance(days, dict):
         raise ValueError("'days' must be a dict mapping weekday names to block lists.")  # noqa: TRY004
     unknown_days = set(days.keys()) - set(DAYS_OF_WEEK)
     if unknown_days:
         raise ValueError(f"Unknown weekday key(s): {sorted(unknown_days)}.")
+
+    min_heat = max(_MIN_SETPOINT_F, guardrails.min_heat_temp)
+    max_heat = min(_MAX_SETPOINT_F, guardrails.max_heat_temp)
+    min_cool = max(_MIN_SETPOINT_F, guardrails.min_cool_temp)
+    max_cool = min(_MAX_SETPOINT_F, guardrails.max_cool_temp)
+    min_deadband = guardrails.min_deadband
 
     validated: dict[str, list[dict[str, Any]]] = {}
     for day in DAYS_OF_WEEK:
@@ -773,21 +786,32 @@ def _validate_schedule_days(
                 data.get("heat_to") is not None
             ):
                 clean_data["heat_to"] = _parse_setpoint(
-                    data.get("heat_to"), f"{day}[{idx}].data.heat_to"
+                    data.get("heat_to"),
+                    f"{day}[{idx}].data.heat_to",
+                    min_temp=min_heat,
+                    max_temp=max_heat,
                 )
             if mode in (HVACMode.COOL.value, HVACMode.HEAT_COOL.value) or (
                 data.get("cool_to") is not None
             ):
                 clean_data["cool_to"] = _parse_setpoint(
-                    data.get("cool_to"), f"{day}[{idx}].data.cool_to"
+                    data.get("cool_to"),
+                    f"{day}[{idx}].data.cool_to",
+                    min_temp=min_cool,
+                    max_temp=max_cool,
                 )
-            if (
-                mode == HVACMode.HEAT_COOL.value
-                and clean_data["cool_to"] - clean_data["heat_to"] < min_deadband
-            ):
-                raise ValueError(
-                    f"'{day}[{idx}]' heat_cool requires at least {min_deadband}°F deadband."
-                )
+            if "heat_to" in clean_data and "cool_to" in clean_data:
+                if clean_data["heat_to"] > clean_data["cool_to"]:
+                    raise ValueError(
+                        f"'{day}[{idx}]' heat_to ({clean_data['heat_to']}) cannot exceed cool_to ({clean_data['cool_to']})."
+                    )
+                if (
+                    mode == HVACMode.HEAT_COOL.value
+                    and clean_data["cool_to"] - clean_data["heat_to"] < min_deadband
+                ):
+                    raise ValueError(
+                        f"'{day}[{idx}]' heat_cool requires at least {min_deadband}°F deadband."
+                    )
             parsed_day.append(
                 (
                     f_sec,
@@ -849,7 +873,7 @@ async def async_update_space_schedule(
             }
 
     collection = get_schedule_storage_collection(hass)
-    storage_id = _resolve_strict_storage_id(hass, collection, eid)
+    storage_id = resolve_storage_id(hass, collection, eid, strict=True)
     if collection is None or storage_id is None:
         return {
             "error": (
@@ -873,7 +897,7 @@ async def async_update_space_schedule(
 
     try:
         validated_updates = _validate_schedule_days(
-            days, min_deadband=coordinator.guardrails.min_deadband
+            days, guardrails=coordinator.guardrails
         )
     except ValueError as err:
         return {"error": str(err)}
@@ -1105,6 +1129,7 @@ async def async_export_config_backup(
     version = await async_get_installed_butler_version_str(hass)
     return {
         "integration": DOMAIN,
+        "schema_version": CONFIG_BACKUP_SCHEMA_VERSION,
         "version": version,
         "exported_at": datetime.now(UTC).isoformat(),
         "options": _merged_entry_options(entry),
@@ -1126,6 +1151,14 @@ async def async_restore_config_backup(
         }
     if backup.get("integration") != DOMAIN:
         return {"error": f"Backup integration must be '{DOMAIN}'."}
+    raw_schema_ver = backup.get("schema_version")
+    if raw_schema_ver is not None and raw_schema_ver != CONFIG_BACKUP_SCHEMA_VERSION:
+        return {
+            "error": (
+                f"Unsupported backup schema_version {raw_schema_ver!r} "
+                f"(expected {CONFIG_BACKUP_SCHEMA_VERSION})."
+            )
+        }
 
     installed_version = await async_get_installed_butler_version_str(hass)
     backup_version = str(backup.get("version") or "").strip()
@@ -1168,14 +1201,46 @@ async def async_restore_config_backup(
     current_opts = _merged_entry_options(entry)
     restored_opts = copy.deepcopy(current_opts)
 
-    for key in (
-        CONF_WEATHER_ENTITY,
-        CONF_WEATHER_FALLBACK_ENTITIES,
-        CONF_ALARM_ENTITY,
-        CONF_CALENDARS,
-    ):
-        if key in backup_opts:
-            restored_opts[key] = copy.deepcopy(backup_opts[key])
+    if CONF_WEATHER_ENTITY in backup_opts:
+        clean_w = str(backup_opts[CONF_WEATHER_ENTITY]).strip()
+        if clean_w and not clean_w.startswith(f"{Platform.WEATHER}."):
+            return {
+                "error": f"Backup options.weather_entity '{clean_w}' must be a weather.* entity."
+            }
+        restored_opts[CONF_WEATHER_ENTITY] = clean_w
+    if CONF_WEATHER_FALLBACK_ENTITIES in backup_opts:
+        cleaned_fbs: list[str] = []
+        for raw_fb in backup_opts[CONF_WEATHER_FALLBACK_ENTITIES]:
+            fb = raw_fb.strip()
+            if not fb:
+                continue
+            if not fb.startswith(f"{Platform.WEATHER}."):
+                return {
+                    "error": f"Backup fallback entity '{fb}' must be a weather.* entity."
+                }
+            if fb not in cleaned_fbs:
+                cleaned_fbs.append(fb)
+        restored_opts[CONF_WEATHER_FALLBACK_ENTITIES] = cleaned_fbs
+    if CONF_ALARM_ENTITY in backup_opts:
+        clean_a = str(backup_opts[CONF_ALARM_ENTITY]).strip()
+        if clean_a and not clean_a.startswith(f"{Platform.ALARM_CONTROL_PANEL}."):
+            return {
+                "error": f"Backup options.alarm_entity '{clean_a}' must be an alarm_control_panel.* entity."
+            }
+        restored_opts[CONF_ALARM_ENTITY] = clean_a
+    if CONF_CALENDARS in backup_opts:
+        cleaned_cals: list[str] = []
+        for raw_cal in backup_opts[CONF_CALENDARS]:
+            cal = raw_cal.strip()
+            if not cal:
+                continue
+            if not cal.startswith(f"{Platform.CALENDAR}."):
+                return {
+                    "error": f"Backup calendar '{cal}' must be a calendar.* entity."
+                }
+            if cal not in cleaned_cals:
+                cleaned_cals.append(cal)
+        restored_opts[CONF_CALENDARS] = cleaned_cals
 
     # Re-apply GUI-only globals explicitly (defense in depth)
     for gui_key in _GUI_ONLY_GLOBAL_KEYS:
@@ -1184,6 +1249,7 @@ async def async_restore_config_backup(
 
     # Restore MCP-editable fields only on currently configured spaces (preserve climate_entity membership)
     valid_modes = {m.value for m in SpaceDefaultMode}
+    butler_owned = set(coordinator.butler_schedules.values())
     backup_spaces_by_climate: dict[str, dict[str, Any]] = {}
     for idx, b_sc in enumerate(raw_backup_spaces):
         if not isinstance(b_sc, dict):
@@ -1202,8 +1268,21 @@ async def async_restore_config_backup(
                 "error": f"Backup options.spaces[{idx}].default_mode must be 'occupied' or 'unoccupied'."
             }
         for sk in (CONF_OCCUPIED_SCHEDULE, CONF_UNOCCUPIED_SCHEDULE):
-            if sk in b_sc and not isinstance(b_sc[sk], str):
-                return {"error": f"Backup options.spaces[{idx}].{sk} must be a string."}
+            if sk in b_sc:
+                if not isinstance(b_sc[sk], str):
+                    return {
+                        "error": f"Backup options.spaces[{idx}].{sk} must be a string."
+                    }
+                s_val = b_sc[sk].strip()
+                if s_val:
+                    if not s_val.startswith(f"{SCHEDULE_DOMAIN}."):
+                        return {
+                            "error": f"Backup options.spaces[{idx}].{sk} '{s_val}' must be a schedule.* entity."
+                        }
+                    if s_val in butler_owned:
+                        return {
+                            "error": f"Backup options.spaces[{idx}].{sk} cannot bind Butler-owned schedule '{s_val}'."
+                        }
         if b_sc.get(CONF_CLIMATE_ENTITY):
             backup_spaces_by_climate[str(b_sc[CONF_CLIMATE_ENTITY])] = b_sc
 

@@ -13,7 +13,6 @@ External AI Advisor can tune prompt inclusions and storage tiers from real data.
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import json
 import logging
@@ -22,7 +21,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
 
 from .const import (
     DOMAIN,
@@ -35,6 +33,7 @@ from .const import (
     TOOL_SEARCH,
     TelemetryContext,
 )
+from .store_utils import JsonStoreBase
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -166,37 +165,28 @@ def measure_prompt_sections(prompt: str, payload: dict[str, Any]) -> dict[str, i
     }
 
 
-class ButlerTelemetryStore:
+class ButlerTelemetryStore(JsonStoreBase):
     """Persisted 90-day rolling summary of prompt sizes, outcomes, and tool pulls."""
 
+    _store_log_name = "HVAC Butler telemetry"
+
     def __init__(self, hass: HomeAssistant) -> None:
-        self._hass = hass
-        self._store: Store[dict[str, Any]] = Store(
-            hass, TELEMETRY_STORAGE_VERSION, TELEMETRY_STORAGE_KEY
-        )
+        super().__init__(hass, TELEMETRY_STORAGE_VERSION, TELEMETRY_STORAGE_KEY)
         self._days: dict[str, dict[str, Any]] = {}
-        self._loaded = False
-        self._lock = asyncio.Lock()
 
-    async def async_load(self) -> None:
-        """Load persisted telemetry buckets and prune older than retention window."""
-        async with self._lock:
-            if self._loaded:
-                return
-            try:
-                data = await self._store.async_load()
-            except Exception as err:  # noqa: BLE001  # pragma: no cover - defensive storage guard
-                _LOGGER.warning("Failed to load HVAC Butler telemetry: %s", err)
-                data = None
+    def _load_from_data(self, data: dict[str, Any] | None) -> None:
+        if isinstance(data, dict) and isinstance(data.get("days"), dict):
+            self._days = {
+                str(k): dict(v)
+                for k, v in data["days"].items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+        else:
+            self._days = {}
+        self._prune(datetime.now(UTC))
 
-            if isinstance(data, dict) and isinstance(data.get("days"), dict):
-                self._days = {
-                    str(k): dict(v)
-                    for k, v in data["days"].items()
-                    if isinstance(k, str) and isinstance(v, dict)
-                }
-            self._prune(datetime.now(UTC))
-            self._loaded = True
+    def _dump_to_data(self) -> dict[str, Any]:
+        return {"days": self._days}
 
     def _prune(self, now_utc: datetime) -> None:
         cutoff = (now_utc - timedelta(days=TELEMETRY_RETENTION_DAYS)).date().isoformat()
@@ -212,12 +202,6 @@ class ButlerTelemetryStore:
             self._days[day_key] = bucket
         return bucket
 
-    async def _async_save(self) -> None:
-        try:
-            await self._store.async_save({"days": self._days})
-        except Exception as err:  # noqa: BLE001  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to save HVAC Butler telemetry: %s", err)
-
     def record_tool_call(
         self,
         tool_name: str,
@@ -228,7 +212,9 @@ class ButlerTelemetryStore:
     ) -> None:
         """Record a single in-process tool call in memory (persisted with the run)."""
         ts = now_utc or datetime.now(UTC)
-        ctx = context or ACTIVE_TELEMETRY_CONTEXT.get() or "unknown"
+        ctx = (
+            context or ACTIVE_TELEMETRY_CONTEXT.get() or TelemetryContext.UNKNOWN.value
+        )
         bucket = self._day_bucket(ts)
 
         ctx_stats = bucket["contexts"].setdefault(
@@ -274,9 +260,8 @@ class ButlerTelemetryStore:
         now_utc: datetime | None = None,
     ) -> None:
         """Record prompt size breakdown & outcome stats for a completed AI run."""
-        if not self._loaded:
-            await self.async_load()
         async with self._lock:
+            await self._async_ensure_loaded_locked()
             ts = now_utc or datetime.now(UTC)
             self._prune(ts)
             bucket = self._day_bucket(ts)

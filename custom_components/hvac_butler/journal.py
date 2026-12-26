@@ -8,10 +8,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, JournalKind
+from .store_utils import JsonStoreBase
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,8 +23,10 @@ JOURNAL_MAX_BRIEFINGS = 50
 JOURNAL_RETENTION_DAYS = 7
 
 
-class HvacButlerJournal:
+class HvacButlerJournal(JsonStoreBase):
     """Rolling persisted log of Butler nightly plans, intraday evaluations, and Call Butler briefings."""
+
+    _store_log_name = "HVAC Butler journal"
 
     def __init__(
         self,
@@ -34,16 +36,12 @@ class HvacButlerJournal:
         max_briefings: int = JOURNAL_MAX_BRIEFINGS,
         retention_days: int = JOURNAL_RETENTION_DAYS,
     ) -> None:
-        self._hass = hass
+        super().__init__(hass, JOURNAL_STORAGE_VERSION, JOURNAL_STORAGE_KEY)
         self._max_entries = max_entries
         self._max_briefings = max_briefings
         self._retention_days = retention_days
-        self._store: Store[dict[str, Any]] = Store(
-            hass, JOURNAL_STORAGE_VERSION, JOURNAL_STORAGE_KEY
-        )
         self._entries: list[dict[str, Any]] = []
         self._briefings: list[dict[str, Any]] = []
-        self._loaded = False
 
     @property
     def entries(self) -> list[dict[str, Any]]:
@@ -55,16 +53,7 @@ class HvacButlerJournal:
         """Return all currently retained Call Butler briefing logs (newest first)."""
         return list(self._briefings)
 
-    async def async_load(self) -> None:
-        """Load persisted journal entries and briefing logs from HA storage."""
-        if self._loaded:
-            return
-        try:
-            data = await self._store.async_load()
-        except Exception as err:  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to load HVAC Butler journal: %s", err)
-            data = None
-
+    def _load_from_data(self, data: dict[str, Any] | None) -> None:
         if isinstance(data, dict):
             raw_entries = data.get("entries")
             raw_briefings = data.get("briefings")
@@ -82,7 +71,12 @@ class HvacButlerJournal:
         else:
             self._entries = []
             self._briefings = []
-        self._loaded = True
+
+    def _dump_to_data(self) -> dict[str, Any]:
+        return {
+            "entries": list(self._entries),
+            "briefings": list(self._briefings),
+        }
 
     def _prune_list(
         self, items: list[dict[str, Any]], max_count: int
@@ -107,63 +101,50 @@ class HvacButlerJournal:
         self._entries = self._prune_list(self._entries, self._max_entries)
         self._briefings = self._prune_list(self._briefings, self._max_briefings)
 
-    async def _async_save(self) -> None:
-        try:
-            await self._store.async_save(
-                {
-                    "entries": list(self._entries),
-                    "briefings": list(self._briefings),
-                }
-            )
-        except Exception as err:  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to save HVAC Butler journal: %s", err)
-
     async def async_append(self, entry: dict[str, Any]) -> dict[str, Any]:
         """Append a versioned event record (newest first), prune, and persist."""
-        if not self._loaded:
-            await self.async_load()
-
-        now_iso = dt_util.now().isoformat()
-        record: dict[str, Any] = {
-            "schema_version": JOURNAL_EVENT_SCHEMA_VERSION,
-            "id": entry.get("id") or f"{now_iso}_{uuid.uuid4().hex[:8]}",
-            "timestamp": entry.get("timestamp") or now_iso,
-            **{
-                k: v
-                for k, v in entry.items()
-                if k not in ("schema_version", "id", "timestamp")
-            },
-        }
-        self._entries.insert(0, record)
-        self._prune()
-        await self._async_save()
-        return record
+        async with self._lock:
+            await self._async_ensure_loaded_locked()
+            now_iso = dt_util.now().isoformat()
+            record: dict[str, Any] = {
+                "schema_version": JOURNAL_EVENT_SCHEMA_VERSION,
+                "id": entry.get("id") or f"{now_iso}_{uuid.uuid4().hex[:8]}",
+                "timestamp": entry.get("timestamp") or now_iso,
+                **{
+                    k: v
+                    for k, v in entry.items()
+                    if k not in ("schema_version", "id", "timestamp")
+                },
+            }
+            self._entries.insert(0, record)
+            self._prune()
+            await self._async_save()
+            return record
 
     async def async_record_briefing(self, briefing: dict[str, Any]) -> dict[str, Any]:
         """Record or update a Call Butler conversation session (newest first) and persist."""
-        if not self._loaded:
-            await self.async_load()
-
-        now_iso = dt_util.now().isoformat()
-        session_id = (
-            str(briefing.get("session_id") or "").strip() or uuid.uuid4().hex[:12]
-        )
-        record: dict[str, Any] = {
-            "session_id": session_id,
-            "timestamp": briefing.get("timestamp") or now_iso,
-            **{
-                k: v
-                for k, v in briefing.items()
-                if k not in ("session_id", "timestamp")
-            },
-        }
-        self._briefings = [
-            b for b in self._briefings if b.get("session_id") != session_id
-        ]
-        self._briefings.insert(0, record)
-        self._prune()
-        await self._async_save()
-        return record
+        async with self._lock:
+            await self._async_ensure_loaded_locked()
+            now_iso = dt_util.now().isoformat()
+            session_id = (
+                str(briefing.get("session_id") or "").strip() or uuid.uuid4().hex[:12]
+            )
+            record: dict[str, Any] = {
+                "session_id": session_id,
+                "timestamp": briefing.get("timestamp") or now_iso,
+                **{
+                    k: v
+                    for k, v in briefing.items()
+                    if k not in ("session_id", "timestamp")
+                },
+            }
+            self._briefings = [
+                b for b in self._briefings if b.get("session_id") != session_id
+            ]
+            self._briefings.insert(0, record)
+            self._prune()
+            await self._async_save()
+            return record
 
     def get_briefings(self, *, limit: int | None = None) -> list[dict[str, Any]]:
         """Return newest-first retained Call Butler conversation records."""

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import override
+from typing import Any, override
 
 import probatio
 from homeassistant.components.llm import LLMTools
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.llm import (
     LLM_API_HOME_ASSISTANT,
@@ -36,12 +37,14 @@ from .const import (
     DAYS_OF_WEEK,
     DEFAULT_ADVISOR_BASE_URL,
     DOMAIN,
+    HA_WEATHER_CONDITIONS,
     VALID_HVAC_MODES,
     AlmanacAction,
     AlmanacActor,
     CrudAction,
     SpaceDefaultMode,
 )
+from .coordinator import HvacButlerCoordinator
 from .ui_structure import async_get_ui_structure
 
 _NON_EMPTY_STRING = probatio.All(str, probatio.Strip, probatio.NonEmpty())
@@ -101,6 +104,27 @@ _SCHEDULE_DAYS_SCHEMA = probatio.Schema(
     }
 )
 
+_PLAYBOOK_TRIGGERS_SCHEMA = probatio.Schema(
+    {
+        probatio.Optional(
+            "conditions",
+            description="Optional list of Home Assistant weather condition slugs (OR match).",
+        ): probatio.Any(None, [probatio.In(list(HA_WEATHER_CONDITIONS))]),
+        probatio.Optional(
+            "temp_below_f",
+            description="Optional outdoor temperature ceiling in °F (match when <= value).",
+        ): probatio.Any(None, float, int),
+        probatio.Optional(
+            "temp_above_f",
+            description="Optional outdoor temperature floor in °F (match when >= value).",
+        ): probatio.Any(None, float, int),
+        probatio.Optional(
+            "wind_above_mph",
+            description="Optional wind speed floor in mph (match when >= value).",
+        ): probatio.Any(None, float, int),
+    }
+)
+
 _NOTEBOOK_ACTION_SCHEMA = probatio.Schema(
     {
         probatio.Required(
@@ -122,10 +146,11 @@ _NOTEBOOK_ACTION_SCHEMA = probatio.Schema(
         probatio.Optional(
             "triggers",
             description=(
-                "Weather trigger keywords gating playbook inclusion "
-                "(applies only when scope is 'playbook'; omit for regular notes)."
+                "Optional weather-gate object {conditions, temp_below_f, temp_above_f, "
+                "wind_above_mph} gating playbook inclusion (applies only when scope is 'playbook'; "
+                "set null or omit for calendar-only playbooks or regular notes)."
             ),
-        ): [_NON_EMPTY_STRING],
+        ): probatio.Any(None, _PLAYBOOK_TRIGGERS_SCHEMA),
         probatio.Optional(
             "text",
             description=(
@@ -169,7 +194,7 @@ _CHECKIN_ACTION_SCHEMA = probatio.Schema(
         probatio.Required(
             "action",
             description="'upsert' to schedule/update a check-in, or 'delete' to complete/remove one.",
-        ): probatio.In([AlmanacAction.UPSERT.value, CrudAction.DELETE.value]),
+        ): probatio.In([a.value for a in AlmanacAction]),
         probatio.Optional(
             "uid",
             description="Existing check-in uid (required for 'delete', optional for 'upsert' updates).",
@@ -228,7 +253,68 @@ def _resolve_advisor_base_url(hass: HomeAssistant) -> str:
     return DEFAULT_ADVISOR_BASE_URL
 
 
-class GetAdvisorGuideTool(Tool):
+class _ButlerToolBase(Tool):
+    """Shared base for HVAC Butler MCP tools with uniform argument validation & error handling."""
+
+    integration = DOMAIN
+    parameters = probatio.Schema({})
+
+    @staticmethod
+    def _error(message: str) -> ToolResult:
+        return ToolResult(data={"error": message}, error=True)
+
+    @staticmethod
+    def _result(data: dict[str, Any]) -> ToolResult:
+        return ToolResult(data=data, error="error" in data)
+
+    @classmethod
+    def _require_coordinator(
+        cls, hass: HomeAssistant
+    ) -> tuple[HvacButlerCoordinator | None, ToolResult | None]:
+        coord = get_coordinator(hass)
+        if coord is None:
+            return None, cls._error("HVAC Butler is not currently loaded.")
+        return coord, None
+
+    @classmethod
+    def _require_entry(
+        cls, hass: HomeAssistant
+    ) -> tuple[ConfigEntry | None, ToolResult | None]:
+        entry = get_active_config_entry(hass)
+        if entry is None:
+            return None, cls._error("No HVAC Butler config entry found.")
+        return entry, None
+
+    @classmethod
+    def _require_entry_and_coordinator(
+        cls, hass: HomeAssistant
+    ) -> tuple[ConfigEntry | None, HvacButlerCoordinator | None, ToolResult | None]:
+        entry = get_active_config_entry(hass)
+        coord = get_coordinator(hass)
+        if entry is None or coord is None:
+            return None, None, cls._error("HVAC Butler is not currently loaded.")
+        return entry, coord, None
+
+    @override
+    async def async_call(
+        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    ) -> ToolResult:
+        try:
+            args = self.parameters(tool_input.tool_args)
+        except probatio.Invalid as err:
+            return self._error(str(err))
+        return await self._async_execute(hass, args, llm_context)
+
+    async def _async_execute(
+        self,
+        hass: HomeAssistant,
+        args: dict[str, Any],
+        llm_context: LLMContext,
+    ) -> ToolResult:
+        raise NotImplementedError
+
+
+class GetAdvisorGuideTool(_ButlerToolBase):
     """Fetch hosted (ETag-cached) or bundled HVAC Butler Advisor guides."""
 
     name = "hvac_butler__get_advisor_guide"
@@ -241,7 +327,6 @@ class GetAdvisorGuideTool(Tool):
     annotations = ToolAnnotations(
         read_only=True, destructive=False, idempotent=True, open_world=True
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Optional(
@@ -257,17 +342,16 @@ class GetAdvisorGuideTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        args = self.parameters(tool_input.tool_args)
         result = await async_get_advisor_guide(
             hass, topic=args["topic"], base_url=_resolve_advisor_base_url(hass)
         )
-        return ToolResult(data=result, error="error" in result)
+        return self._result(result)
 
 
-class GetUiStructureTool(Tool):
+class GetUiStructureTool(_ButlerToolBase):
     """Return the live HVAC Butler Options Flow UI tree generated from strings.json."""
 
     name = "hvac_butler__get_ui_structure"
@@ -280,18 +364,15 @@ class GetUiStructureTool(Tool):
     annotations = ToolAnnotations(
         read_only=True, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
-    parameters = probatio.Schema({})
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        result = await async_get_ui_structure(hass)
-        return ToolResult(data=result)
+        return ToolResult(data=await async_get_ui_structure(hass))
 
 
-class GetSnapshotTool(Tool):
+class GetSnapshotTool(_ButlerToolBase):
     """Return full HVAC Butler config, Notebook, Almanac, calendar, watches & telemetry."""
 
     name = "hvac_butler__get_snapshot"
@@ -305,7 +386,6 @@ class GetSnapshotTool(Tool):
     annotations = ToolAnnotations(
         read_only=True, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Optional(
@@ -328,18 +408,12 @@ class GetSnapshotTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        coord = get_coordinator(hass)
-        if coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except probatio.Invalid as err:
-            return ToolResult(data={"error": str(err)}, error=True)
+        coord, err = self._require_coordinator(hass)
+        if err is not None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
         result = await async_build_butler_snapshot(
             hass,
             coord,
@@ -349,7 +423,7 @@ class GetSnapshotTool(Tool):
         return ToolResult(data=result)
 
 
-class GetPresenceHistoryTool(Tool):
+class GetPresenceHistoryTool(_ButlerToolBase):
     """Query Recorder state history strictly for configured presence, alarm & climate entities."""
 
     name = "hvac_butler__get_presence_history"
@@ -363,7 +437,6 @@ class GetPresenceHistoryTool(Tool):
     annotations = ToolAnnotations(
         read_only=True, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Required(
@@ -386,7 +459,7 @@ class GetPresenceHistoryTool(Tool):
             probatio.Optional(
                 "max_events",
                 default=DEFAULT_MAX_HISTORY_EVENTS,
-                description=f"Max deduplicated transitions per entity (1-{MAX_HISTORY_EVENTS_CAP}).",
+                description=f"Max deduplicated transitions across queried entities (1-{MAX_HISTORY_EVENTS_CAP}).",
             ): probatio.All(int, probatio.Range(min=1, max=MAX_HISTORY_EVENTS_CAP)),
             probatio.Optional(
                 "include_journal_days",
@@ -405,18 +478,12 @@ class GetPresenceHistoryTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        coord = get_coordinator(hass)
-        if coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except probatio.Invalid as err:
-            return ToolResult(data={"error": str(err)}, error=True)
+        coord, err = self._require_coordinator(hass)
+        if err is not None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
         result = await async_get_presence_history(
             hass,
             coord,
@@ -427,10 +494,10 @@ class GetPresenceHistoryTool(Tool):
             include_journal_days=args["include_journal_days"],
             include_journal_details=bool(args["include_journal_details"]),
         )
-        return ToolResult(data=result, error="error" in result)
+        return self._result(result)
 
 
-class GetSpaceSchedulesTool(Tool):
+class GetSpaceSchedulesTool(_ButlerToolBase):
     """Read 7-day native baseline and Butler schedules for configured spaces."""
 
     name = "hvac_butler__get_space_schedules"
@@ -443,7 +510,6 @@ class GetSpaceSchedulesTool(Tool):
     annotations = ToolAnnotations(
         read_only=True, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Optional(
@@ -454,22 +520,18 @@ class GetSpaceSchedulesTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        coord = get_coordinator(hass)
-        if coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        args = self.parameters(tool_input.tool_args)
-        result = await async_get_space_schedules(
-            hass, coord, space_id=args.get("space_id")
+        coord, err = self._require_coordinator(hass)
+        if err is not None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
+        return self._result(
+            await async_get_space_schedules(hass, coord, space_id=args.get("space_id"))
         )
-        return ToolResult(data=result, error="error" in result)
 
 
-class UpdateSpaceScheduleTool(Tool):
+class UpdateSpaceScheduleTool(_ButlerToolBase):
     """Update an editable 7-day native baseline schedule bound to an HVAC Butler space."""
 
     name = "hvac_butler__update_space_schedule"
@@ -483,7 +545,6 @@ class UpdateSpaceScheduleTool(Tool):
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Required(
@@ -501,25 +562,20 @@ class UpdateSpaceScheduleTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        coord = get_coordinator(hass)
-        if coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
+        coord, err = self._require_coordinator(hass)
+        if err is not None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
+        return self._result(
+            await async_update_space_schedule(
+                hass, coord, entity_id=args["entity_id"], days=args["days"]
             )
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except probatio.Invalid as err:
-            return ToolResult(data={"error": str(err)}, error=True)
-        result = await async_update_space_schedule(
-            hass, coord, entity_id=args["entity_id"], days=args["days"]
         )
-        return ToolResult(data=result, error="error" in result)
 
 
-class UpdateAlmanacTool(Tool):
+class UpdateAlmanacTool(_ButlerToolBase):
     """Atomically upsert or delete one or more named plain-Markdown entries in the House Almanac."""
 
     name = "hvac_butler__update_almanac"
@@ -533,7 +589,6 @@ class UpdateAlmanacTool(Tool):
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Required(
@@ -544,30 +599,22 @@ class UpdateAlmanacTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        coord = get_coordinator(hass)
-        if coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except probatio.Invalid as err:
-            return ToolResult(data={"error": str(err)}, error=True)
+        coord, err = self._require_coordinator(hass)
+        if err is not None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
         if not args["actions"]:
-            return ToolResult(
-                data={"error": "'actions' must be a non-empty list."}, error=True
-            )
+            return self._error("'actions' must be a non-empty list.")
         try:
             counts, affected = await coord.almanac_store.async_apply_actions(
                 args["actions"],
                 updated_by=AlmanacActor.MCP,
                 strict=True,
             )
-        except ValueError as err:
-            return ToolResult(data={"error": str(err)}, error=True)
+        except ValueError as val_err:
+            return self._error(str(val_err))
         coord.notify_state_changed()
         return ToolResult(
             data={
@@ -578,7 +625,7 @@ class UpdateAlmanacTool(Tool):
         )
 
 
-class UpdateNotebookTool(Tool):
+class UpdateNotebookTool(_ButlerToolBase):
     """Add, update, or delete distilled tactical entries in Butler's Notebook."""
 
     name = "hvac_butler__update_notebook"
@@ -591,7 +638,6 @@ class UpdateNotebookTool(Tool):
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Required(
@@ -602,22 +648,15 @@ class UpdateNotebookTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        coord = get_coordinator(hass)
-        if coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except probatio.Invalid as err:
-            return ToolResult(data={"error": str(err)}, error=True)
-        actions = args["actions"]
+        coord, err = self._require_coordinator(hass)
+        if err is not None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
         valid_space_ids = set(coord._get_spaces_by_id().keys())
         counts, affected = await coord.notebook_store.async_apply_actions(
-            actions, valid_space_ids=valid_space_ids
+            args["actions"], valid_space_ids=valid_space_ids
         )
         coord.notify_state_changed()
         return ToolResult(
@@ -629,7 +668,7 @@ class UpdateNotebookTool(Tool):
         )
 
 
-class UpdateAdvisorCheckinsTool(Tool):
+class UpdateAdvisorCheckinsTool(_ButlerToolBase):
     """Atomically schedule, update, or complete/delete Advisor check-in reminders."""
 
     name = "hvac_butler__update_advisor_checkins"
@@ -645,7 +684,6 @@ class UpdateAdvisorCheckinsTool(Tool):
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Required(
@@ -656,18 +694,12 @@ class UpdateAdvisorCheckinsTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        coord = get_coordinator(hass)
-        if coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        try:
-            args = self.parameters(tool_input.tool_args)
-        except probatio.Invalid as err:
-            return ToolResult(data={"error": str(err)}, error=True)
+        coord, err = self._require_coordinator(hass)
+        if err is not None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
         try:
             (
                 counts,
@@ -675,8 +707,8 @@ class UpdateAdvisorCheckinsTool(Tool):
             ) = await coord.calendar_store.async_apply_advisor_checkin_actions(
                 args["actions"]
             )
-        except ValueError as err:
-            return ToolResult(data={"error": str(err)}, error=True)
+        except ValueError as val_err:
+            return self._error(str(val_err))
         await coord.async_sync_advisor_checkin_notification()
         coord.notify_state_changed()
         return ToolResult(
@@ -688,7 +720,7 @@ class UpdateAdvisorCheckinsTool(Tool):
         )
 
 
-class UpdateWeatherHierarchyTool(Tool):
+class UpdateWeatherHierarchyTool(_ButlerToolBase):
     """Update HVAC Butler's primary and fallback weather.* entities."""
 
     name = "hvac_butler__update_weather_hierarchy"
@@ -701,7 +733,6 @@ class UpdateWeatherHierarchyTool(Tool):
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Optional(
@@ -719,25 +750,23 @@ class UpdateWeatherHierarchyTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        entry = get_active_config_entry(hass)
-        if entry is None:
-            return ToolResult(
-                data={"error": "No HVAC Butler config entry found."}, error=True
+        entry, err = self._require_entry(hass)
+        if err is not None or entry is None:
+            return err or self._error("No HVAC Butler config entry found.")
+        return self._result(
+            await async_update_weather_hierarchy(
+                hass,
+                entry,
+                weather_entity=args.get("weather_entity"),
+                weather_fallback_entities=args.get("weather_fallback_entities"),
             )
-        args = self.parameters(tool_input.tool_args)
-        result = await async_update_weather_hierarchy(
-            hass,
-            entry,
-            weather_entity=args.get("weather_entity"),
-            weather_fallback_entities=args.get("weather_fallback_entities"),
         )
-        return ToolResult(data=result, error="error" in result)
 
 
-class UpdateSpaceConfigTool(Tool):
+class UpdateSpaceConfigTool(_ButlerToolBase):
     """Update curated presence sensors, default_mode, or baseline schedules on an existing space."""
 
     name = "hvac_butler__update_space_config"
@@ -750,7 +779,6 @@ class UpdateSpaceConfigTool(Tool):
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Required(
@@ -781,30 +809,27 @@ class UpdateSpaceConfigTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        entry = get_active_config_entry(hass)
-        coord = get_coordinator(hass)
-        if entry is None or coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
+        entry, coord, err = self._require_entry_and_coordinator(hass)
+        if err is not None or entry is None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
+        return self._result(
+            await async_update_space_config(
+                hass,
+                entry,
+                coord,
+                space_id=args["space_id"],
+                presence_sensors=args.get("presence_sensors"),
+                default_mode=args.get("default_mode"),
+                occupied_schedule=args.get("occupied_schedule"),
+                unoccupied_schedule=args.get("unoccupied_schedule"),
             )
-        args = self.parameters(tool_input.tool_args)
-        result = await async_update_space_config(
-            hass,
-            entry,
-            coord,
-            space_id=args["space_id"],
-            presence_sensors=args.get("presence_sensors"),
-            default_mode=args.get("default_mode"),
-            occupied_schedule=args.get("occupied_schedule"),
-            unoccupied_schedule=args.get("unoccupied_schedule"),
         )
-        return ToolResult(data=result, error="error" in result)
 
 
-class ExportConfigBackupTool(Tool):
+class ExportConfigBackupTool(_ButlerToolBase):
     """Export a version-stamped JSON backup of HVAC Butler options, Notebook & Almanac."""
 
     name = "hvac_butler__export_config_backup"
@@ -816,24 +841,18 @@ class ExportConfigBackupTool(Tool):
     annotations = ToolAnnotations(
         read_only=True, destructive=False, idempotent=True, open_world=False
     )
-    integration = DOMAIN
-    parameters = probatio.Schema({})
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        entry = get_active_config_entry(hass)
-        coord = get_coordinator(hass)
-        if entry is None or coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        result = await async_export_config_backup(hass, entry, coord)
-        return ToolResult(data=result)
+        entry, coord, err = self._require_entry_and_coordinator(hass)
+        if err is not None or entry is None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
+        return ToolResult(data=await async_export_config_backup(hass, entry, coord))
 
 
-class RestoreConfigBackupTool(Tool):
+class RestoreConfigBackupTool(_ButlerToolBase):
     """Restore a version-matched backup while strictly preserving GUI-only safety fields."""
 
     name = "hvac_butler__restore_config_backup"
@@ -846,7 +865,6 @@ class RestoreConfigBackupTool(Tool):
     annotations = ToolAnnotations(
         read_only=False, destructive=True, idempotent=True, open_world=False
     )
-    integration = DOMAIN
     parameters = probatio.Schema(
         {
             probatio.Required(
@@ -857,18 +875,15 @@ class RestoreConfigBackupTool(Tool):
     )
 
     @override
-    async def async_call(
-        self, hass: HomeAssistant, tool_input: ToolInput, llm_context: LLMContext
+    async def _async_execute(
+        self, hass: HomeAssistant, args: dict[str, Any], llm_context: LLMContext
     ) -> ToolResult:
-        entry = get_active_config_entry(hass)
-        coord = get_coordinator(hass)
-        if entry is None or coord is None:
-            return ToolResult(
-                data={"error": "HVAC Butler is not currently loaded."}, error=True
-            )
-        args = self.parameters(tool_input.tool_args)
-        result = await async_restore_config_backup(hass, entry, coord, args["backup"])
-        return ToolResult(data=result, error="error" in result)
+        entry, coord, err = self._require_entry_and_coordinator(hass)
+        if err is not None or entry is None or coord is None:
+            return err or self._error("HVAC Butler is not currently loaded.")
+        return self._result(
+            await async_restore_config_backup(hass, entry, coord, args["backup"])
+        )
 
 
 _ADMIN_TOOLS: tuple[Tool, ...] = (

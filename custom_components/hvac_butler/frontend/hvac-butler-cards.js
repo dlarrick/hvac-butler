@@ -600,11 +600,155 @@ function n2(t2) {
 function r(r2) {
   return n2({ ...r2, state: true, attribute: false });
 }
+const ButlerStatus = {
+  IDLE: "idle",
+  PLANNING: "planning",
+  REVISING: "revising",
+  OK: "ok",
+  FALLBACK: "fallback",
+  ERROR: "error"
+};
+const JournalEntryKind = {
+  PLAN: "plan",
+  INTRADAY: "intraday"
+};
+const JournalTriggerType = {
+  SCHEDULED_PLAN: "scheduled_plan",
+  MANUAL_PLAN: "manual_plan",
+  MANUAL_INTRADAY: "manual_intraday",
+  WATCH_TRIGGERED: "watch_triggered",
+  BASELINE_SCHEDULE_CHANGED: "baseline_schedule_changed",
+  PRESENCE_CHANGE: "presence_change",
+  ALARM_CHANGE: "alarm_change",
+  CALENDAR_EVENT: "calendar_event",
+  NOTEBOOK_UPDATED: "notebook_updated",
+  CALL_BUTLER: "call_butler"
+};
+const HvacMode = {
+  OFF: "off",
+  HEAT: "heat",
+  COOL: "cool",
+  HEAT_COOL: "heat_cool"
+};
+const ComfortBoostFeeling = {
+  TOO_COLD: "too_cold",
+  TOO_HOT: "too_hot"
+};
+const modalShellStyles = i$3`
+  :host {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(2px);
+    box-sizing: border-box;
+  }
+
+  .dialog {
+    background: var(--ha-card-background, var(--card-background-color, #1c1c1c));
+    color: var(--primary-text-color, #e1e1e1);
+    border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.12));
+    border-radius: 14px;
+    width: 100%;
+    max-width: 600px;
+    max-height: 82vh;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+  }
+
+  .close-btn {
+    background: transparent;
+    border: none;
+    color: var(--secondary-text-color, #9e9e9e);
+    font-size: 1.4rem;
+    line-height: 1;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 6px;
+  }
+
+  .close-btn:hover:not(:disabled) {
+    background: rgba(127, 127, 127, 0.18);
+    color: var(--primary-text-color, #fff);
+  }
+
+  .close-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+`;
+const badgeStyles = i$3`
+  .badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .badge {
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .badge-trigger-plan {
+    background: rgba(3, 169, 244, 0.18);
+    color: var(--primary-color, #29b6f6);
+  }
+
+  .badge-trigger-presence {
+    background: rgba(156, 39, 176, 0.18);
+    color: #ce93d8;
+  }
+
+  .badge-trigger-alarm {
+    background: rgba(255, 152, 0, 0.18);
+    color: #ffb74d;
+  }
+
+  .badge-trigger-calendar {
+    background: rgba(0, 188, 212, 0.18);
+    color: #4dd0e1;
+  }
+
+  .badge-adjusted {
+    background: rgba(76, 175, 80, 0.18);
+    color: #81c784;
+  }
+
+  .badge-unchanged {
+    background: rgba(127, 127, 127, 0.16);
+    color: var(--secondary-text-color, #9e9e9e);
+  }
+
+  .badge-boost {
+    background: rgba(255, 112, 67, 0.2);
+    color: #ff8a65;
+  }
+
+  .badge-fallback {
+    background: rgba(255, 152, 0, 0.22);
+    color: #ffb74d;
+  }
+
+  .badge-error {
+    background: rgba(244, 67, 54, 0.2);
+    color: #ef5350;
+  }
+`;
 const ALL_SPACES_ID = "__all__";
 function isCollapsibleUnchanged(entry, spaceId) {
   var _a2, _b;
-  if (entry.kind === "plan") return false;
-  if (entry.status === "error" || entry.status === "fallback" || entry.heuristic) {
+  if (entry.kind === JournalEntryKind.PLAN) return false;
+  if (entry.status === ButlerStatus.ERROR || entry.status === ButlerStatus.FALLBACK || entry.heuristic) {
     return false;
   }
   if (spaceId === ALL_SPACES_ID) {
@@ -694,43 +838,59 @@ function formatStreakRange(entries) {
   const oldest = entries[entries.length - 1].timestamp;
   return `${formatShortTimestamp(oldest)} – ${formatShortTimestamp(newest)}`;
 }
+function getTriggerBadgeClass(entry) {
+  var _a2;
+  const t2 = (_a2 = entry.trigger) == null ? void 0 : _a2.type;
+  if (t2 === JournalTriggerType.PRESENCE_CHANGE || t2 === JournalTriggerType.WATCH_TRIGGERED) {
+    return "badge-trigger-presence";
+  }
+  if (t2 === JournalTriggerType.ALARM_CHANGE) {
+    return "badge-trigger-alarm";
+  }
+  if (t2 === JournalTriggerType.CALENDAR_EVENT || t2 === JournalTriggerType.NOTEBOOK_UPDATED || t2 === JournalTriggerType.BASELINE_SCHEDULE_CHANGED || t2 === JournalTriggerType.CALL_BUTLER) {
+    return "badge-trigger-calendar";
+  }
+  return "badge-trigger-plan";
+}
 function formatTriggerLabel(trigger) {
   if (!trigger) return "Event";
   if (trigger.label) return trigger.label;
   switch (trigger.type) {
-    case "scheduled_plan":
-    case "manual_plan":
+    case JournalTriggerType.SCHEDULED_PLAN:
+    case JournalTriggerType.MANUAL_PLAN:
       return "Plan";
-    case "watch_triggered":
+    case JournalTriggerType.WATCH_TRIGGERED:
       return trigger.reason === "recheck_at" ? "Recheck" : "Watch";
-    case "baseline_schedule_changed":
+    case JournalTriggerType.BASELINE_SCHEDULE_CHANGED:
       return "Schedule Edit";
-    case "presence_change":
+    case JournalTriggerType.PRESENCE_CHANGE:
       return "Presence";
-    case "alarm_change":
+    case JournalTriggerType.ALARM_CHANGE:
       return "Arm/Disarm";
-    case "manual_intraday":
+    case JournalTriggerType.MANUAL_INTRADAY:
       return "Manual Check";
-    case "calendar_event":
+    case JournalTriggerType.CALENDAR_EVENT:
       return "Calendar";
-    case "notebook_updated":
+    case JournalTriggerType.NOTEBOOK_UPDATED:
       return "Notebook";
+    case JournalTriggerType.CALL_BUTLER:
+      return "Call Butler";
     default:
       return trigger.type.replace(/_/g, " ");
   }
 }
 function formatTriggerDetail(trigger) {
   if (!trigger) return "";
-  if (trigger.type === "manual_plan") {
+  if (trigger.type === JournalTriggerType.MANUAL_PLAN) {
     return "Triggered manually (Run Plan)";
   }
-  if (trigger.type === "manual_intraday") {
+  if (trigger.type === JournalTriggerType.MANUAL_INTRADAY) {
     return "Triggered manually (Check Now)";
   }
-  if (trigger.type === "scheduled_plan") {
+  if (trigger.type === JournalTriggerType.SCHEDULED_PLAN) {
     return "Scheduled nightly macro-plan";
   }
-  if (trigger.type === "watch_triggered") {
+  if (trigger.type === JournalTriggerType.WATCH_TRIGGERED) {
     if (trigger.reason === "recheck_at") {
       const ctx = trigger.watching_summary ? ` (${trigger.watching_summary})` : "";
       return `Scheduled watch recheck expired${ctx}`;
@@ -740,28 +900,31 @@ function formatTriggerDetail(trigger) {
     }
     return "Triggered by space watch";
   }
-  if (trigger.type === "baseline_schedule_changed") {
+  if (trigger.type === JournalTriggerType.BASELINE_SCHEDULE_CHANGED) {
     const summary = trigger.summary ? `: ${trigger.summary}` : "";
     return `Triggered by baseline schedule edit${summary}`;
   }
-  if (trigger.type === "presence_change") {
+  if (trigger.type === JournalTriggerType.PRESENCE_CHANGE) {
     const sensor = trigger.sensor || "presence sensor";
     const to = trigger.to || trigger.state || "?";
     const transition = trigger.from ? `${trigger.from} → ${to}` : `→ ${to}`;
     const dur = trigger.for_minutes ? ` (${trigger.for_minutes}m)` : "";
     return `Triggered by ${sensor} ${transition}${dur}`;
   }
-  if (trigger.type === "alarm_change") {
+  if (trigger.type === JournalTriggerType.ALARM_CHANGE) {
     const from = trigger.from || "?";
     const to = trigger.to || "?";
     return `Triggered by alarm ${from} → ${to}`;
   }
-  if (trigger.type === "calendar_event") {
+  if (trigger.type === JournalTriggerType.CALL_BUTLER) {
+    return trigger.summary || "Requested via Call Butler";
+  }
+  if (trigger.type === JournalTriggerType.CALENDAR_EVENT) {
     const summary = trigger.summary ? `: ${trigger.summary}` : "";
     const phase = trigger.phase ? ` (${trigger.phase})` : "";
     return `Triggered by calendar event${phase}${summary}`;
   }
-  if (trigger.type === "notebook_updated") {
+  if (trigger.type === JournalTriggerType.NOTEBOOK_UPDATED) {
     const summary = trigger.summary ? `: ${trigger.summary}` : "";
     return `Triggered by standing Notebook update${summary}`;
   }
@@ -816,14 +979,14 @@ function formatBlockLine(block) {
   const from = trimSeconds(block.from);
   const to = trimSeconds(block.to);
   const d2 = block.data || {};
-  const mode = String(d2.hvac_mode || "heat_cool").toLowerCase();
-  if (mode === "off") {
+  const mode = String(d2.hvac_mode || HvacMode.HEAT_COOL).toLowerCase();
+  if (mode === HvacMode.OFF) {
     return `${from}–${to}  Off`;
   }
-  if (mode === "heat" && d2.heat_to != null) {
+  if (mode === HvacMode.HEAT && d2.heat_to != null) {
     return `${from}–${to}  Heat ${d2.heat_to}°F`;
   }
-  if (mode === "cool" && d2.cool_to != null) {
+  if (mode === HvacMode.COOL && d2.cool_to != null) {
     return `${from}–${to}  Cool ${d2.cool_to}°F`;
   }
   if (d2.heat_to != null && d2.cool_to != null) {
@@ -866,6 +1029,12 @@ let ButlerTimelineView = class extends i {
     this.selectedSpaceId = "";
     this._expandedStreaks = /* @__PURE__ */ new Set();
   }
+  _onActivateKey(ev, action) {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      action();
+    }
+  }
   _toggleStreak(id) {
     const next = new Set(this._expandedStreaks);
     if (next.has(id)) {
@@ -884,22 +1053,10 @@ let ButlerTimelineView = class extends i {
       })
     );
   }
-  _triggerBadgeClass(entry) {
-    var _a2;
-    const t2 = (_a2 = entry.trigger) == null ? void 0 : _a2.type;
-    if (t2 === "presence_change" || t2 === "watch_triggered") {
-      return "badge-trigger-presence";
-    }
-    if (t2 === "alarm_change") return "badge-trigger-alarm";
-    if (t2 === "calendar_event" || t2 === "notebook_updated" || t2 === "baseline_schedule_changed") {
-      return "badge-trigger-calendar";
-    }
-    return "badge-trigger-plan";
-  }
   _renderEntryRow(entry) {
     var _a2, _b;
     const isAll = this.selectedSpaceId === ALL_SPACES_ID;
-    const isPlan = entry.kind === "plan";
+    const isPlan = entry.kind === JournalEntryKind.PLAN;
     const allRecs = Object.values(entry.spaces || {});
     const rec = isAll ? void 0 : (_a2 = entry.spaces) == null ? void 0 : _a2[this.selectedSpaceId];
     const isHeuristic = Boolean(entry.heuristic);
@@ -927,22 +1084,17 @@ let ButlerTimelineView = class extends i {
         role="button"
         tabindex="0"
         @click=${() => this._selectEntry(entry)}
-        @keydown=${(e2) => {
-      if (e2.key === "Enter" || e2.key === " ") {
-        e2.preventDefault();
-        this._selectEntry(entry);
-      }
-    }}
+        @keydown=${(e2) => this._onActivateKey(e2, () => this._selectEntry(entry))}
       >
         <div class="row-top">
           <div class="badges">
             <span
-              class="badge ${this._triggerBadgeClass(entry)}"
+              class="badge ${getTriggerBadgeClass(entry)}"
               title="Deterministic trigger that started this evaluation"
             >
               ${formatTriggerLabel(entry.trigger)}
             </span>
-            ${entry.status === "error" ? b`<span class="badge badge-error">Error</span>` : A}
+            ${entry.status === ButlerStatus.ERROR ? b`<span class="badge badge-error">Error</span>` : A}
             ${isHeuristic ? b`<span
                   class="badge badge-fallback"
                   title="AI unavailable — ran in basic non-AI mode"
@@ -978,7 +1130,7 @@ let ButlerTimelineView = class extends i {
       `;
     }
     const fallbackPlan = this.latestPlan && (isAll || this.latestPlan.spaces && this.selectedSpaceId in this.latestPlan.spaces) ? this.latestPlan : null;
-    const latestPlan = spaceEntries.find((e2) => e2.kind === "plan") ?? fallbackPlan;
+    const latestPlan = spaceEntries.find((e2) => e2.kind === JournalEntryKind.PLAN) ?? fallbackPlan;
     const showPinnedPlan = Boolean(latestPlan);
     const scrollEntries = latestPlan ? spaceEntries.filter((e2) => e2.id !== latestPlan.id) : spaceEntries;
     const items = groupTimelineItems(scrollEntries, this.selectedSpaceId);
@@ -995,12 +1147,7 @@ let ButlerTimelineView = class extends i {
               tabindex="0"
               title="Latest daily plan — click for full schedule details"
               @click=${() => this._selectEntry(latestPlan)}
-              @keydown=${(e2) => {
-      if (e2.key === "Enter" || e2.key === " ") {
-        e2.preventDefault();
-        this._selectEntry(latestPlan);
-      }
-    }}
+              @keydown=${(e2) => this._onActivateKey(e2, () => this._selectEntry(latestPlan))}
             >
               <div class="pinned-plan-left">
                 <span class="badge badge-trigger-plan">Plan</span>
@@ -1029,12 +1176,7 @@ let ButlerTimelineView = class extends i {
                       role="button"
                       tabindex="0"
                       @click=${() => this._toggleStreak(item.id)}
-                      @keydown=${(e2) => {
-        if (e2.key === "Enter" || e2.key === " ") {
-          e2.preventDefault();
-          this._toggleStreak(item.id);
-        }
-      }}
+                      @keydown=${(e2) => this._onActivateKey(e2, () => this._toggleStreak(item.id))}
                     >
                       <span class="collapsed-left">
                         <span>${expanded ? "▾" : "▸"}</span>
@@ -1055,7 +1197,9 @@ let ButlerTimelineView = class extends i {
     `;
   }
 };
-ButlerTimelineView.styles = i$3`
+ButlerTimelineView.styles = [
+  badgeStyles,
+  i$3`
     :host {
       display: block;
     }
@@ -1184,61 +1328,6 @@ ButlerTimelineView.styles = i$3`
       flex-wrap: wrap;
     }
 
-    .badges {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .badge {
-      font-size: 0.72rem;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      white-space: nowrap;
-    }
-
-    .badge-trigger-plan {
-      background: rgba(3, 169, 244, 0.18);
-      color: var(--primary-color, #29b6f6);
-    }
-
-    .badge-trigger-presence {
-      background: rgba(156, 39, 176, 0.18);
-      color: #ce93d8;
-    }
-
-    .badge-trigger-alarm {
-      background: rgba(255, 152, 0, 0.18);
-      color: #ffb74d;
-    }
-
-    .badge-trigger-calendar {
-      background: rgba(0, 188, 212, 0.18);
-      color: #4dd0e1;
-    }
-
-    .badge-adjusted {
-      background: rgba(76, 175, 80, 0.18);
-      color: #81c784;
-    }
-
-    .badge-boost {
-      background: rgba(255, 112, 67, 0.2);
-      color: #ff8a65;
-    }
-
-    .badge-fallback {
-      background: rgba(255, 152, 0, 0.22);
-      color: #ffb74d;
-    }
-
-    .badge-error {
-      background: rgba(244, 67, 54, 0.2);
-      color: #ef5350;
-    }
-
     .time {
       font-size: 0.76rem;
       color: var(--secondary-text-color, #9e9e9e);
@@ -1288,7 +1377,8 @@ ButlerTimelineView.styles = i$3`
       padding-left: 12px;
       border-left: 2px solid var(--divider-color, rgba(255, 255, 255, 0.12));
     }
-  `;
+  `
+];
 __decorateClass$3([
   n2({ attribute: false })
 ], ButlerTimelineView.prototype, "entries", 2);
@@ -1324,34 +1414,42 @@ let ButlerDetailModal = class extends i {
         this._close();
       }
     };
+    this._handleBackdropClick = (ev) => {
+      if (ev.target === ev.currentTarget) {
+        this._close();
+      }
+    };
   }
   connectedCallback() {
     super.connectedCallback();
     window.addEventListener("keydown", this._handleKeyDown);
+    this.addEventListener("click", this._handleBackdropClick);
   }
   disconnectedCallback() {
     super.disconnectedCallback();
     window.removeEventListener("keydown", this._handleKeyDown);
-  }
-  _handleBackdropClick(ev) {
-    if (ev.target === ev.currentTarget) {
-      this._close();
-    }
+    this.removeEventListener("click", this._handleBackdropClick);
   }
   _close() {
     this.dispatchEvent(new CustomEvent("close-modal", { bubbles: true, composed: true }));
   }
-  _triggerBadgeClass(entry) {
+  _isNotableSpace(rec) {
     var _a2;
-    const t2 = (_a2 = entry.trigger) == null ? void 0 : _a2.type;
-    if (t2 === "presence_change" || t2 === "watch_triggered") {
-      return "badge-trigger-presence";
-    }
-    if (t2 === "alarm_change") return "badge-trigger-alarm";
-    if (t2 === "calendar_event" || t2 === "notebook_updated" || t2 === "baseline_schedule_changed") {
-      return "badge-trigger-calendar";
-    }
-    return "badge-trigger-plan";
+    return Boolean(
+      rec.changed || rec.fallback || rec.locked || ((_a2 = rec.comfort_boost) == null ? void 0 : _a2.applied)
+    );
+  }
+  _renderBoostDetail(rec) {
+    const boost = rec.comfort_boost;
+    if (!boost) return A;
+    return b`
+      <div class="boost-detail">
+        Comfort Boost:
+        ${boost.feeling === ComfortBoostFeeling.TOO_COLD ? "+" : "-"}
+        ${boost.delta_f}°F (${boost.duration_minutes}m)
+        ${boost.applied ? "— applied" : "— not applied (space not on Butler preset)"}
+      </div>
+    `;
   }
   _renderWatchStrip(rec) {
     const watch = rec.watch;
@@ -1403,12 +1501,13 @@ let ButlerDetailModal = class extends i {
   }
   _renderOtherSpaceItem(rec) {
     return b`
-      <div class="other-space-item ${rec.changed ? "" : "unchanged"}">
+      <div class="other-space-item ${this._isNotableSpace(rec) ? "" : "unchanged"}">
         <div class="space-header">
           <span class="space-name">${rec.name}</span>
           ${this._renderSpaceBadges(rec)}
         </div>
         <p class="summary-text">${rec.summary}</p>
+        ${this._renderBoostDetail(rec)}
         ${this._renderWatchStrip(rec)}
         ${rec.changed ? this._renderSpaceDiff(rec) : A}
       </div>
@@ -1423,8 +1522,8 @@ let ButlerDetailModal = class extends i {
     const otherEntries = Object.entries(spacesMap).filter(
       ([sid]) => isAll || sid !== this.selectedSpaceId
     );
-    const otherChanged = otherEntries.filter(([, r2]) => r2.changed || r2.fallback);
-    const otherUnchanged = otherEntries.filter(([, r2]) => !r2.changed && !r2.fallback);
+    const otherChanged = otherEntries.filter(([, r2]) => this._isNotableSpace(r2));
+    const otherUnchanged = otherEntries.filter(([, r2]) => !this._isNotableSpace(r2));
     const weatherLine = formatWeatherSummary(entry.weather_snapshot);
     const triggerDetail = formatTriggerDetail(entry.trigger);
     const allGuardrailNotes = [];
@@ -1437,10 +1536,10 @@ let ButlerDetailModal = class extends i {
       <div class="dialog" @click=${(e2) => e2.stopPropagation()}>
         <div class="modal-header">
           <div class="header-left">
-            <span class="badge ${this._triggerBadgeClass(entry)}">
+            <span class="badge ${getTriggerBadgeClass(entry)}">
               ${formatTriggerLabel(entry.trigger)}
             </span>
-            ${entry.status === "error" ? b`<span class="badge badge-error">Error</span>` : A}
+            ${entry.status === ButlerStatus.ERROR ? b`<span class="badge badge-error">Error</span>` : A}
             ${entry.heuristic ? b`<span
                   class="badge badge-fallback"
                   title="AI unavailable — ran in basic non-AI mode"
@@ -1478,15 +1577,7 @@ let ButlerDetailModal = class extends i {
                       ${this._renderSpaceBadges(selectedRec)}
                     </div>
                     <p class="summary-text">${selectedRec.summary}</p>
-                    ${selectedRec.comfort_boost ? b`
-                          <div class="boost-detail">
-                            Comfort Boost:
-                            ${selectedRec.comfort_boost.feeling === "too_cold" ? "+" : "-"}
-                            ${selectedRec.comfort_boost.delta_f}°F
-                            (${selectedRec.comfort_boost.duration_minutes}m)
-                            ${selectedRec.comfort_boost.applied ? "— applied" : "— not applied (space not on Butler preset)"}
-                          </div>
-                        ` : A}
+                    ${this._renderBoostDetail(selectedRec)}
                     ${this._renderWatchStrip(selectedRec)}
                     ${this._renderSpaceDiff(selectedRec)}
                   </div>
@@ -1536,38 +1627,11 @@ let ButlerDetailModal = class extends i {
       </div>
     `;
   }
-  firstUpdated() {
-    this.addEventListener("click", (ev) => this._handleBackdropClick(ev));
-  }
 };
-ButlerDetailModal.styles = i$3`
-    :host {
-      position: fixed;
-      inset: 0;
-      z-index: 999;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-      background: rgba(0, 0, 0, 0.55);
-      backdrop-filter: blur(2px);
-      box-sizing: border-box;
-    }
-
-    .dialog {
-      background: var(--ha-card-background, var(--card-background-color, #1c1c1c));
-      color: var(--primary-text-color, #e1e1e1);
-      border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.12));
-      border-radius: 14px;
-      width: 100%;
-      max-width: 600px;
-      max-height: 82vh;
-      display: flex;
-      flex-direction: column;
-      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
-      overflow: hidden;
-    }
-
+ButlerDetailModal.styles = [
+  modalShellStyles,
+  badgeStyles,
+  i$3`
     .modal-header {
       display: flex;
       align-items: center;
@@ -1588,22 +1652,6 @@ ButlerDetailModal.styles = i$3`
     .timestamp {
       font-size: 0.92rem;
       font-weight: 600;
-    }
-
-    .close-btn {
-      background: transparent;
-      border: none;
-      color: var(--secondary-text-color, #9e9e9e);
-      font-size: 1.4rem;
-      line-height: 1;
-      cursor: pointer;
-      padding: 4px 8px;
-      border-radius: 6px;
-    }
-
-    .close-btn:hover {
-      background: rgba(127, 127, 127, 0.18);
-      color: var(--primary-text-color, #fff);
     }
 
     .modal-body {
@@ -1673,66 +1721,6 @@ ButlerDetailModal.styles = i$3`
     .space-name {
       font-weight: 600;
       font-size: 0.96rem;
-    }
-
-    .badges {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .badge {
-      font-size: 0.72rem;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      white-space: nowrap;
-    }
-
-    .badge-trigger-plan {
-      background: rgba(3, 169, 244, 0.18);
-      color: var(--primary-color, #29b6f6);
-    }
-
-    .badge-trigger-presence {
-      background: rgba(156, 39, 176, 0.18);
-      color: #ce93d8;
-    }
-
-    .badge-trigger-alarm {
-      background: rgba(255, 152, 0, 0.18);
-      color: #ffb74d;
-    }
-
-    .badge-trigger-calendar {
-      background: rgba(0, 188, 212, 0.18);
-      color: #4dd0e1;
-    }
-
-    .badge-adjusted {
-      background: rgba(76, 175, 80, 0.18);
-      color: #81c784;
-    }
-
-    .badge-unchanged {
-      background: rgba(127, 127, 127, 0.16);
-      color: var(--secondary-text-color, #9e9e9e);
-    }
-
-    .badge-boost {
-      background: rgba(255, 112, 67, 0.2);
-      color: #ff8a65;
-    }
-
-    .badge-fallback {
-      background: rgba(255, 152, 0, 0.22);
-      color: #ffb74d;
-    }
-
-    .badge-error {
-      background: rgba(244, 67, 54, 0.2);
-      color: #ef5350;
     }
 
     .summary-text {
@@ -1868,7 +1856,8 @@ ButlerDetailModal.styles = i$3`
       white-space: pre-wrap;
       word-break: break-word;
     }
-  `;
+  `
+];
 __decorateClass$2([
   n2({ attribute: false })
 ], ButlerDetailModal.prototype, "entry", 2);
@@ -1879,6 +1868,24 @@ ButlerDetailModal = __decorateClass$2([
   t("butler-detail-modal")
 ], ButlerDetailModal);
 const BUTLER_HEAD_DATA_URI = "data:image/png;base64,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";
+function extractErrorMessage(err, fallback) {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (err && typeof err === "object") {
+    const msg = err.message;
+    if (typeof msg === "string" && msg.trim()) {
+      return msg;
+    }
+  }
+  return fallback;
+}
+function isButlerSensorEntity(entityId, attrs) {
+  if (!entityId.startsWith("sensor.") || !attrs) {
+    return false;
+  }
+  return attrs.butler_schedules !== void 0 || attrs.space_summaries !== void 0 || attrs.space_explanations !== void 0;
+}
 var __defProp$1 = Object.defineProperty;
 var __getOwnPropDesc$1 = Object.getOwnPropertyDescriptor;
 var __decorateClass$1 = (decorators, target, key, kind) => {
@@ -1898,17 +1905,8 @@ function formatQuestionWhen(q) {
   if (q.all_day) {
     return q.start.slice(0, 10);
   }
-  const d2 = new Date(q.start);
-  if (Number.isNaN(d2.getTime())) {
-    return q.start.slice(0, 16).replace("T", " ");
-  }
-  return d2.toLocaleString([], {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit"
-  });
+  const formatted = formatFullTimestamp(q.start);
+  return formatted === q.start ? q.start.slice(0, 16).replace("T", " ") : formatted;
 }
 let ButlerBriefModal = class extends i {
   constructor() {
@@ -1920,6 +1918,7 @@ let ButlerBriefModal = class extends i {
     this._pendingActions = [];
     this._pendingNoteActions = [];
     this._pendingAlmanacActions = [];
+    this._pendingComfortBoostActions = [];
     this._pendingQuestionResolutions = [];
     this._readyToCommit = false;
     this._confirmDiscard = false;
@@ -2020,6 +2019,11 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         `${this._pendingAlmanacActions.length} almanac ${this._pendingAlmanacActions.length === 1 ? "update" : "updates"}`
       );
     }
+    if (this._pendingComfortBoostActions.length > 0) {
+      parts.push(
+        `${this._pendingComfortBoostActions.length} comfort ${this._pendingComfortBoostActions.length === 1 ? "boost" : "boosts"}`
+      );
+    }
     if (this._pendingQuestionResolutions.length > 0) {
       parts.push(
         `${this._pendingQuestionResolutions.length} ${this._pendingQuestionResolutions.length === 1 ? "question" : "questions"} resolved`
@@ -2080,31 +2084,38 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         { role: "assistant", content: resp.reply || "Noted." }
       ];
       this._readyToCommit = Boolean(resp.ready_to_commit);
-      if (resp.ready_to_commit) {
-        this._pendingActions = Array.isArray(resp.calendar_actions) ? resp.calendar_actions : [];
-        this._pendingNoteActions = Array.isArray(resp.note_actions) ? resp.note_actions : [];
-        this._pendingAlmanacActions = Array.isArray(resp.almanac_actions) ? resp.almanac_actions : [];
-        this._pendingQuestionResolutions = Array.isArray(resp.question_resolutions) ? resp.question_resolutions : [];
-      } else {
-        if (Array.isArray(resp.calendar_actions) && resp.calendar_actions.length > 0) {
-          this._pendingActions = resp.calendar_actions;
+      const mergeActions = (incoming, current) => {
+        if (resp.ready_to_commit) {
+          return Array.isArray(incoming) ? incoming : [];
         }
-        if (Array.isArray(resp.note_actions) && resp.note_actions.length > 0) {
-          this._pendingNoteActions = resp.note_actions;
-        }
-        if (Array.isArray(resp.almanac_actions) && resp.almanac_actions.length > 0) {
-          this._pendingAlmanacActions = resp.almanac_actions;
-        }
-        if (Array.isArray(resp.question_resolutions) && resp.question_resolutions.length > 0) {
-          this._pendingQuestionResolutions = resp.question_resolutions;
-        }
-      }
+        return Array.isArray(incoming) && incoming.length > 0 ? incoming : current;
+      };
+      this._pendingActions = mergeActions(
+        resp.calendar_actions,
+        this._pendingActions
+      );
+      this._pendingNoteActions = mergeActions(
+        resp.note_actions,
+        this._pendingNoteActions
+      );
+      this._pendingAlmanacActions = mergeActions(
+        resp.almanac_actions,
+        this._pendingAlmanacActions
+      );
+      this._pendingComfortBoostActions = mergeActions(
+        resp.comfort_boost_actions,
+        this._pendingComfortBoostActions
+      );
+      this._pendingQuestionResolutions = mergeActions(
+        resp.question_resolutions,
+        this._pendingQuestionResolutions
+      );
       this._scrollToBottom();
     } catch (err) {
       if (seq !== this._sendSeq) {
         return;
       }
-      this._error = err instanceof Error ? err.message : (err == null ? void 0 : err.message) || "Failed to reach HVAC Butler.";
+      this._error = extractErrorMessage(err, "Failed to reach HVAC Butler.");
     } finally {
       if (seq === this._sendSeq) {
         this._sending = false;
@@ -2125,11 +2136,13 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
       this._pendingActions = [];
       this._pendingNoteActions = [];
       this._pendingAlmanacActions = [];
+      this._pendingComfortBoostActions = [];
       this._pendingQuestionResolutions = [];
     }
     const actionsToSend = this._pendingActions;
     const noteActionsToSend = this._pendingNoteActions;
     const almanacActionsToSend = this._pendingAlmanacActions;
+    const comfortBoostActionsToSend = this._pendingComfortBoostActions;
     const resolutionsToSend = this._pendingQuestionResolutions;
     this._messages = finalMessages;
     this._draft = "";
@@ -2142,6 +2155,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         calendar_actions: actionsToSend,
         note_actions: noteActionsToSend,
         almanac_actions: almanacActionsToSend,
+        comfort_boost_actions: comfortBoostActionsToSend,
         question_resolutions: resolutionsToSend,
         session_id: this._sessionId,
         mode: this.initialFocus
@@ -2155,7 +2169,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
       );
       this._cancel();
     } catch (err) {
-      this._error = err instanceof Error ? err.message : (err == null ? void 0 : err.message) || "Failed to save calendar notes.";
+      this._error = extractErrorMessage(err, "Failed to save calendar notes.");
       this._committing = false;
     }
   }
@@ -2265,31 +2279,21 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
     `;
   }
 };
-ButlerBriefModal.styles = i$3`
+ButlerBriefModal.styles = [
+  modalShellStyles,
+  i$3`
     :host {
-      position: fixed;
-      inset: 0;
-      z-index: 9999;
-      display: flex;
-      align-items: center;
-      justify-content: center;
       padding: 12px;
       background: rgba(0, 0, 0, 0.65);
-      backdrop-filter: blur(2px);
-      box-sizing: border-box;
     }
 
     .dialog {
       width: min(560px, 100%);
+      max-width: 560px;
       max-height: min(82vh, 640px);
-      display: flex;
-      flex-direction: column;
       background: var(--card-background-color, #1c1c1c);
-      color: var(--primary-text-color, #e1e1e1);
-      border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.14));
-      border-radius: 14px;
+      border-color: var(--divider-color, rgba(255, 255, 255, 0.14));
       box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-      overflow: hidden;
     }
 
     .header {
@@ -2337,24 +2341,8 @@ ButlerBriefModal.styles = i$3`
     }
 
     .close-btn {
-      background: transparent;
-      border: none;
-      color: var(--secondary-text-color, #9e9e9e);
       font-size: 1.3rem;
-      line-height: 1;
-      cursor: pointer;
       padding: 4px 6px;
-      border-radius: 6px;
-    }
-
-    .close-btn:hover:not(:disabled) {
-      background: rgba(127, 127, 127, 0.18);
-      color: var(--primary-text-color, #fff);
-    }
-
-    .close-btn:disabled {
-      opacity: 0.45;
-      cursor: default;
     }
 
     .messages {
@@ -2553,7 +2541,8 @@ ButlerBriefModal.styles = i$3`
       opacity: 0.5;
       cursor: default;
     }
-  `;
+  `
+];
 __decorateClass$1([
   n2({ attribute: false })
 ], ButlerBriefModal.prototype, "hass", 2);
@@ -2578,6 +2567,9 @@ __decorateClass$1([
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingAlmanacActions", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_pendingComfortBoostActions", 2);
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingQuestionResolutions", 2);
@@ -2618,7 +2610,7 @@ let HvacButlerCard = class extends i {
   constructor() {
     super(...arguments);
     this._config = { type: "custom:hvac-butler-card" };
-    this._status = "idle";
+    this._status = ButlerStatus.IDLE;
     this._spaces = [];
     this._entries = [];
     this._latestPlan = null;
@@ -2776,9 +2768,7 @@ let HvacButlerCard = class extends i {
     if (!states) return "";
     const parts = [];
     for (const [eid, st] of Object.entries(states)) {
-      if (!eid.startsWith("sensor.")) continue;
-      const attrs = st.attributes || {};
-      if (attrs.butler_schedules !== void 0 || attrs.space_summaries !== void 0 || attrs.space_explanations !== void 0) {
+      if (isButlerSensorEntity(eid, st.attributes)) {
         parts.push(`${eid}:${st.state}@${st.last_updated}`);
       }
     }
@@ -2807,14 +2797,14 @@ let HvacButlerCard = class extends i {
       this._clearRetryTimer();
       this._retryAttempt = 0;
       this._reconnecting = false;
-      this._status = resp.status || "idle";
+      this._status = resp.status || ButlerStatus.IDLE;
       this._spaces = resp.spaces || [];
       this._entries = resp.entries || [];
       this._latestPlan = resp.latest_plan ?? null;
       this._pendingQuestions = resp.pending_questions || [];
       this._dueAdvisorCheckins = resp.due_advisor_checkins || [];
       this._error = null;
-      this._runningPlan = this._status === "planning" || this._status === "revising";
+      this._runningPlan = this._status === ButlerStatus.PLANNING || this._status === ButlerStatus.REVISING;
       if (!this._unsubUpdatedEvent) {
         this._subscribeFailed = false;
         void this._ensureSubscribed();
@@ -2846,7 +2836,10 @@ let HvacButlerCard = class extends i {
         }, delay);
       } else {
         this._reconnecting = false;
-        this._error = err instanceof Error ? err.message : (err == null ? void 0 : err.message) || "Unable to load HVAC Butler journal.";
+        this._error = extractErrorMessage(
+          err,
+          "Unable to load HVAC Butler journal."
+        );
       }
     } finally {
       if (!this._reconnecting) {
@@ -2880,18 +2873,18 @@ let HvacButlerCard = class extends i {
   async _handleRunPlan() {
     if (!this.hass || this._runningPlan) return;
     this._runningPlan = true;
-    this._status = "planning";
+    this._status = ButlerStatus.PLANNING;
     try {
       await this.hass.callWS({ type: "hvac_butler/run_plan" });
     } catch (err) {
-      this._error = err instanceof Error ? err.message : "Failed to start nightly plan.";
+      this._error = extractErrorMessage(err, "Failed to start nightly plan.");
       this._runningPlan = false;
     }
   }
   async _handleRunIntraday() {
     if (!this.hass || this._runningPlan) return;
     this._runningPlan = true;
-    this._status = "revising";
+    this._status = ButlerStatus.REVISING;
     try {
       const msg = { type: "hvac_butler/run_intraday" };
       if (this._selectedSpaceId && this._selectedSpaceId !== ALL_SPACES_ID) {
@@ -2899,7 +2892,7 @@ let HvacButlerCard = class extends i {
       }
       await this.hass.callWS(msg);
     } catch (err) {
-      this._error = err instanceof Error ? err.message : "Failed to start intraday check.";
+      this._error = extractErrorMessage(err, "Failed to start intraday check.");
       this._runningPlan = false;
     }
   }
@@ -2922,18 +2915,18 @@ let HvacButlerCard = class extends i {
   _statusPillInfo() {
     var _a2;
     switch (this._status) {
-      case "planning":
+      case ButlerStatus.PLANNING:
         return { label: "Planning…", cls: "status-busy" };
-      case "revising":
+      case ButlerStatus.REVISING:
         return { label: "Revising…", cls: "status-busy" };
-      case "ok":
+      case ButlerStatus.OK:
         return { label: "OK", cls: "status-ok" };
-      case "fallback":
+      case ButlerStatus.FALLBACK:
         return {
           label: ((_a2 = this._entries[0]) == null ? void 0 : _a2.heuristic) ? "Basic" : "Fallback",
           cls: "status-fallback"
         };
-      case "error":
+      case ButlerStatus.ERROR:
         return { label: "Error", cls: "status-error" };
       default:
         return { label: "Idle", cls: "status-idle" };
@@ -2945,7 +2938,7 @@ let HvacButlerCard = class extends i {
     const activeSpace = this._spaces.find(
       (s2) => s2.space_id === this._selectedSpaceId
     );
-    const isBusy = this._runningPlan || this._status === "planning" || this._status === "revising";
+    const isBusy = this._runningPlan || this._status === ButlerStatus.PLANNING || this._status === ButlerStatus.REVISING;
     return b`
       <ha-card>
         <div class="butler-header">
@@ -3397,7 +3390,7 @@ window.customCards.push({
   getEntitySuggestion: (hass, entityId) => {
     var _a2, _b;
     const attrs = (_b = (_a2 = hass == null ? void 0 : hass.states) == null ? void 0 : _a2[entityId]) == null ? void 0 : _b.attributes;
-    if (!entityId.startsWith("sensor.") || !attrs || attrs.butler_schedules === void 0 && attrs.space_summaries === void 0 && attrs.space_explanations === void 0) {
+    if (!isButlerSensorEntity(entityId, attrs)) {
       return null;
     }
     return {
@@ -3408,4 +3401,11 @@ window.customCards.push({
     };
   }
 });
+export {
+  ButlerStatus,
+  ComfortBoostFeeling,
+  HvacMode,
+  JournalEntryKind,
+  JournalTriggerType
+};
 //# sourceMappingURL=hvac-butler-cards.js.map

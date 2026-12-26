@@ -1,19 +1,21 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
-import type {
-  ButlerSpaceSummary,
-  DueAdvisorCheckin,
-  HomeAssistant,
-  HomeAssistantConnection,
-  HvacButlerCardConfig,
-  JournalEntry,
-  JournalResponse,
-  PendingCalendarQuestion
+import {
+  ButlerStatus,
+  type ButlerSpaceSummary,
+  type DueAdvisorCheckin,
+  type HomeAssistant,
+  type HomeAssistantConnection,
+  type HvacButlerCardConfig,
+  type JournalEntry,
+  type JournalResponse,
+  type PendingCalendarQuestion
 } from './types';
 import './components/butler-timeline-view';
 import './components/butler-detail-modal';
 import './components/butler-brief-modal';
 import { BUTLER_HEAD_DATA_URI } from './assets/butler-head';
+import { extractErrorMessage, isButlerSensorEntity } from './utils/ha';
 import { ALL_SPACES_ID } from './utils/timeline';
 
 const STORAGE_KEY_SELECTED_SPACE = 'hvac_butler_card_selected_space';
@@ -24,7 +26,7 @@ export class HvacButlerCard extends LitElement {
   @property({ attribute: false }) hass?: HomeAssistant;
 
   @state() private _config: HvacButlerCardConfig = { type: 'custom:hvac-butler-card' };
-  @state() private _status = 'idle';
+  @state() private _status: string = ButlerStatus.IDLE;
   @state() private _spaces: ButlerSpaceSummary[] = [];
   @state() private _entries: JournalEntry[] = [];
   @state() private _latestPlan: JournalEntry | null = null;
@@ -463,13 +465,7 @@ export class HvacButlerCard extends LitElement {
     if (!states) return '';
     const parts: string[] = [];
     for (const [eid, st] of Object.entries(states)) {
-      if (!eid.startsWith('sensor.')) continue;
-      const attrs = st.attributes || {};
-      if (
-        attrs.butler_schedules !== undefined ||
-        attrs.space_summaries !== undefined ||
-        attrs.space_explanations !== undefined
-      ) {
+      if (isButlerSensorEntity(eid, st.attributes)) {
         parts.push(`${eid}:${st.state}@${st.last_updated}`);
       }
     }
@@ -498,14 +494,16 @@ export class HvacButlerCard extends LitElement {
       this._clearRetryTimer();
       this._retryAttempt = 0;
       this._reconnecting = false;
-      this._status = resp.status || 'idle';
+      this._status = resp.status || ButlerStatus.IDLE;
       this._spaces = resp.spaces || [];
       this._entries = resp.entries || [];
       this._latestPlan = resp.latest_plan ?? null;
       this._pendingQuestions = resp.pending_questions || [];
       this._dueAdvisorCheckins = resp.due_advisor_checkins || [];
       this._error = null;
-      this._runningPlan = this._status === 'planning' || this._status === 'revising';
+      this._runningPlan =
+        this._status === ButlerStatus.PLANNING ||
+        this._status === ButlerStatus.REVISING;
       if (!this._unsubUpdatedEvent) {
         this._subscribeFailed = false;
         void this._ensureSubscribed();
@@ -542,11 +540,10 @@ export class HvacButlerCard extends LitElement {
         }, delay);
       } else {
         this._reconnecting = false;
-        this._error =
-          err instanceof Error
-            ? err.message
-            : (err as { message?: string })?.message ||
-              'Unable to load HVAC Butler journal.';
+        this._error = extractErrorMessage(
+          err,
+          'Unable to load HVAC Butler journal.'
+        );
       }
     } finally {
       if (!this._reconnecting) {
@@ -585,12 +582,11 @@ export class HvacButlerCard extends LitElement {
   private async _handleRunPlan(): Promise<void> {
     if (!this.hass || this._runningPlan) return;
     this._runningPlan = true;
-    this._status = 'planning';
+    this._status = ButlerStatus.PLANNING;
     try {
       await this.hass.callWS({ type: 'hvac_butler/run_plan' });
     } catch (err) {
-      this._error =
-        err instanceof Error ? err.message : 'Failed to start nightly plan.';
+      this._error = extractErrorMessage(err, 'Failed to start nightly plan.');
       this._runningPlan = false;
     }
   }
@@ -598,7 +594,7 @@ export class HvacButlerCard extends LitElement {
   private async _handleRunIntraday(): Promise<void> {
     if (!this.hass || this._runningPlan) return;
     this._runningPlan = true;
-    this._status = 'revising';
+    this._status = ButlerStatus.REVISING;
     try {
       const msg: Record<string, unknown> = { type: 'hvac_butler/run_intraday' };
       if (this._selectedSpaceId && this._selectedSpaceId !== ALL_SPACES_ID) {
@@ -606,8 +602,7 @@ export class HvacButlerCard extends LitElement {
       }
       await this.hass.callWS(msg);
     } catch (err) {
-      this._error =
-        err instanceof Error ? err.message : 'Failed to start intraday check.';
+      this._error = extractErrorMessage(err, 'Failed to start intraday check.');
       this._runningPlan = false;
     }
   }
@@ -634,18 +629,18 @@ export class HvacButlerCard extends LitElement {
 
   private _statusPillInfo(): { label: string; cls: string } {
     switch (this._status) {
-      case 'planning':
+      case ButlerStatus.PLANNING:
         return { label: 'Planning…', cls: 'status-busy' };
-      case 'revising':
+      case ButlerStatus.REVISING:
         return { label: 'Revising…', cls: 'status-busy' };
-      case 'ok':
+      case ButlerStatus.OK:
         return { label: 'OK', cls: 'status-ok' };
-      case 'fallback':
+      case ButlerStatus.FALLBACK:
         return {
           label: this._entries[0]?.heuristic ? 'Basic' : 'Fallback',
           cls: 'status-fallback'
         };
-      case 'error':
+      case ButlerStatus.ERROR:
         return { label: 'Error', cls: 'status-error' };
       default:
         return { label: 'Idle', cls: 'status-idle' };
@@ -660,8 +655,8 @@ export class HvacButlerCard extends LitElement {
     );
     const isBusy =
       this._runningPlan ||
-      this._status === 'planning' ||
-      this._status === 'revising';
+      this._status === ButlerStatus.PLANNING ||
+      this._status === ButlerStatus.REVISING;
 
     return html`
       <ha-card>

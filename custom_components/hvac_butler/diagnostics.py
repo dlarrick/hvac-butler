@@ -17,8 +17,10 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for the HVAC Butler config entry."""
-    domain_data = hass.data.get(DOMAIN, {})
-    coordinator: HvacButlerCoordinator | None = domain_data.get(entry.entry_id)
+    domain_data = hass.data.get(DOMAIN)
+    coordinator: HvacButlerCoordinator | None = (
+        domain_data.get(entry.entry_id) if isinstance(domain_data, dict) else None
+    )
 
     payload: dict[str, Any] = {
         "entry": {
@@ -64,7 +66,7 @@ async def async_get_config_entry_diagnostics(
         "last_trigger": coordinator.last_trigger,
         "butler_schedules": dict(coordinator.butler_schedules),
         "configured_calendars": coordinator.configured_calendars,
-        "guardrails": asdict(coordinator.guardrails),
+        "guardrails": coordinator.guardrails.to_dict(),
         "spaces": spaces_summary,
     }
     payload["occupancy"] = occupancy_snapshot

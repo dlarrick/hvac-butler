@@ -12,9 +12,13 @@ from typing import Any
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
 from homeassistant.components.climate import HVACMode
-from homeassistant.const import ATTR_ENTITY_ID, Platform
+from homeassistant.components.persistent_notification import (
+    DOMAIN as PERSISTENT_NOTIFICATION_DOMAIN,
+)
+from homeassistant.const import ATTR_ENTITY_ID, CONF_NAME, Platform
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_point_in_time,
@@ -55,9 +59,6 @@ from .briefing_service import (
 from .briefing_service import (
     build_briefing_inventory as _build_briefing_inventory_impl,
 )
-from .briefing_service import (
-    build_calendar_or_note_trigger as _build_calendar_or_note_trigger_impl,
-)
 from .butler_llm_api import ButlerLookupAPI
 from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
@@ -67,6 +68,7 @@ from .const import (
     ALARM_TRIGGER_STATES,
     BASELINE_SCHEDULE_POLL_INTERVAL,
     BUTLER_PRESET_NAME,
+    CERTAINTY_CONTRADICTION_THRESHOLD,
     CONF_AI_TASK_ENTITY,
     CONF_ALARM_ENTITY,
     CONF_BUTLER_SCHEDULE,
@@ -89,10 +91,12 @@ from .const import (
     DEFAULT_MAX_HEAT_TEMP,
     DEFAULT_MIN_COOL_TEMP,
     DEFAULT_MIN_HEAT_TEMP,
+    DEFAULT_NAME,
     DOMAIN,
     EVENT_BUTLER_UPDATED,
     EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES,
+    HVAC_FUSION_DOMAIN,
     INTRADAY_COOLDOWN_PERIOD,
     INVALID_ENTITY_STATES,
     MIN_DEADBAND_F,
@@ -107,7 +111,7 @@ from .const import (
     JournalKind,
     TriggerType,
     WatchWakeReason,
-    WeatherSource,
+    is_hvac_fusion_installed,
 )
 from .external_calendars import ExternalCalendarStore, get_own_calendar_entity_ids
 from .guardrails import GuardrailConfig
@@ -176,12 +180,12 @@ async def async_unregister_fusion_presets(
 ) -> None:
     """Unregister the dynamic 'Butler' preset from hvac_fusion climate entities."""
     if not climate_entities or not hass.services.has_service(
-        "hvac_fusion", "unregister_space_preset"
+        HVAC_FUSION_DOMAIN, "unregister_space_preset"
     ):
         return
     for climate_eid in climate_entities:
         await hass.services.async_call(
-            "hvac_fusion",
+            HVAC_FUSION_DOMAIN,
             "unregister_space_preset",
             {
                 ATTR_ENTITY_ID: climate_eid,
@@ -338,22 +342,6 @@ class HvacButlerCoordinator:
         return self._weather_runtime.configured_entities
 
     @property
-    def _weather_source(self) -> WeatherSource:
-        return self._weather_runtime.source
-
-    @_weather_source.setter
-    def _weather_source(self, value: WeatherSource) -> None:
-        self._weather_runtime.source = value
-
-    @property
-    def _weather_active_entity(self) -> str | None:
-        return self._weather_runtime.active_entity
-
-    @_weather_active_entity.setter
-    def _weather_active_entity(self, value: str | None) -> None:
-        self._weather_runtime.active_entity = value
-
-    @property
     def _weather_degraded(self) -> bool:
         return self._weather_runtime.degraded
 
@@ -369,39 +357,45 @@ class HvacButlerCoordinator:
     def _weather_outage_started_utc(self, value: datetime | None) -> None:
         self._weather_runtime.outage_started_utc = value
 
-    @property
-    def _weather_outage_issue_active(self) -> bool:
-        return self._weather_runtime.outage_issue_active
+    def build_device_info(self, *, name: str | None = None) -> DeviceInfo:
+        """Build shared Home Assistant DeviceInfo for all Butler entity platforms."""
+        device_name = (
+            name or str(self.config.get(CONF_NAME) or DEFAULT_NAME) or DEFAULT_NAME
+        )
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.entry_id)},
+            name=device_name,
+            manufacturer="HVAC Butler",
+            model="Contextual Climate Supervisor",
+        )
 
-    @_weather_outage_issue_active.setter
-    def _weather_outage_issue_active(self, value: bool) -> None:
-        self._weather_runtime.outage_issue_active = value
-
-    @property
-    def _weather_issue_verified_clear(self) -> bool:
-        return self._weather_runtime.issue_verified_clear
-
-    @_weather_issue_verified_clear.setter
-    def _weather_issue_verified_clear(self, value: bool) -> None:
-        self._weather_runtime.issue_verified_clear = value
-
-    @property
-    def _weather_recovery_unsub(self) -> Callable[[], None] | None:
-        return self._weather_runtime.recovery_unsub
-
-    @_weather_recovery_unsub.setter
-    def _weather_recovery_unsub(self, value: Callable[[], None] | None) -> None:
-        self._weather_runtime.recovery_unsub = value
-
-    @property
-    def _weather_recovery_debounce_cancel(self) -> Callable[[], None] | None:
-        return self._weather_runtime.recovery_debounce_cancel
-
-    @_weather_recovery_debounce_cancel.setter
-    def _weather_recovery_debounce_cancel(
-        self, value: Callable[[], None] | None
+    async def async_sync_persistent_notification(
+        self,
+        notification_id: str,
+        *,
+        title: str | None = None,
+        message: str | None = None,
     ) -> None:
-        self._weather_runtime.recovery_debounce_cancel = value
+        """Create/update a persistent notification when `message` is given, or dismiss otherwise."""
+        if message:
+            if self.hass.services.has_service(PERSISTENT_NOTIFICATION_DOMAIN, "create"):
+                await self.hass.services.async_call(
+                    PERSISTENT_NOTIFICATION_DOMAIN,
+                    "create",
+                    {
+                        "notification_id": notification_id,
+                        "title": title or DEFAULT_NAME,
+                        "message": message,
+                    },
+                    blocking=False,
+                )
+        elif self.hass.services.has_service(PERSISTENT_NOTIFICATION_DOMAIN, "dismiss"):
+            await self.hass.services.async_call(
+                PERSISTENT_NOTIFICATION_DOMAIN,
+                "dismiss",
+                {"notification_id": notification_id},
+                blocking=False,
+            )
 
     def _on_weather_recovery_ready(self) -> None:
         """Spawn catch-up replan + intraday reconciliation when weather recovers."""
@@ -536,14 +530,6 @@ class HvacButlerCoordinator:
     def get_weather_status(self) -> dict[str, Any]:
         """Return current weather failover & outage tracking state for diagnostics."""
         return self._weather_runtime.get_status()
-
-    def _record_weather_success(self) -> None:
-        """Clear any active continuous weather outage state and HA Repair Issue."""
-        self._weather_runtime.record_success()
-
-    def _record_weather_failure(self) -> None:
-        """Track continuous weather outage duration and raise an HA Repair Issue past threshold."""
-        self._weather_runtime.record_failure()
 
     def _disarm_weather_recovery_listener(self) -> None:
         """Cancel any armed one-shot weather recovery listener and debounce timer."""
@@ -771,24 +757,6 @@ class HvacButlerCoordinator:
             for ev in self.calendar_store.get_events_in_range(start_dt, end_dt)
         ]
 
-    @staticmethod
-    def _build_calendar_or_note_trigger(
-        *,
-        before_today_cal: list[dict[str, Any]],
-        after_today_cal: list[dict[str, Any]],
-        before_tomorrow_cal: list[dict[str, Any]],
-        after_tomorrow_cal: list[dict[str, Any]],
-        affected_notes: list[Any],
-    ) -> dict[str, Any]:
-        """Build a descriptive trigger_event for calendar or standing-note re-evaluation."""
-        return _build_calendar_or_note_trigger_impl(
-            before_today_cal=before_today_cal,
-            after_today_cal=after_today_cal,
-            before_tomorrow_cal=before_tomorrow_cal,
-            after_tomorrow_cal=after_tomorrow_cal,
-            affected_notes=affected_notes,
-        )
-
     async def async_replan_and_reconcile(
         self,
         *,
@@ -846,12 +814,13 @@ class HvacButlerCoordinator:
         proposed_note_actions: list[dict[str, Any]] | None = None,
         proposed_question_resolutions: list[dict[str, Any]] | None = None,
         proposed_almanac_actions: list[dict[str, Any]] | None = None,
+        proposed_comfort_boost_actions: list[dict[str, Any]] | None = None,
         *,
         user_name: str | None = None,
         session_id: str | None = None,
         mode: BriefingMode = BriefingMode.GENERAL,
     ) -> dict[str, Any]:
-        """Finalize and commit calendar, standing notebook, Almanac & question resolution actions."""
+        """Finalize and commit calendar, standing notebook, Almanac, comfort boost & question actions."""
         return await _commit_briefing_impl(
             self,
             messages,
@@ -859,6 +828,7 @@ class HvacButlerCoordinator:
             proposed_note_actions,
             proposed_question_resolutions,
             proposed_almanac_actions,
+            proposed_comfort_boost_actions,
             user_name=user_name,
             session_id=session_id,
             mode=mode,
@@ -911,10 +881,7 @@ class HvacButlerCoordinator:
         await self.almanac_store.async_load()
         await self.external_calendars.async_load()
         await self.telemetry.async_load()
-        has_fusion = (
-            "hvac_fusion" in self.hass.config.components
-            or self.hass.services.has_service("hvac_fusion", "register_space_preset")
-        )
+        has_fusion = is_hvac_fusion_installed(self.hass)
         await self.calendar_store.async_seed_initial_checkin_if_needed(
             has_fusion=has_fusion,
             almanac_empty=not bool(self.almanac_store.entries),
@@ -935,10 +902,10 @@ class HvacButlerCoordinator:
                 self.butler_schedules[space_id] = butler_schedule_eid
                 # Progressive enhancement: auto-wire "Butler" preset on hvac_fusion spaces
                 if self.hass.services.has_service(
-                    "hvac_fusion", "register_space_preset"
+                    HVAC_FUSION_DOMAIN, "register_space_preset"
                 ):
                     await self.hass.services.async_call(
-                        "hvac_fusion",
+                        HVAC_FUSION_DOMAIN,
                         "register_space_preset",
                         {
                             ATTR_ENTITY_ID: climate_eid,
@@ -1098,21 +1065,11 @@ class HvacButlerCoordinator:
             result[space_id] = space_conf
         return result
 
-    @staticmethod
-    def _serialize_day_blocks(
-        blocks: list[ScheduleBlock],
-    ) -> tuple[Any, ...]:
-        return serialize_day_blocks(blocks)
-
     @classmethod
     def _serialize_week_schedule(
         cls, week: dict[str, list[ScheduleBlock]]
     ) -> tuple[Any, ...]:
         return serialize_week_schedule(week)
-
-    @staticmethod
-    def _parse_finite_float(raw: Any) -> float | None:
-        return parse_finite_float(raw)
 
     @staticmethod
     def _next_schedule_boundary_utc(
@@ -1221,19 +1178,13 @@ class HvacButlerCoordinator:
         """Fire one-shot HA persistent notification for due Advisor check-ins, or dismiss if none due."""
         due = self.calendar_store.get_due_advisor_checkins(now_utc)
         if not due:
-            if self.hass.services.has_service("persistent_notification", "dismiss"):
-                await self.hass.services.async_call(
-                    "persistent_notification",
-                    "dismiss",
-                    {"notification_id": ADVISOR_CHECKIN_NOTIFICATION_ID},
-                    blocking=False,
-                )
+            await self.async_sync_persistent_notification(
+                ADVISOR_CHECKIN_NOTIFICATION_ID
+            )
             return []
 
         unnotified = [ev for ev in due if not ev.notified_at]
-        if unnotified and self.hass.services.has_service(
-            "persistent_notification", "create"
-        ):
+        if unnotified:
             lines = [f"- **{ev.summary}**" for ev in due]
             details = "\n".join(lines)
             message = (
@@ -1242,15 +1193,10 @@ class HvacButlerCoordinator:
                 "(or ask **Call Butler** how to connect). Delete the entry on "
                 "`calendar.hvac_butler_notes` to dismiss this reminder permanently."
             )
-            await self.hass.services.async_call(
-                "persistent_notification",
-                "create",
-                {
-                    "notification_id": ADVISOR_CHECKIN_NOTIFICATION_ID,
-                    "title": "HVAC Butler Advisor Check-In",
-                    "message": message,
-                },
-                blocking=False,
+            await self.async_sync_persistent_notification(
+                ADVISOR_CHECKIN_NOTIFICATION_ID,
+                title="HVAC Butler Advisor Check-In",
+                message=message,
             )
             await self.calendar_store.async_mark_checkins_notified(
                 [ev.uid for ev in unnotified], now_utc=now_utc
@@ -1415,11 +1361,11 @@ class HvacButlerCoordinator:
     ) -> dict[str, Any]:
         """Build a per-space context fingerprint for anti-spam lease checks."""
         planned_schedules: dict[str, tuple[Any, ...]] = {
-            current_day: self._serialize_day_blocks(unsliced_today_blocks)
+            current_day: serialize_day_blocks(unsliced_today_blocks)
         }
         if planned_tomorrow is not None:
             tom_day, tom_blocks = planned_tomorrow
-            planned_schedules[tom_day] = self._serialize_day_blocks(tom_blocks)
+            planned_schedules[tom_day] = serialize_day_blocks(tom_blocks)
         today_cal_sig = self._serialize_calendar_events(calendar_events)
         planned_calendars: dict[str, list[tuple[Any, ...]]] = {
             current_day: today_cal_sig
@@ -1576,12 +1522,7 @@ class HvacButlerCoordinator:
                 }
             if recheck_wakes:
                 trigger["coalesced_rechecks"] = [
-                    {
-                        "space_id": w.space_id,
-                        "matched_trigger": w.matched_trigger,
-                        "watching_summary": w.watch.watching_summary,
-                    }
-                    for w in recheck_wakes
+                    w.to_recheck_entry() for w in recheck_wakes
                 ]
             affected_lists = [ev.affected_space_ids() for _ph, ev in calendar_items]
             if any(sids is None for sids in affected_lists):
@@ -1595,13 +1536,7 @@ class HvacButlerCoordinator:
                 )
         elif len(recheck_wakes) == 1:
             w0 = recheck_wakes[0]
-            trigger = {
-                "type": TriggerType.WATCH_TRIGGERED.value,
-                "space_id": w0.space_id,
-                "reason": w0.reason.value,
-                "matched_trigger": w0.matched_trigger,
-                "watching_summary": w0.watch.watching_summary,
-            }
+            trigger = w0.to_trigger_dict()
             target_spaces = [w0.space_id]
         else:
             trigger = {
@@ -1613,14 +1548,7 @@ class HvacButlerCoordinator:
                     for w in recheck_wakes
                     if w.watch.watching_summary
                 ),
-                "rechecks": [
-                    {
-                        "space_id": w.space_id,
-                        "matched_trigger": w.matched_trigger,
-                        "watching_summary": w.watch.watching_summary,
-                    }
-                    for w in recheck_wakes
-                ],
+                "rechecks": [w.to_recheck_entry() for w in recheck_wakes],
             }
             target_spaces = recheck_sids
 
@@ -1705,20 +1633,14 @@ class HvacButlerCoordinator:
             prev_def()
 
         # Arrival-oriented wakes bypass intraday cooldown
-        bypass = wake_event.certainty.occupied >= 50
+        bypass = wake_event.certainty.occupied >= CERTAINTY_CONTRADICTION_THRESHOLD
         if not bypass:
             remaining = self._cooldown_remaining_seconds(s_id)
             if remaining > 0:
                 self._schedule_deferred_watch_recheck(s_id, remaining + 1.0)
                 return
 
-        trigger = {
-            "type": TriggerType.WATCH_TRIGGERED.value,
-            "space_id": s_id,
-            "reason": wake_event.reason.value,
-            "matched_trigger": wake_event.matched_trigger,
-            "watching_summary": wake_event.watch.watching_summary,
-        }
+        trigger = wake_event.to_trigger_dict()
         self._spawn_task(
             self._async_dispatch_watch_intraday(
                 s_id, trigger=trigger, bypass_cooldown=bypass
@@ -1785,9 +1707,7 @@ class HvacButlerCoordinator:
                     w_st is not None
                     and str(w_st.state).strip().lower() not in INVALID_ENTITY_STATES
                 ):
-                    parsed_out = self._parse_finite_float(
-                        w_st.attributes.get("temperature")
-                    )
+                    parsed_out = parse_finite_float(w_st.attributes.get("temperature"))
                     if parsed_out is not None:
                         outdoor_temp = parsed_out
                         break
@@ -1830,15 +1750,8 @@ class HvacButlerCoordinator:
                 self._schedule_deferred_watch_recheck(s_id, remaining + 1.0)
                 return
 
-            trigger = {
-                "type": TriggerType.WATCH_TRIGGERED.value,
-                "space_id": s_id,
-                "reason": wake_event.reason.value,
-                "matched_trigger": wake_event.matched_trigger,
-                "watching_summary": wake_event.watch.watching_summary,
-            }
             await self.async_run_intraday_revision(
-                trigger_event=trigger,
+                trigger_event=wake_event.to_trigger_dict(),
                 target_space_ids=[s_id],
                 bypass_cooldown=False,
             )
@@ -1957,7 +1870,7 @@ class HvacButlerCoordinator:
                         return_response=True,
                     )
             except Exception as err:
-                if use_direct_api and self._is_tool_unsupported_error(err):
+                if use_direct_api and is_tool_unsupported_error(err):
                     _LOGGER.warning(
                         "AI task provider rejected lookup tools for '%s' (%s); "
                         "retrying without lookup tools",
@@ -2030,11 +1943,6 @@ class HvacButlerCoordinator:
         self._record_ai_failure(last_err)
         raise last_err
 
-    @staticmethod
-    def _is_tool_unsupported_error(err: Exception) -> bool:
-        """Return True if an AI task provider error indicates tool calling is unsupported."""
-        return is_tool_unsupported_error(err)
-
     def _get_climate_info(
         self, climate_eid: str
     ) -> tuple[float | None, str | None, list[str], bool]:
@@ -2044,7 +1952,7 @@ class HvacButlerCoordinator:
             return None, None, list(DEFAULT_HVAC_MODES), False
 
         attrs = state.attributes
-        curr_temp = self._parse_finite_float(attrs.get("current_temperature"))
+        curr_temp = parse_finite_float(attrs.get("current_temperature"))
         preset = attrs.get("preset_mode")
         raw_modes = attrs.get("hvac_modes")
         modes = (
@@ -2068,8 +1976,8 @@ class HvacButlerCoordinator:
         raw_range = attrs.get("temp_confidence_range")
         conf_range: list[float] | None = None
         if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
-            low = self._parse_finite_float(raw_range[0])
-            high = self._parse_finite_float(raw_range[1])
+            low = parse_finite_float(raw_range[0])
+            high = parse_finite_float(raw_range[1])
             if low is not None and high is not None:
                 conf_range = [round(min(low, high), 1), round(max(low, high), 1)]
         return True, conf_range

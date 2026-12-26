@@ -1,6 +1,12 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
-import type { JournalEntry, JournalSpaceRecord } from '../types';
+import {
+  ButlerStatus,
+  ComfortBoostFeeling,
+  type JournalEntry,
+  type JournalSpaceRecord
+} from '../types';
+import { badgeStyles, modalShellStyles } from '../styles/shared-styles';
 import {
   ALL_SPACES_ID,
   capitalize,
@@ -10,7 +16,8 @@ import {
   formatShortTimestamp,
   formatTriggerDetail,
   formatTriggerLabel,
-  formatWeatherSummary
+  formatWeatherSummary,
+  getTriggerBadgeClass
 } from '../utils/timeline';
 
 @customElement('butler-detail-modal')
@@ -18,34 +25,10 @@ export class ButlerDetailModal extends LitElement {
   @property({ attribute: false }) entry: JournalEntry | null = null;
   @property({ type: String }) selectedSpaceId = '';
 
-  static styles = css`
-    :host {
-      position: fixed;
-      inset: 0;
-      z-index: 999;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-      background: rgba(0, 0, 0, 0.55);
-      backdrop-filter: blur(2px);
-      box-sizing: border-box;
-    }
-
-    .dialog {
-      background: var(--ha-card-background, var(--card-background-color, #1c1c1c));
-      color: var(--primary-text-color, #e1e1e1);
-      border: 1px solid var(--divider-color, rgba(255, 255, 255, 0.12));
-      border-radius: 14px;
-      width: 100%;
-      max-width: 600px;
-      max-height: 82vh;
-      display: flex;
-      flex-direction: column;
-      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
-      overflow: hidden;
-    }
-
+  static styles = [
+    modalShellStyles,
+    badgeStyles,
+    css`
     .modal-header {
       display: flex;
       align-items: center;
@@ -66,22 +49,6 @@ export class ButlerDetailModal extends LitElement {
     .timestamp {
       font-size: 0.92rem;
       font-weight: 600;
-    }
-
-    .close-btn {
-      background: transparent;
-      border: none;
-      color: var(--secondary-text-color, #9e9e9e);
-      font-size: 1.4rem;
-      line-height: 1;
-      cursor: pointer;
-      padding: 4px 8px;
-      border-radius: 6px;
-    }
-
-    .close-btn:hover {
-      background: rgba(127, 127, 127, 0.18);
-      color: var(--primary-text-color, #fff);
     }
 
     .modal-body {
@@ -151,66 +118,6 @@ export class ButlerDetailModal extends LitElement {
     .space-name {
       font-weight: 600;
       font-size: 0.96rem;
-    }
-
-    .badges {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-
-    .badge {
-      font-size: 0.72rem;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      white-space: nowrap;
-    }
-
-    .badge-trigger-plan {
-      background: rgba(3, 169, 244, 0.18);
-      color: var(--primary-color, #29b6f6);
-    }
-
-    .badge-trigger-presence {
-      background: rgba(156, 39, 176, 0.18);
-      color: #ce93d8;
-    }
-
-    .badge-trigger-alarm {
-      background: rgba(255, 152, 0, 0.18);
-      color: #ffb74d;
-    }
-
-    .badge-trigger-calendar {
-      background: rgba(0, 188, 212, 0.18);
-      color: #4dd0e1;
-    }
-
-    .badge-adjusted {
-      background: rgba(76, 175, 80, 0.18);
-      color: #81c784;
-    }
-
-    .badge-unchanged {
-      background: rgba(127, 127, 127, 0.16);
-      color: var(--secondary-text-color, #9e9e9e);
-    }
-
-    .badge-boost {
-      background: rgba(255, 112, 67, 0.2);
-      color: #ff8a65;
-    }
-
-    .badge-fallback {
-      background: rgba(255, 152, 0, 0.22);
-      color: #ffb74d;
-    }
-
-    .badge-error {
-      background: rgba(244, 67, 54, 0.2);
-      color: #ef5350;
     }
 
     .summary-text {
@@ -346,16 +253,19 @@ export class ButlerDetailModal extends LitElement {
       white-space: pre-wrap;
       word-break: break-word;
     }
-  `;
+  `
+  ];
 
   connectedCallback(): void {
     super.connectedCallback();
     window.addEventListener('keydown', this._handleKeyDown);
+    this.addEventListener('click', this._handleBackdropClick);
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
     window.removeEventListener('keydown', this._handleKeyDown);
+    this.removeEventListener('click', this._handleBackdropClick);
   }
 
   private _handleKeyDown = (ev: KeyboardEvent): void => {
@@ -364,30 +274,35 @@ export class ButlerDetailModal extends LitElement {
     }
   };
 
-  private _handleBackdropClick(ev: MouseEvent): void {
+  private _handleBackdropClick = (ev: MouseEvent): void => {
     if (ev.target === ev.currentTarget) {
       this._close();
     }
-  }
+  };
 
   private _close(): void {
     this.dispatchEvent(new CustomEvent('close-modal', { bubbles: true, composed: true }));
   }
 
-  private _triggerBadgeClass(entry: JournalEntry): string {
-    const t = entry.trigger?.type;
-    if (t === 'presence_change' || t === 'watch_triggered') {
-      return 'badge-trigger-presence';
-    }
-    if (t === 'alarm_change') return 'badge-trigger-alarm';
-    if (
-      t === 'calendar_event' ||
-      t === 'notebook_updated' ||
-      t === 'baseline_schedule_changed'
-    ) {
-      return 'badge-trigger-calendar';
-    }
-    return 'badge-trigger-plan';
+  private _isNotableSpace(rec: JournalSpaceRecord): boolean {
+    return Boolean(
+      rec.changed || rec.fallback || rec.locked || rec.comfort_boost?.applied
+    );
+  }
+
+  private _renderBoostDetail(rec: JournalSpaceRecord) {
+    const boost = rec.comfort_boost;
+    if (!boost) return nothing;
+    return html`
+      <div class="boost-detail">
+        Comfort Boost:
+        ${boost.feeling === ComfortBoostFeeling.TOO_COLD ? '+' : '-'}
+        ${boost.delta_f}°F (${boost.duration_minutes}m)
+        ${boost.applied
+          ? '— applied'
+          : '— not applied (space not on Butler preset)'}
+      </div>
+    `;
   }
 
   private _renderWatchStrip(rec: JournalSpaceRecord) {
@@ -459,12 +374,13 @@ export class ButlerDetailModal extends LitElement {
 
   private _renderOtherSpaceItem(rec: JournalSpaceRecord) {
     return html`
-      <div class="other-space-item ${rec.changed ? '' : 'unchanged'}">
+      <div class="other-space-item ${this._isNotableSpace(rec) ? '' : 'unchanged'}">
         <div class="space-header">
           <span class="space-name">${rec.name}</span>
           ${this._renderSpaceBadges(rec)}
         </div>
         <p class="summary-text">${rec.summary}</p>
+        ${this._renderBoostDetail(rec)}
         ${this._renderWatchStrip(rec)}
         ${rec.changed ? this._renderSpaceDiff(rec) : nothing}
       </div>
@@ -482,8 +398,8 @@ export class ButlerDetailModal extends LitElement {
     const otherEntries = Object.entries(spacesMap).filter(
       ([sid]) => isAll || sid !== this.selectedSpaceId
     );
-    const otherChanged = otherEntries.filter(([, r]) => r.changed || r.fallback);
-    const otherUnchanged = otherEntries.filter(([, r]) => !r.changed && !r.fallback);
+    const otherChanged = otherEntries.filter(([, r]) => this._isNotableSpace(r));
+    const otherUnchanged = otherEntries.filter(([, r]) => !this._isNotableSpace(r));
 
     const weatherLine = formatWeatherSummary(entry.weather_snapshot);
     const triggerDetail = formatTriggerDetail(entry.trigger);
@@ -499,10 +415,10 @@ export class ButlerDetailModal extends LitElement {
       <div class="dialog" @click=${(e: Event) => e.stopPropagation()}>
         <div class="modal-header">
           <div class="header-left">
-            <span class="badge ${this._triggerBadgeClass(entry)}">
+            <span class="badge ${getTriggerBadgeClass(entry)}">
               ${formatTriggerLabel(entry.trigger)}
             </span>
-            ${entry.status === 'error'
+            ${entry.status === ButlerStatus.ERROR
               ? html`<span class="badge badge-error">Error</span>`
               : nothing}
             ${entry.heuristic
@@ -551,19 +467,7 @@ export class ButlerDetailModal extends LitElement {
                       ${this._renderSpaceBadges(selectedRec)}
                     </div>
                     <p class="summary-text">${selectedRec.summary}</p>
-                    ${selectedRec.comfort_boost
-                      ? html`
-                          <div class="boost-detail">
-                            Comfort Boost:
-                            ${selectedRec.comfort_boost.feeling === 'too_cold' ? '+' : '-'}
-                            ${selectedRec.comfort_boost.delta_f}°F
-                            (${selectedRec.comfort_boost.duration_minutes}m)
-                            ${selectedRec.comfort_boost.applied
-                              ? '— applied'
-                              : '— not applied (space not on Butler preset)'}
-                          </div>
-                        `
-                      : nothing}
+                    ${this._renderBoostDetail(selectedRec)}
                     ${this._renderWatchStrip(selectedRec)}
                     ${this._renderSpaceDiff(selectedRec)}
                   </div>
@@ -619,10 +523,6 @@ export class ButlerDetailModal extends LitElement {
         </div>
       </div>
     `;
-  }
-
-  firstUpdated(): void {
-    this.addEventListener('click', (ev) => this._handleBackdropClick(ev));
   }
 }
 

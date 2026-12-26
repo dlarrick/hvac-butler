@@ -454,3 +454,103 @@ def test_degraded_space_temp_context_omitted_when_healthy_and_included_when_degr
     assert "temp_sensor_degraded" not in intra_json["spaces"]["living_room"]
     assert intra_json["spaces"]["guest_room"]["temp_sensor_degraded"] is True
     assert intra_json["spaces"]["guest_room"]["temp_confidence_range"] == [61.2, 67.1]
+
+
+def test_summarize_forecast_converts_utc_timestamps_to_local_tz() -> None:
+    """UTC weather forecast entries bucket into local wall-clock periods when local_tz is set."""
+    from zoneinfo import ZoneInfo
+
+    from custom_components.hvac_butler.store_utils import project_mapping
+
+    ny_tz = ZoneInfo("America/New_York")
+    # 13:00Z = 08:00 EST (morning); 18:00Z = 13:00 EST (midday); 03:00Z = 22:00 EST (overnight)
+    utc_entries = [
+        {
+            "datetime": "2026-11-23T13:00:00+00:00",
+            "temperature": 28.0,
+            "condition": "cloudy",
+        },
+        {"datetime": "2026-11-23T18:00:00Z", "temperature": 41.0, "condition": "sunny"},
+        {"datetime": "2026-11-24T03:00:00Z", "temperature": 24.0, "condition": "snowy"},
+    ]
+    summary = summarize_forecast(utc_entries, local_tz=ny_tz)
+    assert summary["periods"]["morning"]["temp_min"] == 28.0
+    assert summary["periods"]["midday"]["temp_max"] == 41.0
+    assert summary["periods"]["overnight"]["conditions"] == ["snowy"]
+
+    # GuardrailConfig.to_dict() and project_mapping produce clean JSON-safe dicts
+    gd = GuardrailConfig().to_dict()
+    assert gd["min_heat_temp"] == 50.0
+    assert project_mapping(
+        gd, {"lo": "min_heat_temp", "hi": ("max_heat_temp", 76.0)}
+    ) == {
+        "lo": 50.0,
+        "hi": 76.0,
+    }
+
+
+def test_briefing_prompt_immediate_overrides_and_comfort_boost_validation() -> None:
+    """Call Butler prompt covers timed overrides vs comfort_boost, and emission validator checks fields."""
+    from custom_components.hvac_butler.ai_validation import validate_briefing_emission
+    from custom_components.hvac_butler.prompts import build_briefing_prompt
+
+    prompt = build_briefing_prompt(
+        now_iso="2026-12-26T13:45:00-05:00",
+        today_day="saturday",
+        spaces=[
+            {
+                "space_id": "first_floor",
+                "name": "First Floor",
+                "default_mode": "occupied",
+                "active_preset": "Butler",
+                "comfort_boost_available": True,
+            }
+        ],
+        upcoming_events=[],
+        messages=[
+            {"role": "user", "content": "Make the first floor warmer"},
+        ],
+    )
+    assert '"comfort_boost_actions"' in prompt
+    assert "comfort_boost_available" in prompt
+    assert "shadow_mode: true" in prompt
+    assert "cannot edit baseline `schedule.*` entities directly" in prompt
+    assert "specific target temperature" in prompt
+    assert "occupancy state" in prompt
+
+    valid_spaces = {"first_floor", "loft"}
+    assert (
+        validate_briefing_emission(
+            {
+                "comfort_boost_actions": [
+                    {
+                        "space_id": "first_floor",
+                        "feeling": "too_cold",
+                        "delta_f": 2.0,
+                        "duration_minutes": 60,
+                    }
+                ]
+            },
+            valid_spaces,
+        )
+        == []
+    )
+
+    errs = validate_briefing_emission(
+        {
+            "comfort_boost_actions": [
+                {
+                    "space_id": "unknown_room",
+                    "feeling": "warmer",
+                    "delta_f": "lots",
+                    "duration_minutes": float("nan"),
+                }
+            ]
+        },
+        valid_spaces,
+    )
+    assert len(errs) == 4
+    assert any("space_id" in e for e in errs)
+    assert any("feeling" in e for e in errs)
+    assert any("delta_f" in e for e in errs)
+    assert any("duration_minutes" in e for e in errs)

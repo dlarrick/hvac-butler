@@ -5,14 +5,13 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
-from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, HA_WEATHER_CONDITIONS, CrudAction, NotebookScope
+from .store_utils import JsonStoreBase, as_utc
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -219,32 +218,21 @@ def _normalize_scope(raw_scope: Any, valid_space_ids: set[str] | None) -> str | 
     return scope
 
 
-class ButlerNotebookStore:
+class ButlerNotebookStore(JsonStoreBase):
     """Persisted store for Butler's standing house/space guidance and situational playbooks."""
 
+    _store_log_name = "HVAC Butler notebook"
+
     def __init__(self, hass: HomeAssistant) -> None:
-        self._hass = hass
-        self._store: Store[dict[str, Any]] = Store(
-            hass, NOTEBOOK_STORAGE_VERSION, NOTEBOOK_STORAGE_KEY
-        )
+        super().__init__(hass, NOTEBOOK_STORAGE_VERSION, NOTEBOOK_STORAGE_KEY)
         self._notes: list[ButlerNote] = []
-        self._loaded = False
 
     @property
     def notes(self) -> list[ButlerNote]:
         """Return all persisted standing notes and playbooks."""
         return list(self._notes)
 
-    async def async_load(self) -> None:
-        """Load standing notes from HA storage."""
-        if self._loaded:
-            return
-        try:
-            data = await self._store.async_load()
-        except Exception as err:  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to load HVAC Butler notebook: %s", err)
-            data = None
-
+    def _load_from_data(self, data: dict[str, Any] | None) -> None:
         loaded: list[ButlerNote] = []
         if isinstance(data, dict) and isinstance(data.get("notes"), list):
             for raw in data["notes"]:
@@ -252,16 +240,13 @@ class ButlerNotebookStore:
                 if note is not None:
                     loaded.append(note)
         self._notes = loaded
-        self._loaded = True
+
+    def _dump_to_data(self) -> dict[str, Any]:
+        return {"notes": [n.to_storage_dict() for n in self._notes]}
 
     async def async_save(self) -> None:
         """Persist current notes to HA storage."""
-        try:
-            await self._store.async_save(
-                {"notes": [n.to_storage_dict() for n in self._notes]}
-            )
-        except Exception as err:  # pragma: no cover - defensive storage guard
-            _LOGGER.warning("Failed to save HVAC Butler notebook: %s", err)
+        await self._async_save()
 
     def get_notes_for_scope(self, scope: str) -> list[ButlerNote]:
         """Return all notes matching a specific scope ('house', 'playbook', or space_id)."""
@@ -375,106 +360,109 @@ class ButlerNotebookStore:
         valid_space_ids: set[str] | None = None,
     ) -> tuple[dict[str, int], list[ButlerNote]]:
         """Apply LLM-proposed add/update/delete actions to the standing notebook."""
-        if not self._loaded:
-            await self.async_load()
-
-        now_iso = (now or dt_util.now()).isoformat()
+        now_iso = (as_utc(now) if now is not None else datetime.now(UTC)).isoformat()
         counts = {"added": 0, "updated": 0, "deleted": 0}
         affected: list[ButlerNote] = []
 
-        for raw in actions or []:
-            if not isinstance(raw, dict):
-                continue
-            action = str(raw.get("action") or "").strip().lower()
-
-            if action == CrudAction.DELETE:
-                uid = str(raw.get("uid") or "").strip()
-                if not uid:
+        async with self._lock:
+            await self._async_ensure_loaded_locked()
+            for raw in actions or []:
+                if not isinstance(raw, dict):
                     continue
-                for idx, existing in enumerate(self._notes):
-                    if existing.uid == uid:
-                        removed = self._notes.pop(idx)
-                        counts["deleted"] += 1
-                        affected.append(removed)
-                        break
-                continue
+                action = str(raw.get("action") or "").strip().lower()
 
-            if action == CrudAction.UPDATE:
-                uid = str(raw.get("uid") or "").strip()
-                text = str(raw.get("text") or "").strip()
-                if not uid or not text:
+                if action == CrudAction.DELETE:
+                    uid = str(raw.get("uid") or "").strip()
+                    if not uid:
+                        continue
+                    for idx, existing in enumerate(self._notes):
+                        if existing.uid == uid:
+                            removed = self._notes.pop(idx)
+                            counts["deleted"] += 1
+                            affected.append(removed)
+                            break
                     continue
-                for idx, existing in enumerate(self._notes):
-                    if existing.uid == uid:
-                        scope = (
-                            _normalize_scope(raw.get("scope"), valid_space_ids)
-                            if "scope" in raw and raw.get("scope") is not None
-                            else existing.scope
-                        )
-                        if scope is None:
-                            scope = existing.scope
-                        name = (
-                            str(raw.get("name") or "").strip()
-                            if "name" in raw and raw.get("name") is not None
-                            else existing.name
-                        )
-                        if scope == NotebookScope.PLAYBOOK and not name:
-                            continue
-                        triggers = (
-                            _normalize_triggers(raw.get("triggers"))
-                            if "triggers" in raw
-                            else existing.triggers
-                        )
-                        updated = ButlerNote(
-                            uid=existing.uid,
-                            scope=scope,
-                            text=text,
-                            updated_at=now_iso,
-                            name=name if scope == NotebookScope.PLAYBOOK else "",
-                            triggers=(
-                                triggers if scope == NotebookScope.PLAYBOOK else None
-                            ),
-                        )
-                        self._notes[idx] = updated
-                        counts["updated"] += 1
-                        affected.append(updated)
-                        break
-                continue
 
-            if action == CrudAction.ADD:
-                text = str(raw.get("text") or "").strip()
-                if not text:
+                if action == CrudAction.UPDATE:
+                    uid = str(raw.get("uid") or "").strip()
+                    text = str(raw.get("text") or "").strip()
+                    if not uid or not text:
+                        continue
+                    for idx, existing in enumerate(self._notes):
+                        if existing.uid == uid:
+                            scope = (
+                                _normalize_scope(raw.get("scope"), valid_space_ids)
+                                if "scope" in raw and raw.get("scope") is not None
+                                else existing.scope
+                            )
+                            if scope is None:
+                                scope = existing.scope
+                            name = (
+                                str(raw.get("name") or "").strip()
+                                if "name" in raw and raw.get("name") is not None
+                                else existing.name
+                            )
+                            if scope == NotebookScope.PLAYBOOK and not name:
+                                continue
+                            triggers = (
+                                _normalize_triggers(raw.get("triggers"))
+                                if "triggers" in raw
+                                else existing.triggers
+                            )
+                            updated = ButlerNote(
+                                uid=existing.uid,
+                                scope=scope,
+                                text=text,
+                                updated_at=now_iso,
+                                name=name if scope == NotebookScope.PLAYBOOK else "",
+                                triggers=(
+                                    triggers
+                                    if scope == NotebookScope.PLAYBOOK
+                                    else None
+                                ),
+                            )
+                            self._notes[idx] = updated
+                            counts["updated"] += 1
+                            affected.append(updated)
+                            break
                     continue
-                scope = _normalize_scope(raw.get("scope"), valid_space_ids)
-                if scope is None:
-                    _LOGGER.warning(
-                        "Skipping notebook note with unknown space scope: %r",
-                        raw.get("scope"),
+
+                if action == CrudAction.ADD:
+                    text = str(raw.get("text") or "").strip()
+                    if not text:
+                        continue
+                    scope = _normalize_scope(raw.get("scope"), valid_space_ids)
+                    if scope is None:
+                        _LOGGER.warning(
+                            "Skipping notebook note with unknown space scope: %r",
+                            raw.get("scope"),
+                        )
+                        continue
+                    name = str(raw.get("name") or "").strip()
+                    if scope == NotebookScope.PLAYBOOK and not name:
+                        _LOGGER.warning(
+                            "Skipping playbook note without a name: %r", raw
+                        )
+                        continue
+                    triggers = (
+                        _normalize_triggers(raw.get("triggers"))
+                        if scope == NotebookScope.PLAYBOOK
+                        else None
                     )
-                    continue
-                name = str(raw.get("name") or "").strip()
-                if scope == NotebookScope.PLAYBOOK and not name:
-                    _LOGGER.warning("Skipping playbook note without a name: %r", raw)
-                    continue
-                triggers = (
-                    _normalize_triggers(raw.get("triggers"))
-                    if scope == NotebookScope.PLAYBOOK
-                    else None
-                )
-                note = ButlerNote(
-                    uid=uuid.uuid4().hex[:12],
-                    scope=scope,
-                    text=text,
-                    updated_at=now_iso,
-                    name=name if scope == NotebookScope.PLAYBOOK else "",
-                    triggers=triggers,
-                )
-                self._notes.append(note)
-                counts["added"] += 1
-                affected.append(note)
+                    note = ButlerNote(
+                        uid=uuid.uuid4().hex[:12],
+                        scope=scope,
+                        text=text,
+                        updated_at=now_iso,
+                        name=name if scope == NotebookScope.PLAYBOOK else "",
+                        triggers=triggers,
+                    )
+                    self._notes.append(note)
+                    counts["added"] += 1
+                    affected.append(note)
 
-        if any(counts.values()):
-            await self.async_save()
+            if any(counts.values()):
+                await self._async_save()
 
         return counts, affected
 
@@ -492,7 +480,8 @@ class ButlerNotebookStore:
     async def async_replace_all(self, raw_notes: list[dict[str, Any]]) -> int:
         """Replace all notebook entries atomically (used by version-gated backup restore)."""
         validated = self.validate_notes(raw_notes)
-        self._notes = validated
-        self._loaded = True
-        await self.async_save()
-        return len(validated)
+        async with self._lock:
+            self._notes = validated
+            self._loaded = True
+            await self._async_save()
+            return len(validated)
