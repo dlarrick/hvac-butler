@@ -40,6 +40,7 @@ export class ButlerBriefModal extends LitElement {
   @state() private _pendingActions: Record<string, unknown>[] = [];
   @state() private _pendingNoteActions: Record<string, unknown>[] = [];
   @state() private _pendingAlmanacActions: Record<string, unknown>[] = [];
+  @state() private _pendingComfortBoostActions: Record<string, unknown>[] = [];
   @state() private _pendingQuestionResolutions: Record<string, unknown>[] = [];
   @state() private _readyToCommit = false;
   @state() private _confirmDiscard = false;
@@ -423,6 +424,11 @@ export class ButlerBriefModal extends LitElement {
         `${this._pendingAlmanacActions.length} almanac ${this._pendingAlmanacActions.length === 1 ? 'update' : 'updates'}`
       );
     }
+    if (this._pendingComfortBoostActions.length > 0) {
+      parts.push(
+        `${this._pendingComfortBoostActions.length} comfort ${this._pendingComfortBoostActions.length === 1 ? 'boost' : 'boosts'}`
+      );
+    }
     if (this._pendingQuestionResolutions.length > 0) {
       parts.push(
         `${this._pendingQuestionResolutions.length} ${this._pendingQuestionResolutions.length === 1 ? 'question' : 'questions'} resolved`
@@ -512,6 +518,10 @@ export class ButlerBriefModal extends LitElement {
         resp.almanac_actions,
         this._pendingAlmanacActions
       );
+      this._pendingComfortBoostActions = mergeActions(
+        resp.comfort_boost_actions,
+        this._pendingComfortBoostActions
+      );
       this._pendingQuestionResolutions = mergeActions(
         resp.question_resolutions,
         this._pendingQuestionResolutions
@@ -550,11 +560,13 @@ export class ButlerBriefModal extends LitElement {
       this._pendingActions = [];
       this._pendingNoteActions = [];
       this._pendingAlmanacActions = [];
+      this._pendingComfortBoostActions = [];
       this._pendingQuestionResolutions = [];
     }
     const actionsToSend = this._pendingActions;
     const noteActionsToSend = this._pendingNoteActions;
     const almanacActionsToSend = this._pendingAlmanacActions;
+    const comfortBoostActionsToSend = this._pendingComfortBoostActions;
     const resolutionsToSend = this._pendingQuestionResolutions;
 
     this._messages = finalMessages;
@@ -569,6 +581,7 @@ export class ButlerBriefModal extends LitElement {
         calendar_actions: actionsToSend,
         note_actions: noteActionsToSend,
         almanac_actions: almanacActionsToSend,
+        comfort_boost_actions: comfortBoostActionsToSend,
         question_resolutions: resolutionsToSend,
         session_id: this._sessionId,
         mode: this.initialFocus

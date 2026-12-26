@@ -621,7 +621,8 @@ const JournalTriggerType = {
   PRESENCE_CHANGE: "presence_change",
   ALARM_CHANGE: "alarm_change",
   CALENDAR_EVENT: "calendar_event",
-  NOTEBOOK_UPDATED: "notebook_updated"
+  NOTEBOOK_UPDATED: "notebook_updated",
+  CALL_BUTLER: "call_butler"
 };
 const HvacMode = {
   OFF: "off",
@@ -846,7 +847,7 @@ function getTriggerBadgeClass(entry) {
   if (t2 === JournalTriggerType.ALARM_CHANGE) {
     return "badge-trigger-alarm";
   }
-  if (t2 === JournalTriggerType.CALENDAR_EVENT || t2 === JournalTriggerType.NOTEBOOK_UPDATED || t2 === JournalTriggerType.BASELINE_SCHEDULE_CHANGED) {
+  if (t2 === JournalTriggerType.CALENDAR_EVENT || t2 === JournalTriggerType.NOTEBOOK_UPDATED || t2 === JournalTriggerType.BASELINE_SCHEDULE_CHANGED || t2 === JournalTriggerType.CALL_BUTLER) {
     return "badge-trigger-calendar";
   }
   return "badge-trigger-plan";
@@ -872,6 +873,8 @@ function formatTriggerLabel(trigger) {
       return "Calendar";
     case JournalTriggerType.NOTEBOOK_UPDATED:
       return "Notebook";
+    case JournalTriggerType.CALL_BUTLER:
+      return "Call Butler";
     default:
       return trigger.type.replace(/_/g, " ");
   }
@@ -912,6 +915,9 @@ function formatTriggerDetail(trigger) {
     const from = trigger.from || "?";
     const to = trigger.to || "?";
     return `Triggered by alarm ${from} → ${to}`;
+  }
+  if (trigger.type === JournalTriggerType.CALL_BUTLER) {
+    return trigger.summary || "Requested via Call Butler";
   }
   if (trigger.type === JournalTriggerType.CALENDAR_EVENT) {
     const summary = trigger.summary ? `: ${trigger.summary}` : "";
@@ -1912,6 +1918,7 @@ let ButlerBriefModal = class extends i {
     this._pendingActions = [];
     this._pendingNoteActions = [];
     this._pendingAlmanacActions = [];
+    this._pendingComfortBoostActions = [];
     this._pendingQuestionResolutions = [];
     this._readyToCommit = false;
     this._confirmDiscard = false;
@@ -2012,6 +2019,11 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         `${this._pendingAlmanacActions.length} almanac ${this._pendingAlmanacActions.length === 1 ? "update" : "updates"}`
       );
     }
+    if (this._pendingComfortBoostActions.length > 0) {
+      parts.push(
+        `${this._pendingComfortBoostActions.length} comfort ${this._pendingComfortBoostActions.length === 1 ? "boost" : "boosts"}`
+      );
+    }
     if (this._pendingQuestionResolutions.length > 0) {
       parts.push(
         `${this._pendingQuestionResolutions.length} ${this._pendingQuestionResolutions.length === 1 ? "question" : "questions"} resolved`
@@ -2090,6 +2102,10 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         resp.almanac_actions,
         this._pendingAlmanacActions
       );
+      this._pendingComfortBoostActions = mergeActions(
+        resp.comfort_boost_actions,
+        this._pendingComfortBoostActions
+      );
       this._pendingQuestionResolutions = mergeActions(
         resp.question_resolutions,
         this._pendingQuestionResolutions
@@ -2120,11 +2136,13 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
       this._pendingActions = [];
       this._pendingNoteActions = [];
       this._pendingAlmanacActions = [];
+      this._pendingComfortBoostActions = [];
       this._pendingQuestionResolutions = [];
     }
     const actionsToSend = this._pendingActions;
     const noteActionsToSend = this._pendingNoteActions;
     const almanacActionsToSend = this._pendingAlmanacActions;
+    const comfortBoostActionsToSend = this._pendingComfortBoostActions;
     const resolutionsToSend = this._pendingQuestionResolutions;
     this._messages = finalMessages;
     this._draft = "";
@@ -2137,6 +2155,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         calendar_actions: actionsToSend,
         note_actions: noteActionsToSend,
         almanac_actions: almanacActionsToSend,
+        comfort_boost_actions: comfortBoostActionsToSend,
         question_resolutions: resolutionsToSend,
         session_id: this._sessionId,
         mode: this.initialFocus
@@ -2548,6 +2567,9 @@ __decorateClass$1([
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingAlmanacActions", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_pendingComfortBoostActions", 2);
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingQuestionResolutions", 2);

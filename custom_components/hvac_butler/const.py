@@ -117,6 +117,7 @@ class TriggerType(StrEnum):
     MANUAL_PLAN = "manual_plan"
     SCHEDULED_PLAN = "scheduled_plan"
     WEATHER_RECOVERED = "weather_recovered"
+    CALL_BUTLER = "call_butler"
 
 
 class CrudAction(StrEnum):

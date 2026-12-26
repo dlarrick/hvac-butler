@@ -164,7 +164,8 @@ export function getTriggerBadgeClass(entry: JournalEntry): string {
   if (
     t === JournalTriggerType.CALENDAR_EVENT ||
     t === JournalTriggerType.NOTEBOOK_UPDATED ||
-    t === JournalTriggerType.BASELINE_SCHEDULE_CHANGED
+    t === JournalTriggerType.BASELINE_SCHEDULE_CHANGED ||
+    t === JournalTriggerType.CALL_BUTLER
   ) {
     return 'badge-trigger-calendar';
   }
@@ -192,6 +193,8 @@ export function formatTriggerLabel(trigger?: JournalTrigger): string {
       return 'Calendar';
     case JournalTriggerType.NOTEBOOK_UPDATED:
       return 'Notebook';
+    case JournalTriggerType.CALL_BUTLER:
+      return 'Call Butler';
     default:
       return trigger.type.replace(/_/g, ' ');
   }
@@ -233,6 +236,9 @@ export function formatTriggerDetail(trigger?: JournalTrigger): string {
     const from = trigger.from || '?';
     const to = trigger.to || '?';
     return `Triggered by alarm ${from} → ${to}`;
+  }
+  if (trigger.type === JournalTriggerType.CALL_BUTLER) {
+    return trigger.summary || 'Requested via Call Butler';
   }
   if (trigger.type === JournalTriggerType.CALENDAR_EVENT) {
     const summary = trigger.summary ? `: ${trigger.summary}` : '';

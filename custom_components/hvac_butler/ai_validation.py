@@ -20,6 +20,7 @@ from .const import (
     TEMP_DRIFT_INDOOR_F,
     TEMP_DRIFT_OUTDOOR_F,
     AlmanacAction,
+    ComfortBoostFeeling,
     CrudAction,
     ExternalEventState,
     NotebookScope,
@@ -272,6 +273,35 @@ def validate_briefing_emission(
                 errors.append(
                     f"almanac_actions[{idx}].content is required for 'upsert'"
                 )
+
+    valid_feelings = {f.value for f in ComfortBoostFeeling}
+    for idx, act in enumerate(parsed.get("comfort_boost_actions") or []):
+        if not isinstance(act, dict):
+            continue
+        raw_sid = str(act.get("space_id") or "").strip()
+        if not raw_sid or (valid_space_ids and raw_sid not in valid_space_ids):
+            errors.append(
+                f"comfort_boost_actions[{idx}].space_id {raw_sid!r} must be one of {sorted(valid_space_ids)}"
+            )
+        feeling = str(act.get("feeling") or "").strip().lower()
+        if feeling not in valid_feelings:
+            errors.append(
+                f"comfort_boost_actions[{idx}].feeling {feeling!r} must be one of {sorted(valid_feelings)}"
+            )
+        if (
+            act.get("delta_f") is not None
+            and parse_finite_float(act.get("delta_f")) is None
+        ):
+            errors.append(
+                f"comfort_boost_actions[{idx}].delta_f {act.get('delta_f')!r} must be a finite number"
+            )
+        if (
+            act.get("duration_minutes") is not None
+            and parse_finite_float(act.get("duration_minutes")) is None
+        ):
+            errors.append(
+                f"comfort_boost_actions[{idx}].duration_minutes {act.get('duration_minutes')!r} must be a finite number"
+            )
 
     return errors
 

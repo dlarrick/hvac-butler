@@ -70,7 +70,8 @@ export const JournalTriggerType = {
   PRESENCE_CHANGE: 'presence_change',
   ALARM_CHANGE: 'alarm_change',
   CALENDAR_EVENT: 'calendar_event',
-  NOTEBOOK_UPDATED: 'notebook_updated'
+  NOTEBOOK_UPDATED: 'notebook_updated',
+  CALL_BUTLER: 'call_butler'
 } as const;
 export type JournalTriggerTypeValue =
   (typeof JournalTriggerType)[keyof typeof JournalTriggerType];
@@ -263,6 +264,7 @@ export interface BriefTurnResponse {
   calendar_actions: Record<string, unknown>[];
   note_actions?: Record<string, unknown>[];
   almanac_actions?: Record<string, unknown>[];
+  comfort_boost_actions?: Record<string, unknown>[];
   question_resolutions?: Record<string, unknown>[];
 }
 
@@ -281,6 +283,10 @@ export interface BriefCommitResponse {
     added: number;
     updated: number;
     deleted: number;
+  };
+  comfort_boosts_committed?: {
+    applied: number;
+    skipped: number;
   };
   questions_resolved?: number;
   summary_reply?: string;

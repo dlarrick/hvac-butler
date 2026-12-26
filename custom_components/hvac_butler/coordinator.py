@@ -814,12 +814,13 @@ class HvacButlerCoordinator:
         proposed_note_actions: list[dict[str, Any]] | None = None,
         proposed_question_resolutions: list[dict[str, Any]] | None = None,
         proposed_almanac_actions: list[dict[str, Any]] | None = None,
+        proposed_comfort_boost_actions: list[dict[str, Any]] | None = None,
         *,
         user_name: str | None = None,
         session_id: str | None = None,
         mode: BriefingMode = BriefingMode.GENERAL,
     ) -> dict[str, Any]:
-        """Finalize and commit calendar, standing notebook, Almanac & question resolution actions."""
+        """Finalize and commit calendar, standing notebook, Almanac, comfort boost & question actions."""
         return await _commit_briefing_impl(
             self,
             messages,
@@ -827,6 +828,7 @@ class HvacButlerCoordinator:
             proposed_note_actions,
             proposed_question_resolutions,
             proposed_almanac_actions,
+            proposed_comfort_boost_actions,
             user_name=user_name,
             session_id=session_id,
             mode=mode,

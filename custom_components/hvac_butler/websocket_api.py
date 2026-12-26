@@ -217,6 +217,7 @@ async def ws_brief_butler(
         vol.Optional("calendar_actions", default=[]): list,
         vol.Optional("note_actions", default=[]): list,
         vol.Optional("almanac_actions", default=[]): list,
+        vol.Optional("comfort_boost_actions", default=[]): list,
         vol.Optional("question_resolutions", default=[]): list,
         vol.Optional("session_id"): str,
         vol.Optional("mode", default=BriefingMode.GENERAL.value): vol.In(
@@ -247,6 +248,7 @@ async def ws_brief_commit(
             proposed_note_actions=msg.get("note_actions") or [],
             proposed_question_resolutions=msg.get("question_resolutions") or [],
             proposed_almanac_actions=msg.get("almanac_actions") or [],
+            proposed_comfort_boost_actions=msg.get("comfort_boost_actions") or [],
             user_name=user_name,
             session_id=msg.get("session_id"),
             mode=mode,
