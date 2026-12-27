@@ -385,7 +385,11 @@ def build_heuristic_intraday_revision(
 
         has_sensors = bool(space.presence_sensors)
         any_on = any(
-            is_entity_active(eid, str(v.get("state", "")))
+            is_entity_active(
+                eid,
+                str(v.get("state", "")),
+                str(v.get("device_class") or "") or None,
+            )
             for eid, v in space.presence_sensors.items()
         )
         vacancy_capable = [

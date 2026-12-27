@@ -353,27 +353,33 @@ def validate_spaces_watches(
     space_ids: list[str],
     *,
     reference_utc: datetime | None = None,
+    live_utc: datetime | None = None,
     is_known_entity: Callable[[str, str], bool],
     is_known_area: Callable[[str], bool],
+    find_satisfied_triggers: Callable[[str, Any, datetime], list[str]] | None = None,
 ) -> list[str]:
-    """Validate AI-emitted per-space `watch` objects (optional `recheck_at`)."""
+    """Validate AI-emitted per-space `watch` objects (syntax + live satisfaction)."""
     ai_spaces = parsed.get("spaces")
     if not isinstance(ai_spaces, dict):
         return [f"top-level 'spaces' object is required covering {sorted(space_ids)}"]
     ref_utc = reference_utc or datetime.now(UTC)
+    check_utc = live_utc if live_utc is not None else ref_utc
     errors: list[str] = []
     for sid in space_ids:
         entry = ai_spaces.get(sid)
         if not isinstance(entry, dict):
             errors.append(f"spaces[{sid!r}] object is required with a valid 'watch'")
             continue
-        errors.extend(
-            validate_watch_emission(
-                entry.get("watch"),
-                space_id=sid,
-                now_utc=ref_utc,
-                known_entities=lambda eid, _sid=sid: is_known_entity(eid, _sid),
-                known_areas=is_known_area,
-            )
+        raw_watch = entry.get("watch")
+        syntax_errors = validate_watch_emission(
+            raw_watch,
+            space_id=sid,
+            now_utc=ref_utc,
+            known_entities=lambda eid, _sid=sid: is_known_entity(eid, _sid),
+            known_areas=is_known_area,
         )
+        if syntax_errors:
+            errors.extend(syntax_errors)
+        elif find_satisfied_triggers is not None:
+            errors.extend(find_satisfied_triggers(sid, raw_watch, check_utc))
     return errors
