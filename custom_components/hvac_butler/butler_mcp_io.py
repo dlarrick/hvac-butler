@@ -257,6 +257,7 @@ async def async_build_butler_snapshot(
         "last_error": coordinator.last_error,
         "weather_status": coordinator.get_weather_status(),
         "ai_outage": coordinator.get_ai_outage_status(),
+        "health_issues": coordinator.get_health_status(),
         "config": {
             "weather_entity": coordinator.config.get(CONF_WEATHER_ENTITY) or "",
             "weather_fallback_entities": list(

@@ -322,6 +322,21 @@ class WeatherStatus(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+class HealthIssueKind(StrEnum):
+    """Canonical Repair Issue categories monitored by HealthMonitor."""
+
+    ENTITIES_UNAVAILABLE = "entities_unavailable"
+    MISSING_SCHEDULES = "missing_schedules"
+    STUCK_EDIT_LOCK = "stuck_edit_lock"
+
+
+class EntityHealthFault(StrEnum):
+    """Classification of an unhealthy monitored entity."""
+
+    MISSING = "missing"
+    UNAVAILABLE = "unavailable"
+
+
 class SpaceMenuAction(StrEnum):
     """Action values used in the Options Flow spaces menu."""
 
@@ -493,6 +508,35 @@ AI_OUTAGE_ISSUE_ID = "ai_outage"
 WEATHER_OUTAGE_REPAIR_THRESHOLD = timedelta(minutes=30)
 WEATHER_OUTAGE_ISSUE_ID = "weather_outage"
 WEATHER_RECOVERY_DEBOUNCE = timedelta(seconds=10)
+
+# Proactive entity/schedule/lock health Repair Issue thresholds
+HEALTH_STARTUP_GRACE = timedelta(minutes=10)
+HEALTH_MISSING_ENTITY_THRESHOLD = timedelta(minutes=30)
+HEALTH_UNAVAILABLE_ENTITY_THRESHOLD = timedelta(hours=6)
+HEALTH_MISSING_SCHEDULE_THRESHOLD = timedelta(minutes=30)
+HEALTH_STUCK_LOCK_THRESHOLD = timedelta(minutes=30)
+HEALTH_ENTITIES_ISSUE_ID = HealthIssueKind.ENTITIES_UNAVAILABLE.value
+HEALTH_MISSING_SCHEDULES_ISSUE_ID = HealthIssueKind.MISSING_SCHEDULES.value
+HEALTH_STUCK_EDIT_LOCK_ISSUE_ID = HealthIssueKind.STUCK_EDIT_LOCK.value
+NOTEBOOK_ENTITY_DOMAINS: tuple[str, ...] = (
+    Platform.BINARY_SENSOR.value,
+    Platform.SENSOR.value,
+    "person",
+    Platform.DEVICE_TRACKER.value,
+    Platform.LIGHT.value,
+    Platform.SWITCH.value,
+    Platform.MEDIA_PLAYER.value,
+    Platform.CLIMATE.value,
+    Platform.CALENDAR.value,
+    Platform.ALARM_CONTROL_PANEL.value,
+    "input_boolean",
+    "input_number",
+    "input_select",
+    "schedule",
+    Platform.COVER.value,
+    Platform.FAN.value,
+    Platform.LOCK.value,
+)
 
 # Ephemeral watch engine & signal hygiene defaults
 DEFAULT_WATCH_TTL = timedelta(hours=4)

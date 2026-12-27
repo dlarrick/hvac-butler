@@ -35,6 +35,9 @@ Audit and optimize a home's 7-day native Home Assistant `schedule.*` entities ac
 - **The Symmetry Rule — Batch Boilers, Stagger Multi-Head ODUs:**
   - **Modulating condensing boilers:** When only 1 light zone calls on primary-secondary piping, hot primary bypass pushes return water above condensing dew point (~130–135°F gas / ~120°F propane) and can trigger minimum-fire short-cycling. **Aligning morning recoveries of spaces that genuinely need heat within ~30–45 minutes** raises boiler efficiency—but never wake an isolated unoccupied room hours early just to piggyback (extra hours of heat loss cost far more than a few points of boiler efficiency).
   - **Multi-head inverter ODUs:** **Stagger or step** shoulder-season morning ramps sharing the same ODU so the compressor stays in high part-load COP instead of pinning at 100%. **Prevent 03:00 single-head short-cycling:** if one small unoccupied room hits its overnight setback floor at 02:00–04:00, it wakes a large multi-head ODU to short-cycle below minimum modulation during the coldest, lowest-COP hours—set unoccupied floors below the room's natural overnight free-decay trough so it sleeps until intended occupancy.
+- **Shared Hydronic Zones (`PRIMARY` ⇔ `SECONDARY`):** On a shared hydronic loop controlled by a single zone valve/thermostat, a `SECONDARY` space's hydronic loop delivers heat **if and only if** its `PRIMARY` space opens the zone (outside freeze protection).
+  - Keep unoccupied `SECONDARY` setback floors low enough that they do not trigger stray solo heat-pump / ODU wakeups while `PRIMARY` is satisfied.
+  - During cold, fossil-favored weather (or heat-pump low-ambient lockout), align occupied comfort and morning recovery windows for `SECONDARY` spaces with `PRIMARY` so the shared loop opens together—otherwise an occupied `SECONDARY` space either runs solo on an expensive low-COP heat pump or cannot heat at all if it lacks a secondary emitter.
 - **`hvac_fusion.rapid_recovery`** (all-sources heating) is a deliberate **comfort** lever, not an efficiency tool—never rely on it in routine daily schedules.
 
 ---
@@ -72,6 +75,7 @@ Do not rewrite working schedule blocks unless observed data—or an explicit hom
   - Simultaneous shoulder-season ramps colliding on a shared ODU,
   - Deep overnight setbacks causing expensive full-load HP recoveries or missed morning comfort targets,
   - Cold-weather boiler zones waking within 45–60 min of each other that could cleanly batch,
+  - Misaligned `PRIMARY`/`SECONDARY` comfort or recovery windows on a shared hydronic zone (causing cold-weather solo heat-pump runs or unheated `SECONDARY` spaces),
   - Evening blocks holding full comfort right up to bedtime instead of starting a 30–45 min coast-down,
   - Unintended time gaps, deadband violations, leftover seasonal setpoints, or persistent comfort-overhead cost drivers.
 - **B. `[Observed Behavior — confirm]` Findings *(falsifiable hypotheses)*:**
