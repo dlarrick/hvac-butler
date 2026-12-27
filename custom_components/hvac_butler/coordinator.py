@@ -122,6 +122,7 @@ from .const import (
 )
 from .external_calendars import ExternalCalendarStore, get_own_calendar_entity_ids
 from .guardrails import GuardrailConfig
+from .health_monitor import HealthMonitor
 from .journal import HvacButlerJournal
 from .notebook_store import ButlerNotebookStore
 from .planner_runner import (
@@ -295,6 +296,14 @@ class HvacButlerCoordinator:
         self.almanac_store = HouseAlmanacStore(hass)
         self.external_calendars = ExternalCalendarStore(hass)
         self.telemetry = ButlerTelemetryStore(hass)
+        self._health_monitor = HealthMonitor(
+            hass,
+            entry_id=entry_id,
+            get_config=lambda: self.config,
+            get_notebook_notes=lambda: list(self.notebook_store.notes),
+            is_unloaded=lambda: self._unloaded,
+            utc_now_fn=lambda: datetime.now(UTC),
+        )
         self._lookup_api = ButlerLookupAPI(
             hass,
             include_history=False,
@@ -548,6 +557,14 @@ class HvacButlerCoordinator:
     def get_weather_status(self) -> dict[str, Any]:
         """Return current weather failover & outage tracking state for diagnostics."""
         return self._weather_runtime.get_status()
+
+    def get_health_status(self) -> dict[str, Any]:
+        """Return proactive entity/schedule/lock Repair Issue monitoring status."""
+        return self._health_monitor.get_status()
+
+    def check_health(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Run proactive dependency health check and sync HA Repair Issues."""
+        return self._health_monitor.check_health(now_utc=now_utc)
 
     def _disarm_weather_recovery_listener(self) -> None:
         """Cancel any armed one-shot weather recovery listener and debounce timer."""
@@ -1005,6 +1022,7 @@ class HvacButlerCoordinator:
         self._init_startup_watch_gate()
 
         # 5. Debounced baseline schedule edit monitor (catches occupied/unoccupied edits)
+        self._health_monitor.reset_startup_clock()
         await self._async_seed_baseline_fingerprints()
         self._unsub_listeners.append(
             async_track_time_interval(
@@ -1062,6 +1080,7 @@ class HvacButlerCoordinator:
             self._startup_scan_cancel = None
 
         self._disarm_weather_recovery_listener()
+        self._health_monitor.clear_tracking()
 
         if self._calendar_boundary_cancel is not None:
             self._calendar_boundary_cancel()
@@ -1424,6 +1443,7 @@ class HvacButlerCoordinator:
         """
         if self._unloaded:
             return []
+        self._health_monitor.check_health()
         async with self._baseline_poll_lock:
             spaces_by_id = self._get_spaces_by_id()
             any_editing = False

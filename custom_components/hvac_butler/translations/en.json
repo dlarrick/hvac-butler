@@ -140,6 +140,18 @@
     "weather_outage": {
       "title": "HVAC Butler weather forecast unavailable",
       "description": "HVAC Butler has been unable to obtain weather data from its configured weather entities ({entities}) for {minutes} minutes. Plans are sticking to baselines and calendar/notes without assuming weather, and will automatically re-plan once weather recovers. Check your weather integration or add a fallback weather entity in Global Settings; this issue will clear automatically once valid weather data returns."
+    },
+    "entities_unavailable": {
+      "title": "HVAC Butler entities missing or unavailable",
+      "description": "{count} entity reference(s) used in HVAC Butler configuration or Notebook have been missing/renamed or continuously unavailable: {entities}. Check battery/device connectivity or update your configuration/Notebook; this issue will clear automatically once resolved."
+    },
+    "missing_schedules": {
+      "title": "HVAC Butler baseline schedules missing",
+      "description": "{count} configured baseline schedule(s) are missing or unavailable: {schedules}. Re-create or re-bind the schedule(s) in Manage Spaces; this issue will clear automatically once valid schedules are present."
+    },
+    "stuck_edit_lock": {
+      "title": "HVAC Butler schedule edit lock stuck",
+      "description": "Schedule editing has remained locked on {entities} for {minutes} minutes, pausing autonomous baseline edit detection and schedule updates. Release the schedule lock (or reload the climate integration); this issue will clear automatically once editing unlocks."
     }
   }
 }

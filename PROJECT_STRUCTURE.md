@@ -41,6 +41,7 @@ hvac-butler/
 │       ├── external_calendars.py       # Read-only HA calendar.* reader, diffing & clarification tracking store
 │       ├── frontend_loader.py          # Content-hashed auto-registration for hvac-butler-cards.js
 │       ├── guardrails.py               # Deterministic 'Trust, but Verify' validator & clamping
+│       ├── health_monitor.py           # Proactive auto-clearing HA Repair Issues (entities, schedules, stuck locks)
 │       ├── heuristics.py               # Pure-Python deterministic non-AI fallback planners
 │       ├── journal.py                  # HA Store-backed 7-day versioned rolling activity journal
 │       ├── llm.py                      # Admin-only native HA MCP tools (13 tools on LLM_API_HOME_ASSISTANT, excluded from Assist)
@@ -91,6 +92,7 @@ hvac-butler/
     ├── test_diagnostics.py             # Standard HA Diagnostics export tests
     ├── test_external_calendars.py      # External calendar scan, AI triage, time/content sync, deletes & Q&A tests
     ├── test_guardrails.py              # Directed deadband, hard bounds, mode coercion, delta clamp, fallback tests
+    ├── test_health_monitor.py          # Proactive Repair Issues for missing/unavailable entities, schedules & stuck locks
     ├── test_heuristics.py              # Deterministic non-AI heuristic fallback & LLM outage degradation tests
     ├── test_journal.py                 # Journal persistence, pruning, schema versioning, and WebSocket API tests
     ├── test_llm_mcp.py                 # Admin MCP tools, Assist isolation, OpenAPI parity, Advisor store & backup/restore tests
