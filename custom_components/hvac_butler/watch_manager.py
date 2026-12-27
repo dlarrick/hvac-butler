@@ -56,6 +56,7 @@ from .butler_llm_api import (
 from .const import (
     AI_FAILED_RETRY_LEASE,
     DEFAULT_WATCH_TTL,
+    DOMAIN,
     INVALID_ENTITY_STATES,
     MAX_RECENT_TRANSITIONS,
     MIN_WATCH_RECHECK,
@@ -69,10 +70,14 @@ from .const import (
     TriggerType,
     WatchWakeReason,
 )
+from .store_utils import JsonStoreBase
 from .watch_engine import (
+    AllOfTrigger,
     AreaSnapshot,
+    CertaintyTrigger,
     EntitySnapshot,
     EntityTransition,
+    EntityTrigger,
     NumericTrigger,
     SpaceCertainty,
     SpaceWatch,
@@ -83,11 +88,65 @@ from .watch_engine import (
     build_default_watch,
     classify_entity_archetype,
     compute_space_certainty,
+    deserialize_persisted_watch,
+    estimate_certainty_entered_utc,
+    estimate_numeric_entered_utc,
     evaluate_watch,
     parse_space_watch,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+WATCH_STORAGE_VERSION = 1
+WATCH_STORAGE_KEY = f"{DOMAIN}.watches"
+
+
+class WatchStore(JsonStoreBase):
+    """HA Store-backed persistence for active per-space ephemeral watches."""
+
+    _store_log_name = "HVAC Butler watches"
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        super().__init__(hass, WATCH_STORAGE_VERSION, WATCH_STORAGE_KEY)
+        self._watches: dict[str, dict[str, Any]] = {}
+
+    def _load_from_data(self, data: dict[str, Any] | None) -> None:
+        raw_map = data.get("watches") if isinstance(data, dict) else None
+        if isinstance(raw_map, dict):
+            self._watches = {
+                str(sid): dict(w)
+                for sid, w in raw_map.items()
+                if isinstance(sid, str) and isinstance(w, dict)
+            }
+        else:
+            self._watches = {}
+
+    def _dump_to_data(self) -> dict[str, Any]:
+        return {"watches": {sid: dict(w) for sid, w in self._watches.items()}}
+
+    def get_persisted_watches(self) -> dict[str, dict[str, Any]]:
+        """Return shallow copy of stored raw watch dicts keyed by space_id."""
+        return {sid: dict(w) for sid, w in self._watches.items()}
+
+    def stage_watch(self, space_id: str, watch: SpaceWatch) -> None:
+        """Update in-memory persisted watch immediately before async disk flush."""
+        self._watches[space_id] = watch.to_dict()
+
+    async def async_flush(self) -> None:
+        """Persist all staged watches to HA storage safely under lock."""
+        async with self._lock:
+            self._loaded = True
+            await self._async_save()
+
+    async def async_prune_spaces(self, valid_space_ids: set[str]) -> None:
+        """Remove persisted watches for spaces no longer configured."""
+        async with self._lock:
+            await self._async_ensure_loaded_locked()
+            stale = [sid for sid in self._watches if sid not in valid_space_ids]
+            if stale:
+                for sid in stale:
+                    del self._watches[sid]
+                await self._async_save()
 
 
 @dataclass(slots=True)
@@ -142,6 +201,9 @@ class _EntityHygiene:
     transitions: deque[EntityTransition] = field(
         default_factory=lambda: deque(maxlen=MAX_RECENT_TRANSITIONS)
     )
+    numeric_history: deque[EntityTransition] = field(
+        default_factory=lambda: deque(maxlen=768)
+    )
 
 
 @dataclass(slots=True)
@@ -156,6 +218,8 @@ class _SpaceWatchRuntime:
     coalesce_cancel: Callable[[], None] | None = None
     previous_warnings: tuple[str, ...] = ()
     cached_area_snapshots: dict[str, AreaSnapshot] = field(default_factory=dict)
+    used_persisted: bool = False
+    next_boundary_utc: datetime | None = None
 
 
 def _numeric_hysteresis(above: float | None, below: float | None) -> float:
@@ -194,15 +258,20 @@ class WatchManager:
         on_wake: Callable[[WatchWakeEvent], None],
         *,
         get_alarm_state: Callable[[], str | None],
+        get_alarm_last_changed: Callable[[], datetime | None] | None = None,
+        on_watch_persisted: Callable[[str, SpaceWatch], None] | None = None,
     ) -> None:
         self._hass = hass
         self._on_wake = on_wake
         self._get_alarm_state = get_alarm_state
+        self._get_alarm_last_changed = get_alarm_last_changed
+        self._on_watch_persisted = on_watch_persisted
 
         self._spaces: dict[str, _SpaceWatchRuntime] = {}
         self._hygiene: dict[str, _EntityHygiene] = {}
         self._numeric_tracker = ThresholdSideTracker()
         self._certainty_tracker = ThresholdSideTracker()
+        self._startup_deferred: bool = False
 
         self._watched_entities: frozenset[str] = frozenset()
         self._entity_to_spaces: dict[str, set[str]] = {}
@@ -215,11 +284,15 @@ class WatchManager:
         space_configs: list[SpaceWatchConfig],
         *,
         next_boundaries_by_space: Mapping[str, datetime | None] | None = None,
+        persisted_watches: Mapping[str, Mapping[str, Any]] | None = None,
+        defer_arming: bool = False,
     ) -> frozenset[str]:
-        """Configure tracked spaces with cold-start default watches and attach listeners."""
+        """Configure tracked spaces (restoring persisted watches when valid) and attach listeners."""
         self.clear()
         now_utc = datetime.now(UTC)
         boundaries = next_boundaries_by_space or {}
+        stored = persisted_watches or {}
+        self._startup_deferred = bool(defer_arming)
 
         for cfg in space_configs:
             clean_sensors = list(
@@ -244,7 +317,15 @@ class WatchManager:
                 )
                 for eid in clean_sensors
             }
-            default_watch = build_default_watch(
+            restored_watch: SpaceWatch | None = None
+            if norm_cfg.space_id in stored:
+                restored_watch = deserialize_persisted_watch(
+                    stored[norm_cfg.space_id],
+                    space_id=norm_cfg.space_id,
+                    known_entities=None,
+                    known_areas=None,
+                )
+            initial_watch = restored_watch or build_default_watch(
                 space_id=norm_cfg.space_id,
                 presence_sensors=clean_sensors,
                 has_unoccupied_schedule=norm_cfg.has_unoccupied_schedule,
@@ -254,14 +335,76 @@ class WatchManager:
             )
             self._spaces[norm_cfg.space_id] = _SpaceWatchRuntime(
                 config=norm_cfg,
-                watch=default_watch,
+                watch=initial_watch,
                 sensor_set=frozenset(clean_sensors),
+                used_persisted=restored_watch is not None,
+                next_boundary_utc=boundaries.get(norm_cfg.space_id),
             )
 
         self._sync_subscriptions_and_trackers(now_utc)
-        for space_id in list(self._spaces):
-            self._schedule_initial_timer(space_id, now_utc)
+        if not self._startup_deferred:
+            for space_id in list(self._spaces):
+                self._schedule_initial_timer(space_id, now_utc)
         return self._watched_entities
+
+    def get_required_startup_entities(self) -> set[str]:
+        """Return all configured sensor and active-watch trigger entity IDs across spaces."""
+        required: set[str] = set()
+        for rt in self._spaces.values():
+            required.update(self._collect_space_subscribed_entities(rt))
+        return required
+
+    def activate_after_startup(self, *, now_utc: datetime | None = None) -> None:
+        """Release startup deferral, rebuild cold-start defaults, re-sync trackers, and arm/evaluate."""
+        now = now_utc or datetime.now(UTC)
+        self._startup_deferred = False
+
+        # 1. Rebuild cold-start (non-persisted) default watches against live online states
+        for space_id, rt in self._spaces.items():
+            if rt.watch.is_default and not rt.used_persisted:
+                live_snaps = {
+                    eid: self._build_entity_snapshot(
+                        eid, now, override=rt.config.sensor_overrides.get(eid)
+                    )
+                    for eid in rt.config.sensors
+                }
+                rt.watch = build_default_watch(
+                    space_id=space_id,
+                    presence_sensors=rt.config.sensors,
+                    has_unoccupied_schedule=rt.config.has_unoccupied_schedule,
+                    now_utc=now,
+                    entities=live_snaps,
+                    next_boundary_utc=rt.next_boundary_utc,
+                )
+
+        # 2. Clear any offline-boot tracker entries so initial_entered_utc back-calculates cleanly
+        self._numeric_tracker.clear()
+        self._certainty_tracker.clear()
+        self._sync_subscriptions_and_trackers(now)
+
+        # 3. Pre-arm due explicit recheck_at spaces so sweep_due_rechecks() coalesces multi-space boots
+        due_recheck_sids: set[str] = set()
+        for space_id, rt in self._spaces.items():
+            if (
+                not rt.watch.is_default
+                and not rt.watch.is_safety_ceiling
+                and rt.watch.recheck_at_utc <= now
+            ):
+                due_recheck_sids.add(space_id)
+                self._arm_point_in_time(rt, now + timedelta(seconds=1))
+
+        # 4. Evaluate restored/expired watches and arm remaining timers
+        for space_id in list(self._spaces):
+            rt = self._spaces.get(space_id)
+            if rt is None:
+                continue
+            if space_id in due_recheck_sids and rt.timer_cancel is None:
+                # Already swept into an earlier sibling space's batched RECHECK_AT call
+                continue
+            if rt.watch.is_default and rt.watch.recheck_at_utc > now:
+                self._schedule_initial_timer(space_id, now)
+            else:
+                self.evaluate_space(space_id, now_utc=now)
 
     def clear(self) -> None:
         """Cancel all listeners, timers, coalescers, and grace periods cleanly."""
@@ -288,6 +431,7 @@ class WatchManager:
         self._certainty_tracker.clear()
         self._watched_entities = frozenset()
         self._entity_to_spaces.clear()
+        self._startup_deferred = False
 
     def refresh_area_watches(self) -> None:
         """Re-resolve HA Area members for active AreaTriggers and re-evaluate changed spaces."""
@@ -479,6 +623,221 @@ class WatchManager:
             }
         return sig
 
+    def find_already_satisfied_triggers(
+        self,
+        space_id: str,
+        raw_watch: Any,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[str]:
+        """Read-only emission-time check for watch triggers already satisfied right now.
+
+        Never mutates active watches, hygiene state, or threshold trackers. Returns
+        actionable remediation errors for `_async_call_ai_task` retry prompts.
+        """
+        rt = self._spaces.get(space_id)
+        if rt is None or not isinstance(raw_watch, dict):
+            return []
+        now = now_utc or datetime.now(UTC)
+        seed_snapshots = {
+            eid: self._build_entity_snapshot(
+                eid, now, override=rt.config.sensor_overrides.get(eid)
+            )
+            for eid in rt.config.sensors
+        }
+        default_watch = build_default_watch(
+            space_id=space_id,
+            presence_sensors=rt.config.sensors,
+            has_unoccupied_schedule=rt.config.has_unoccupied_schedule,
+            now_utc=now,
+            entities=seed_snapshots,
+        )
+        parsed = parse_space_watch(
+            raw_watch,
+            space_id=space_id,
+            now_utc=now,
+            known_entities=lambda eid: self.is_known_entity(eid, space_id=space_id),
+            known_areas=self.is_known_area,
+            default_watch=default_watch,
+        )
+        if parsed.used_fallback or not parsed.watch.triggers:
+            return []
+
+        cand = parsed.watch
+        cand_entities: set[str] = set(rt.config.sensors)
+        cand_entities.update(cand.referenced_entities())
+        area_triggers = cand.referenced_areas()
+        for at in area_triggers:
+            cand_entities.update(
+                resolve_area_entity_ids(
+                    self._hass, at.area_id, domain=at.domain, exclude=at.exclude
+                )
+            )
+
+        num_triggers = cand.referenced_numeric_triggers()
+        num_by_entity: dict[str, list[NumericTrigger]] = {}
+        for nt in num_triggers:
+            num_by_entity.setdefault(nt.entity_id, []).append(nt)
+
+        entities: dict[str, EntitySnapshot] = {}
+        for eid in cand_entities:
+            base_snap = self._build_entity_snapshot(
+                eid, now, override=rt.config.sensor_overrides.get(eid)
+            )
+            if eid in num_by_entity:
+                # Never copy stale _numeric_tracker state (could be outdated inside 5s coalesce
+                # window or held by hysteresis); compute strictly from live value & history.
+                entered_map: dict[str, datetime] = {}
+                hyg = self._hygiene.get(eid)
+                hist = hyg.numeric_history if hyg is not None else None
+                for nt in num_by_entity[eid]:
+                    est = estimate_numeric_entered_utc(
+                        base_snap,
+                        now,
+                        above=nt.above,
+                        below=nt.below,
+                        history=hist,
+                    )
+                    if est is not None:
+                        entered_map[nt.threshold_key] = est
+                base_snap = EntitySnapshot(
+                    entity_id=base_snap.entity_id,
+                    state=base_snap.state,
+                    last_changed_utc=base_snap.last_changed_utc,
+                    device_class=base_snap.device_class,
+                    friendly_name=base_snap.friendly_name,
+                    area_id=base_snap.area_id,
+                    numeric_value=base_snap.numeric_value,
+                    profile_override=base_snap.profile_override,
+                    recent_transitions=base_snap.recent_transitions,
+                    threshold_entered_utc=entered_map,
+                    is_stale_unavailable=base_snap.is_stale_unavailable,
+                )
+            entities[eid] = base_snap
+
+        # Build area snapshots for candidate AreaTriggers
+        areas: dict[str, AreaSnapshot] = {}
+        if area_triggers:
+            area_reg = ar.async_get(self._hass)
+            by_area: dict[str, dict[str, tuple[str, ...]]] = {}
+            for at in area_triggers:
+                dom_map = by_area.setdefault(at.area_id, {})
+                if at.domain not in dom_map:
+                    dom_map[at.domain] = tuple(
+                        resolve_area_entity_ids(
+                            self._hass, at.area_id, domain=at.domain
+                        )
+                    )
+            for aid, dom_map in by_area.items():
+                a_entry = area_reg.async_get_area(aid)
+                areas[aid] = AreaSnapshot(
+                    area_id=aid,
+                    name=a_entry.name if a_entry is not None else aid,
+                    entities_by_domain=dom_map,
+                )
+
+        cert_snaps = [entities[eid] for eid in sorted(cand_entities)]
+        alarm_state = self._get_alarm_state()
+        alarm_changed = (
+            self._get_alarm_last_changed()
+            if self._get_alarm_last_changed is not None
+            else None
+        )
+        certainty = compute_space_certainty(cert_snaps, now, alarm_state=alarm_state)
+        # Always compute fresh against candidate's live cert_snaps (never inherit stale tracker)
+        cert_entered: dict[str, datetime] = {}
+        for ct in cand.referenced_certainty_triggers():
+            est_c = estimate_certainty_entered_utc(
+                cert_snaps,
+                now,
+                axis=ct.axis,
+                above=ct.above,
+                below=ct.below,
+                alarm_state=alarm_state,
+                alarm_last_changed_utc=alarm_changed,
+            )
+            if est_c is not None:
+                cert_entered[ct.threshold_key] = est_c
+
+        ctx = WatchEvaluationContext(
+            entities=entities,
+            areas=areas,
+            certainty=certainty,
+            certainty_sensors=cert_snaps,
+            certainty_entered_utc=cert_entered,
+            alarm_state=alarm_state,
+        )
+        future_check = now + DEFAULT_WATCH_TTL
+        errors: list[str] = []
+        for idx, trig in enumerate(cand.triggers):
+            probe = SpaceWatch(
+                space_id=space_id,
+                triggers=(trig,),
+                recheck_at_utc=future_check,
+                watching_summary="",
+            )
+            dec = evaluate_watch(probe, ctx, now)
+            if dec.should_wake and dec.reason == WatchWakeReason.TRIGGER:
+                detail = self._describe_satisfied_trigger_state(
+                    trig, entities, certainty, now
+                )
+                errors.append(
+                    f"spaces[{space_id!r}].watch.triggers[{idx}] ({trig.describe()}) "
+                    f"is already satisfied right now ({detail}). Either reflect this "
+                    "live state in the schedule, add a longer for_minutes debounce, "
+                    "or emit only future exception triggers that are NOT currently satisfied."
+                )
+        return errors
+
+    def is_watch_still_triggered(
+        self, space_id: str, watch: SpaceWatch, *, now_utc: datetime | None = None
+    ) -> bool:
+        """Return True if `watch`'s triggers still match live state for `space_id`."""
+        if space_id not in self._spaces or not watch.triggers:
+            return False
+        now = now_utc or datetime.now(UTC)
+        return bool(
+            self.find_already_satisfied_triggers(
+                space_id,
+                {
+                    "triggers": [t.to_dict() for t in watch.triggers],
+                    "recheck_at": None,
+                    "watching_summary": watch.watching_summary,
+                },
+                now_utc=now,
+            )
+        )
+
+    @staticmethod
+    def _describe_satisfied_trigger_state(
+        trig: WatchTrigger,
+        entities: Mapping[str, EntitySnapshot],
+        certainty: SpaceCertainty,
+        now_utc: datetime,
+    ) -> str:
+        leaves = trig.leaves if isinstance(trig, AllOfTrigger) else (trig,)
+        parts: list[str] = []
+        for leaf in leaves:
+            if isinstance(leaf, (EntityTrigger, NumericTrigger)):
+                snap = entities.get(leaf.entity_id)
+                if snap is not None:
+                    dur = (
+                        f" for {max(0, int((now_utc - snap.last_changed_utc).total_seconds() // 60))}m"
+                        if snap.last_changed_utc is not None
+                        else ""
+                    )
+                    parts.append(f"{leaf.entity_id}={snap.state!r}{dur}")
+            elif isinstance(leaf, CertaintyTrigger):
+                score = (
+                    certainty.occupied
+                    if leaf.axis == CertaintyAxis.OCCUPIED
+                    else certainty.unoccupied
+                )
+                parts.append(f"certainty.{leaf.axis.value}={score}")
+            else:
+                parts.append(leaf.describe())
+        return ", ".join(parts) if parts else "live condition already met"
+
     # -----------------------------------------------------------------------
     # Watch Installation, Renewal & Retry Leases
     # -----------------------------------------------------------------------
@@ -524,7 +883,21 @@ class WatchManager:
         watch = parsed.watch
         warnings = list(parsed.warnings)
 
-        # Install temporarily so tracker seeding + dry-run use the new watch's entity scope
+        # Install temporarily so tracker seeding + dry-run use the new watch's entity scope.
+        # Clear any stale hysteresis-held tracker state for this space's newly installed triggers
+        # so installing a fresh watch never inherits a prior watch's in-band latch.
+        other_num_keys = {
+            (nt.entity_id, nt.threshold_key)
+            for sid, other_rt in self._spaces.items()
+            if sid != space_id
+            for nt in other_rt.watch.referenced_numeric_triggers()
+        }
+        for nt in watch.referenced_numeric_triggers():
+            if (nt.entity_id, nt.threshold_key) not in other_num_keys:
+                self._numeric_tracker.drop(nt.entity_id, nt.threshold_key)
+        for ct in watch.referenced_certainty_triggers():
+            self._certainty_tracker.drop(space_id, ct.threshold_key)
+
         self._cancel_space_timers(rt)
         rt.watch = watch
         self._sync_subscriptions_and_trackers(now)
@@ -594,7 +967,10 @@ class WatchManager:
                 self._sync_subscriptions_and_trackers(now)
 
         rt.previous_warnings = tuple(warnings)
-        self._schedule_initial_timer(space_id, now)
+        if self._on_watch_persisted is not None:
+            self._on_watch_persisted(space_id, watch)
+        if not self._startup_deferred:
+            self._schedule_initial_timer(space_id, now)
         return WatchParseResult(
             watch=watch,
             warnings=tuple(warnings),
@@ -628,7 +1004,10 @@ class WatchManager:
             is_safety_ceiling=True,
             created_at_utc=now,
         )
-        self._schedule_initial_timer(space_id, now)
+        if self._on_watch_persisted is not None:
+            self._on_watch_persisted(space_id, rt.watch)
+        if not self._startup_deferred:
+            self._schedule_initial_timer(space_id, now)
         return rt.watch
 
     def ensure_timer_armed(
@@ -658,7 +1037,10 @@ class WatchManager:
                 is_safety_ceiling=True,
                 created_at_utc=now,
             )
-            self._schedule_initial_timer(space_id, now)
+            if self._on_watch_persisted is not None:
+                self._on_watch_persisted(space_id, rt.watch)
+            if not self._startup_deferred:
+                self._schedule_initial_timer(space_id, now)
         elif rt.watch.recheck_at_utc <= now:
             self.arm_retry_lease(space_id, delay=AI_FAILED_RETRY_LEASE, now_utc=now)
         else:
@@ -686,12 +1068,52 @@ class WatchManager:
             is_safety_ceiling=False,
             created_at_utc=now,
         )
-        self._schedule_initial_timer(space_id, now)
+        # Intentionally do NOT persist ephemeral AI-outage retry leases so restarts restore the real watch
+        if not self._startup_deferred:
+            self._schedule_initial_timer(space_id, now)
         return rt.watch
 
     # -----------------------------------------------------------------------
     # Signal Hygiene, Registry Listeners & Coalescing
     # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _record_numeric_history(
+        hyg: _EntityHygiene, state: str, at_utc: datetime
+    ) -> None:
+        """Append a state transition to internal numeric_history with 1-min order-preserving thinning.
+
+        Keeps up to 4 points per UTC minute bucket (`first`, `min`, `max`, `last`) in true
+        chronological order without mutating timestamps, so closing states and mid-minute
+        excursions are never inverted while 5s smart plugs never evict multi-hour history.
+        """
+        new_tr = EntityTransition(state=state, at_utc=at_utc)
+        new_num = _parse_float(state)
+        hist = hyg.numeric_history
+        if new_num is None:
+            hist.append(new_tr)
+            return
+
+        bucket = int(at_utc.timestamp()) // 60
+        bucket_items: list[tuple[float, EntityTransition]] = []
+        while hist:
+            tail = hist[-1]
+            t_num = _parse_float(tail.state)
+            if t_num is None or int(tail.at_utc.timestamp()) // 60 != bucket:
+                break
+            bucket_items.append((t_num, hist.pop()))
+        bucket_items.reverse()
+        bucket_items.append((new_num, new_tr))
+
+        if len(bucket_items) <= 4:
+            for _num, tr in bucket_items:
+                hist.append(tr)
+            return
+
+        min_idx = min(range(len(bucket_items)), key=lambda i: bucket_items[i][0])
+        max_idx = max(range(len(bucket_items)), key=lambda i: bucket_items[i][0])
+        for idx in sorted({0, min_idx, max_idx, len(bucket_items) - 1}):
+            hist.append(bucket_items[idx][1])
 
     def _seed_entity_hygiene(self, entity_id: str, now_utc: datetime) -> None:
         if entity_id in self._hygiene:
@@ -701,8 +1123,10 @@ class WatchManager:
         if st is not None:
             norm = str(st.state).strip().lower()
             if norm not in INVALID_ENTITY_STATES:
+                changed_at = _state_last_changed_utc(st, now_utc)
                 hyg.last_valid_state = norm
-                hyg.last_valid_changed_utc = _state_last_changed_utc(st, now_utc)
+                hyg.last_valid_changed_utc = changed_at
+                self._record_numeric_history(hyg, norm, changed_at)
             else:
                 hyg.unavailable_since_utc = now_utc
         self._hygiene[entity_id] = hyg
@@ -743,14 +1167,15 @@ class WatchManager:
                 )
                 is_stale_unavail = False
         else:
+            st_changed = _state_last_changed_utc(st, now_utc)
             if (
                 hyg is not None
                 and hyg.last_valid_state == raw_state
                 and hyg.last_valid_changed_utc is not None
             ):
-                changed_utc = hyg.last_valid_changed_utc
+                changed_utc = min(hyg.last_valid_changed_utc, st_changed)
             else:
-                changed_utc = _state_last_changed_utc(st, now_utc)
+                changed_utc = st_changed
 
         attrs = st.attributes if st is not None else {}
         dev_class = (
@@ -891,8 +1316,9 @@ class WatchManager:
         self._numeric_tracker.prune(active_num_keys)
         self._certainty_tracker.prune(active_cert_keys)
         self._sync_registry_listeners()
-        for space_id in self._spaces:
-            self._refresh_trackers_for_space(space_id, now_utc)
+        if not self._startup_deferred:
+            for space_id in self._spaces:
+                self._refresh_trackers_for_space(space_id, now_utc)
 
     def _refresh_trackers_for_space(self, space_id: str, now_utc: datetime) -> None:
         """Update numeric and certainty threshold side-trackers BEFORE evaluate_watch."""
@@ -904,6 +1330,14 @@ class WatchManager:
             val = (
                 snap.numeric_value if snap.state not in INVALID_ENTITY_STATES else None
             )
+            hyg = self._hygiene.get(ntrig.entity_id)
+            init_num_utc = estimate_numeric_entered_utc(
+                snap,
+                now_utc,
+                above=ntrig.above,
+                below=ntrig.below,
+                history=hyg.numeric_history if hyg is not None else None,
+            )
             self._numeric_tracker.update(
                 ntrig.entity_id,
                 ntrig.threshold_key,
@@ -912,16 +1346,33 @@ class WatchManager:
                 below=ntrig.below,
                 now_utc=now_utc,
                 hysteresis=_numeric_hysteresis(ntrig.above, ntrig.below),
+                initial_entered_utc=init_num_utc,
             )
 
         cert_triggers = rt.watch.referenced_certainty_triggers()
         if cert_triggers:
-            cert = self.get_space_certainty(space_id, now_utc=now_utc)
+            cert_snaps = self._collect_certainty_snapshots(space_id, now_utc)
+            alarm_state = self._get_alarm_state()
+            alarm_changed = (
+                self._get_alarm_last_changed()
+                if self._get_alarm_last_changed is not None
+                else None
+            )
+            cert = compute_space_certainty(cert_snaps, now_utc, alarm_state=alarm_state)
             for ctrig in cert_triggers:
                 score = (
                     cert.occupied
                     if ctrig.axis == CertaintyAxis.OCCUPIED
                     else cert.unoccupied
+                )
+                init_cert_utc = estimate_certainty_entered_utc(
+                    cert_snaps,
+                    now_utc,
+                    axis=ctrig.axis,
+                    above=ctrig.above,
+                    below=ctrig.below,
+                    alarm_state=alarm_state,
+                    alarm_last_changed_utc=alarm_changed,
                 )
                 self._certainty_tracker.update(
                     space_id,
@@ -931,6 +1382,7 @@ class WatchManager:
                     below=ctrig.below,
                     now_utc=now_utc,
                     hysteresis=0.0,
+                    initial_entered_utc=init_cert_utc,
                 )
 
     def _build_eval_context(
@@ -1012,15 +1464,21 @@ class WatchManager:
         self._seed_entity_hygiene(entity_id, now_utc)
         hyg = self._hygiene[entity_id]
 
-        # 0. Newly-registered entity (old_state is None): seed hygiene & arm pending timers only
+        # 0. Newly-registered entity (old_state is None): seed hygiene; eval active AI watches
         if old_state is None:
             if new_val not in INVALID_ENTITY_STATES:
+                changed_at = _state_last_changed_utc(new_state, now_utc)
                 hyg.last_valid_state = new_val
-                hyg.last_valid_changed_utc = _state_last_changed_utc(new_state, now_utc)
+                hyg.last_valid_changed_utc = changed_at
                 hyg.unavailable_since_utc = None
                 hyg.grace_expired = False
+                self._record_numeric_history(hyg, new_val, changed_at)
                 for sid in list(self._entity_to_spaces.get(entity_id, ())):
-                    self._schedule_initial_timer(sid, now_utc)
+                    rt = self._spaces.get(sid)
+                    if rt is not None and not rt.watch.is_default:
+                        self._schedule_coalesced_eval(sid)
+                    else:
+                        self._schedule_initial_timer(sid, now_utc)
             return
 
         old_val = str(old_state.state).strip().lower()
@@ -1046,6 +1504,9 @@ class WatchManager:
                     if h is not None:
                         h.grace_cancel = None
                         h.grace_expired = True
+                        self._record_numeric_history(
+                            h, STATE_UNAVAILABLE, datetime.now(UTC)
+                        )
                     for sid in list(self._entity_to_spaces.get(_eid, ())):
                         self._schedule_coalesced_eval(sid)
 
@@ -1068,13 +1529,20 @@ class WatchManager:
             prev_valid = hyg.last_valid_state
             hyg.last_valid_state = new_val
             if not had_prior_valid:
-                hyg.last_valid_changed_utc = _state_last_changed_utc(new_state, now_utc)
+                changed_at = _state_last_changed_utc(new_state, now_utc)
+                hyg.last_valid_changed_utc = changed_at
+                self._record_numeric_history(hyg, new_val, changed_at)
                 for sid in list(self._entity_to_spaces.get(entity_id, ())):
-                    self._schedule_initial_timer(sid, now_utc)
+                    rt = self._spaces.get(sid)
+                    if rt is not None and not rt.watch.is_default:
+                        self._schedule_coalesced_eval(sid)
+                    else:
+                        self._schedule_initial_timer(sid, now_utc)
                 return
             if prev_valid != new_val or was_grace_expired:
                 hyg.last_valid_changed_utc = now_utc
                 hyg.transitions.append(EntityTransition(state=new_val, at_utc=now_utc))
+                self._record_numeric_history(hyg, new_val, now_utc)
             # Always re-evaluate affected spaces on recovery from unavailable
             for sid in list(self._entity_to_spaces.get(entity_id, ())):
                 self._schedule_coalesced_eval(sid)
@@ -1088,6 +1556,7 @@ class WatchManager:
             hyg.grace_cancel = None
         hyg.last_valid_state = new_val
         hyg.last_valid_changed_utc = now_utc
+        self._record_numeric_history(hyg, new_val, now_utc)
 
         # For numeric-only watched entities (e.g. wattage sensors), suppress transition-history
         # spam and 5s eval churn when wattage wobbles without crossing any watched threshold side.
@@ -1119,6 +1588,8 @@ class WatchManager:
     @callback
     def _schedule_coalesced_eval(self, space_id: str) -> None:
         """Coalesce multi-sensor / multi-bulb bursts over 5s (fixed window, no starvation)."""
+        if self._startup_deferred:
+            return
         rt = self._spaces.get(space_id)
         if rt is None or rt.coalesce_cancel is not None:
             return
@@ -1138,6 +1609,8 @@ class WatchManager:
 
     def _schedule_initial_timer(self, space_id: str, now_utc: datetime) -> None:
         """Schedule the next point-in-time evaluation without firing an immediate wake."""
+        if self._startup_deferred:
+            return
         rt = self._spaces.get(space_id)
         if rt is None:
             return

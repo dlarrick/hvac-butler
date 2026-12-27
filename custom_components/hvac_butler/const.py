@@ -8,7 +8,10 @@ from typing import Any
 
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
 from homeassistant.components.climate import HVACMode
-from homeassistant.components.media_player import MediaPlayerState
+from homeassistant.components.media_player import (
+    MediaPlayerDeviceClass,
+    MediaPlayerState,
+)
 from homeassistant.components.weather.const import (
     ATTR_CONDITION_CLEAR_NIGHT,
     ATTR_CONDITION_CLOUDY,
@@ -434,6 +437,21 @@ INVALID_ENTITY_STATES: frozenset[str] = frozenset(
     {STATE_UNKNOWN, STATE_UNAVAILABLE, "none", ""}
 )
 ACTIVE_PRESENCE_STATES: frozenset[str] = frozenset({STATE_ON, MediaPlayerState.PLAYING})
+TV_LIKE_MEDIA_PLAYER_DEVICE_CLASSES: frozenset[str] = frozenset(
+    {
+        MediaPlayerDeviceClass.TV,
+        MediaPlayerDeviceClass.PROJECTOR,
+    }
+)
+MEDIA_PLAYER_PLAYING_STATES: tuple[str, ...] = (
+    MediaPlayerState.PLAYING,
+    MediaPlayerState.BUFFERING,
+)
+MEDIA_PLAYER_TV_ACTIVE_STATES: tuple[str, ...] = (
+    MediaPlayerState.PLAYING,
+    MediaPlayerState.BUFFERING,
+    MediaPlayerState.ON,
+)
 SUPPLEMENTAL_PRESENCE_DOMAINS: frozenset[str] = frozenset(
     {
         Platform.LIGHT,
@@ -491,6 +509,9 @@ REGISTRY_REFRESH_DEBOUNCE = timedelta(seconds=2)
 RECENT_TRANSITIONS_WINDOW = timedelta(minutes=60)
 MAX_RECENT_TRANSITIONS = 12
 AI_FAILED_RETRY_LEASE = timedelta(minutes=15)
+RECENT_ENDED_EVENT_GRACE = timedelta(minutes=45)
+STARTUP_WATCH_SETTLE_DELAY = timedelta(seconds=10)
+STARTUP_WATCH_MAX_WAIT = timedelta(seconds=90)
 BASELINE_SCHEDULE_POLL_INTERVAL = timedelta(minutes=5)
 TEMP_DRIFT_INDOOR_F = 2.0
 TEMP_DRIFT_OUTDOOR_F = 12.0

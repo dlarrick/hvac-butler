@@ -15,8 +15,13 @@ from homeassistant.components.climate import HVACMode
 from homeassistant.components.persistent_notification import (
     DOMAIN as PERSISTENT_NOTIFICATION_DOMAIN,
 )
-from homeassistant.const import ATTR_ENTITY_ID, CONF_NAME, Platform
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    CONF_NAME,
+    EVENT_HOMEASSISTANT_STARTED,
+    Platform,
+)
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import (
@@ -104,6 +109,8 @@ from .const import (
     NIGHTLY_PLAN_HOUR,
     NIGHTLY_PLAN_MINUTE,
     PLAN_MAX_AGE,
+    STARTUP_WATCH_MAX_WAIT,
+    STARTUP_WATCH_SETTLE_DELAY,
     TIMER_COALESCE_WINDOW_SECONDS,
     BriefingMode,
     ButlerStatus,
@@ -130,9 +137,11 @@ from .schedule_store import (
 )
 from .schedule_utils import ScheduleBlock
 from .telemetry import ButlerTelemetryStore
+from .watch_engine import SpaceWatch
 from .watch_manager import (
     SpaceWatchConfig,
     WatchManager,
+    WatchStore,
     WatchWakeEvent,
 )
 from .weather_runtime import WeatherRuntime
@@ -248,8 +257,11 @@ class HvacButlerCoordinator:
         # Listeners, watch manager, anti-spam fingerprints, and observer callbacks
         self._unloaded: bool = False
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._watch_save_task: asyncio.Task[Any] | None = None
+        self._watch_save_dirty: bool = False
         self._unsub_listeners: list[Callable[[], None]] = []
         self._deferred_cancels: dict[str, Callable[[], None]] = {}
+        self._last_wake_watch_by_space: dict[str, SpaceWatch] = {}
         self._last_intraday_by_space: dict[str, datetime] = {}
         self._last_ai_fingerprint_by_space: dict[str, dict[str, Any]] = {}
         self._baseline_schedule_fingerprints: dict[str, tuple[Any, ...]] = {}
@@ -261,7 +273,10 @@ class HvacButlerCoordinator:
         self._calendar_boundary_token: int = 0
         self._next_calendar_boundary_utc: datetime | None = None
         self._schedule_write_lock = asyncio.Lock()
-        self._nightly_plan_lock = asyncio.Lock()
+        self._planning_lock = asyncio.Lock()
+        self._startup_unsubs: list[Callable[[], None]] = []
+        self._startup_cap_cancel: Callable[[], None] | None = None
+        self._startup_settle_cancel: Callable[[], None] | None = None
         self._ai_outage_started_utc: datetime | None = None
         self._ai_outage_issue_active: bool = False
         self._ai_issue_verified_clear: bool = False
@@ -291,10 +306,13 @@ class HvacButlerCoordinator:
             almanac_store=self.almanac_store,
             on_tool_call=self.telemetry.record_tool_call,
         )
+        self.watch_store = WatchStore(hass)
         self.watch_manager = WatchManager(
             hass,
             self._handle_watch_wake,
             get_alarm_state=self._get_current_alarm_state,
+            get_alarm_last_changed=self._get_current_alarm_last_changed,
+            on_watch_persisted=self._handle_watch_persisted,
         )
         self._calendar_scan_lock = asyncio.Lock()
         self._startup_scan_cancel: Callable[[], None] | None = None
@@ -764,12 +782,21 @@ class HvacButlerCoordinator:
         weather_recovered: bool = False,
     ) -> None:
         """Re-run the macro-planner to refresh the Plan, then immediately reconcile live intraday state."""
-        ran = await self.async_run_nightly_plan(weather_recovered=weather_recovered)
-        if ran and not self._unloaded:
-            await self.async_run_intraday_revision(
-                trigger_event=trigger_event,
-                bypass_cooldown=True,
+        async with self._planning_lock:
+            if self._unloaded:
+                return
+            if weather_recovered and not self._weather_degraded:
+                return
+            if weather_recovered:
+                self._disarm_weather_recovery_listener()
+            ran = await self._async_run_nightly_plan_locked(
+                manual=False, weather_recovered=weather_recovered
             )
+            if ran and not self._unloaded:
+                await self._async_run_intraday_revision_locked(
+                    trigger_event=trigger_event,
+                    bypass_cooldown=True,
+                )
 
     async def async_delete_calendar_event(
         self,
@@ -881,6 +908,7 @@ class HvacButlerCoordinator:
         await self.almanac_store.async_load()
         await self.external_calendars.async_load()
         await self.telemetry.async_load()
+        await self.watch_store.async_load()
         has_fusion = is_hvac_fusion_installed(self.hass)
         await self.calendar_store.async_seed_initial_checkin_if_needed(
             has_fusion=has_fusion,
@@ -965,7 +993,16 @@ class HvacButlerCoordinator:
                     ),
                 )
             )
-        self.watch_manager.configure(watch_configs)
+        await self.watch_store.async_prune_spaces(
+            {cfg.space_id for cfg in watch_configs}
+        )
+        persisted_watches = self.watch_store.get_persisted_watches()
+        self.watch_manager.configure(
+            watch_configs,
+            persisted_watches=persisted_watches,
+            defer_arming=True,
+        )
+        self._init_startup_watch_gate()
 
         # 5. Debounced baseline schedule edit monitor (catches occupied/unoccupied edits)
         await self._async_seed_baseline_fingerprints()
@@ -1007,6 +1044,7 @@ class HvacButlerCoordinator:
         for unsub in self._unsub_listeners:
             unsub()
         self._unsub_listeners.clear()
+        self._cancel_startup_watch_gate()
 
         self.watch_manager.clear()
         self._last_ai_fingerprint_by_space.clear()
@@ -1017,6 +1055,7 @@ class HvacButlerCoordinator:
         for cancel in self._deferred_cancels.values():
             cancel()
         self._deferred_cancels.clear()
+        self._last_wake_watch_by_space.clear()
 
         if self._startup_scan_cancel is not None:
             self._startup_scan_cancel()
@@ -1029,6 +1068,14 @@ class HvacButlerCoordinator:
             self._calendar_boundary_cancel = None
         self._calendar_boundary_token += 1
         self._next_calendar_boundary_utc = None
+
+        if self._watch_save_task is not None:
+            pending_save = self._watch_save_task
+            self._watch_save_task = None
+            await asyncio.gather(pending_save, return_exceptions=True)
+        if self._watch_save_dirty:
+            self._watch_save_dirty = False
+            await self.watch_store.async_flush()
 
         if self._background_tasks:
             pending = list(self._background_tasks)
@@ -1043,6 +1090,144 @@ class HvacButlerCoordinator:
             )
         self._registered_fusion_climates.clear()
 
+    async def _async_flush_watches_loop(self) -> None:
+        """Coalesced persistence flush loop so rapid multi-space watch updates write cleanly."""
+        try:
+            while self._watch_save_dirty:
+                self._watch_save_dirty = False
+                await self.watch_store.async_flush()
+        finally:
+            self._watch_save_task = None
+            if self._watch_save_dirty and not self._unloaded:
+                task = self.hass.async_create_task(self._async_flush_watches_loop())
+                self._watch_save_task = None if task.done() else task
+
+    @callback
+    def _handle_watch_persisted(self, space_id: str, watch: SpaceWatch) -> None:
+        """Stage updated per-space watch in memory and schedule a coalesced disk flush."""
+        self.watch_store.stage_watch(space_id, watch)
+        self._watch_save_dirty = True
+        if (
+            self._watch_save_task is None or self._watch_save_task.done()
+        ) and not self._unloaded:
+            task = self.hass.async_create_task(self._async_flush_watches_loop())
+            self._watch_save_task = None if task.done() else task
+
+    def _cancel_startup_watch_gate(self) -> None:
+        for unsub in self._startup_unsubs:
+            unsub()
+        self._startup_unsubs.clear()
+        if self._startup_cap_cancel is not None:
+            self._startup_cap_cancel()
+            self._startup_cap_cancel = None
+        if self._startup_settle_cancel is not None:
+            self._startup_settle_cancel()
+            self._startup_settle_cancel = None
+
+    def _get_required_startup_entities(self) -> set[str]:
+        required = set(self.watch_manager.get_required_startup_entities())
+        alarm_eid = str(self.config.get(CONF_ALARM_ENTITY) or "").strip().lower()
+        if alarm_eid:
+            required.add(alarm_eid)
+        for space_conf in self.spaces:
+            climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip().lower()
+            if climate_eid:
+                required.add(climate_eid)
+        return required
+
+    def _get_offline_startup_entities(self) -> set[str]:
+        offline: set[str] = set()
+        for eid in self._get_required_startup_entities():
+            st = self.hass.states.get(eid)
+            if st is None or str(st.state).strip().lower() in INVALID_ENTITY_STATES:
+                offline.add(eid)
+        return offline
+
+    def _init_startup_watch_gate(self) -> None:
+        """Gate watch activation during HA boot until started + entities online; hot-reload activates immediately."""
+        if self.hass.state == CoreState.running:
+            # HA is already running (hot reload / Options Flow save): never deafen spaces for 90s
+            # over a dead sensor; activate immediately against current live states.
+            self.watch_manager.activate_after_startup()
+            return
+
+        @callback
+        def _on_ha_started(_event: Event) -> None:
+            # async_listen_once already removed this listener before invoking callback
+            self._startup_unsubs.clear()
+            if not self._unloaded:
+                self._begin_startup_entity_wait()
+
+        self._startup_unsubs.append(
+            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
+        )
+
+    @callback
+    def _begin_startup_entity_wait(self) -> None:
+        """Wait for all climate, alarm & watch entities to come online (capped at 90s), then settle 10s."""
+        if self._unloaded:
+            return
+        self._cancel_startup_watch_gate()
+        required = self._get_required_startup_entities()
+        if not self._get_offline_startup_entities():
+            self._arm_startup_settle_timer()
+            return
+
+        @callback
+        def _on_entity_state(_event: Event) -> None:
+            if self._unloaded:
+                return
+            if not self._get_offline_startup_entities():
+                self._arm_startup_settle_timer()
+
+        self._startup_unsubs.append(
+            async_track_state_change_event(
+                self.hass, sorted(required), _on_entity_state
+            )
+        )
+
+        @callback
+        def _on_max_wait(_now: datetime) -> None:
+            self._startup_cap_cancel = None
+            if not self._unloaded:
+                _LOGGER.debug(
+                    "Startup readiness cap (%ss) elapsed with offline entities %s; activating watches",
+                    int(STARTUP_WATCH_MAX_WAIT.total_seconds()),
+                    sorted(self._get_offline_startup_entities()),
+                )
+                self._cancel_startup_watch_gate()
+                self.watch_manager.activate_after_startup()
+
+        self._startup_cap_cancel = async_call_later(
+            self.hass,
+            STARTUP_WATCH_MAX_WAIT.total_seconds(),
+            _on_max_wait,
+        )
+
+    @callback
+    def _arm_startup_settle_timer(self) -> None:
+        """Schedule brief settle window before activating restored watches."""
+        if self._unloaded or self._startup_settle_cancel is not None:
+            return
+        for unsub in self._startup_unsubs:
+            unsub()
+        self._startup_unsubs.clear()
+        if self._startup_cap_cancel is not None:
+            self._startup_cap_cancel()
+            self._startup_cap_cancel = None
+
+        @callback
+        def _on_settle(_now: datetime) -> None:
+            self._startup_settle_cancel = None
+            if not self._unloaded:
+                self.watch_manager.activate_after_startup()
+
+        self._startup_settle_cancel = async_call_later(
+            self.hass,
+            STARTUP_WATCH_SETTLE_DELAY.total_seconds(),
+            _on_settle,
+        )
+
     def _get_current_alarm_state(self) -> str | None:
         """Return normalized live alarm state, or None if unconfigured/unavailable."""
         alarm_eid = self.config.get(CONF_ALARM_ENTITY)
@@ -1053,6 +1238,20 @@ class HvacButlerCoordinator:
             return None
         val = str(alarm_st.state).strip().lower()
         return None if val in INVALID_ENTITY_STATES else val
+
+    def _get_current_alarm_last_changed(self) -> datetime | None:
+        """Return UTC last_changed timestamp of the configured alarm entity, if valid."""
+        alarm_eid = self.config.get(CONF_ALARM_ENTITY)
+        if not alarm_eid:
+            return None
+        alarm_st = self.hass.states.get(alarm_eid)
+        if alarm_st is None or alarm_st.last_changed is None:
+            return None
+        val = str(alarm_st.state).strip().lower()
+        if val in INVALID_ENTITY_STATES:
+            return None
+        lc = alarm_st.last_changed
+        return lc.astimezone(UTC) if lc.tzinfo is not None else lc.replace(tzinfo=UTC)
 
     def _get_spaces_by_id(self) -> dict[str, dict[str, Any]]:
         """Return configured spaces mapped by derived canonical space_id."""
@@ -1641,10 +1840,55 @@ class HvacButlerCoordinator:
                 return
 
         trigger = wake_event.to_trigger_dict()
+        self._last_wake_watch_by_space[s_id] = wake_event.watch
         self._spawn_task(
             self._async_dispatch_watch_intraday(
                 s_id, trigger=trigger, bypass_cooldown=bypass
             )
+        )
+
+    @callback
+    def _schedule_deferred_watch_dispatch(
+        self,
+        space_id: str,
+        trigger: dict[str, Any],
+        delay_seconds: float,
+        *,
+        source_watch: SpaceWatch | None = None,
+    ) -> None:
+        """Defer an already-fired watch wake whose queued run hit cooldown inside _planning_lock."""
+        if self._unloaded:
+            return
+        if prev_def := self._deferred_cancels.pop(space_id, None):
+            prev_def()
+
+        @callback
+        def _redispatch_after_cooldown(
+            _now: datetime,
+            _sid: str = space_id,
+            _trig: dict[str, Any] = trigger,
+            _src_watch: SpaceWatch | None = source_watch,
+        ) -> None:
+            self._deferred_cancels.pop(_sid, None)
+            if self._unloaded:
+                return
+            if (
+                _src_watch is not None
+                and not self.watch_manager.is_watch_still_triggered(_sid, _src_watch)
+            ):
+                _LOGGER.debug(
+                    "Skipping stale deferred watch dispatch for %s (trigger no longer satisfied)",
+                    _sid,
+                )
+                return
+            self._spawn_task(
+                self._async_dispatch_watch_intraday(
+                    _sid, trigger=_trig, bypass_cooldown=False
+                )
+            )
+
+        self._deferred_cancels[space_id] = async_call_later(
+            self.hass, max(1.0, delay_seconds), _redispatch_after_cooldown
         )
 
     async def _async_dispatch_watch_intraday(
@@ -1662,7 +1906,7 @@ class HvacButlerCoordinator:
                 self.watch_manager.ensure_timer_armed(space_id)
 
     async def _async_handle_lease_expired(self, wake_event: WatchWakeEvent) -> None:
-        """Anti-spam guard for safety-ceiling expirations: silently renew if nothing changed."""
+        """Anti-spam guard for safety-ceiling expirations: serialized under _planning_lock."""
         if self._unloaded:
             return
         s_id = wake_event.space_id
@@ -1671,90 +1915,99 @@ class HvacButlerCoordinator:
             return
 
         try:
-            now_local = dt_util.now()
-            now_utc = dt_util.as_utc(now_local)
-            current_day = DAYS_OF_WEEK[now_local.weekday()]
-            tomorrow_day = DAYS_OF_WEEK[(now_local.weekday() + 1) % 7]
-            butler_eid = self.butler_schedules.get(s_id)
-            butler_week = (
-                await async_read_schedule(self.hass, butler_eid)
-                if butler_eid
-                else {day: [] for day in DAYS_OF_WEEK}
-            )
-            if self._unloaded:
-                return
-            today_blocks = butler_week.get(current_day, [])
-            tomorrow_blocks = butler_week.get(tomorrow_day, [])
-            next_bnd_utc = self._next_schedule_boundary_utc(
-                today_blocks, now_local, tomorrow_blocks=tomorrow_blocks
-            )
+            async with self._planning_lock:
+                if self._unloaded:
+                    return
+                # Abort if another run (e.g., 21:00 Nightly) already replaced this space's watch
+                if self.watch_manager.get_space_watch(s_id) is not wake_event.watch:
+                    return
 
-            climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
-            curr_temp, _preset, _modes, _locked = (
-                self._get_climate_info(climate_eid)
-                if climate_eid
-                else (None, None, list(DEFAULT_HVAC_MODES), False)
-            )
-            curr_temp_degraded, _ = (
-                self._get_climate_temp_quality(climate_eid)
-                if climate_eid
-                else (False, None)
-            )
-            outdoor_temp: float | None = None
-            for weather_eid in self.configured_weather_entities:
-                w_st = self.hass.states.get(weather_eid)
-                if (
-                    w_st is not None
-                    and str(w_st.state).strip().lower() not in INVALID_ENTITY_STATES
-                ):
-                    parsed_out = parse_finite_float(w_st.attributes.get("temperature"))
-                    if parsed_out is not None:
-                        outdoor_temp = parsed_out
-                        break
-
-            end_of_today = (now_local + timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            today_cal = [
-                ev.to_planner_dict()
-                for ev in self.calendar_store.get_events_in_range(
-                    now_local, end_of_today
+                now_local = dt_util.now()
+                now_utc = dt_util.as_utc(now_local)
+                current_day = DAYS_OF_WEEK[now_local.weekday()]
+                tomorrow_day = DAYS_OF_WEEK[(now_local.weekday() + 1) % 7]
+                butler_eid = self.butler_schedules.get(s_id)
+                butler_week = (
+                    await async_read_schedule(self.hass, butler_eid)
+                    if butler_eid
+                    else {day: [] for day in DAYS_OF_WEEK}
                 )
-                if ev.affected_space_ids() is None
-                or s_id in (ev.affected_space_ids() or ())
-            ]
-            curr_fp = self._build_space_fingerprint(
-                space_id=s_id,
-                current_day=current_day,
-                unsliced_today_blocks=today_blocks,
-                alarm_state=self._get_current_alarm_state(),
-                calendar_events=today_cal,
-                indoor_temp=curr_temp,
-                outdoor_temp=outdoor_temp,
-                now_utc=now_utc,
-                indoor_temp_degraded=curr_temp_degraded,
-            )
-            prev_fp = self._last_ai_fingerprint_by_space.get(s_id)
-            if self._is_fingerprint_materially_unchanged(prev_fp, curr_fp):
-                _LOGGER.debug(
-                    "Safety lease expired for %s with no material changes; renewing silently",
-                    s_id,
+                if self._unloaded:
+                    return
+                today_blocks = butler_week.get(current_day, [])
+                tomorrow_blocks = butler_week.get(tomorrow_day, [])
+                next_bnd_utc = self._next_schedule_boundary_utc(
+                    today_blocks, now_local, tomorrow_blocks=tomorrow_blocks
                 )
-                self.watch_manager.renew_safety_lease(
-                    s_id, next_boundary_utc=next_bnd_utc, now_utc=datetime.now(UTC)
+
+                climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
+                curr_temp, _preset, _modes, _locked = (
+                    self._get_climate_info(climate_eid)
+                    if climate_eid
+                    else (None, None, list(DEFAULT_HVAC_MODES), False)
                 )
-                return
+                curr_temp_degraded, _ = (
+                    self._get_climate_temp_quality(climate_eid)
+                    if climate_eid
+                    else (False, None)
+                )
+                outdoor_temp: float | None = None
+                for weather_eid in self.configured_weather_entities:
+                    w_st = self.hass.states.get(weather_eid)
+                    if (
+                        w_st is not None
+                        and str(w_st.state).strip().lower() not in INVALID_ENTITY_STATES
+                    ):
+                        parsed_out = parse_finite_float(
+                            w_st.attributes.get("temperature")
+                        )
+                        if parsed_out is not None:
+                            outdoor_temp = parsed_out
+                            break
 
-            remaining = self._cooldown_remaining_seconds(s_id)
-            if remaining > 0:
-                self._schedule_deferred_watch_recheck(s_id, remaining + 1.0)
-                return
+                end_of_today = (now_local + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                today_cal = [
+                    ev.to_planner_dict()
+                    for ev in self.calendar_store.get_events_in_range(
+                        now_local, end_of_today
+                    )
+                    if ev.affected_space_ids() is None
+                    or s_id in (ev.affected_space_ids() or ())
+                ]
+                curr_fp = self._build_space_fingerprint(
+                    space_id=s_id,
+                    current_day=current_day,
+                    unsliced_today_blocks=today_blocks,
+                    alarm_state=self._get_current_alarm_state(),
+                    calendar_events=today_cal,
+                    indoor_temp=curr_temp,
+                    outdoor_temp=outdoor_temp,
+                    now_utc=now_utc,
+                    indoor_temp_degraded=curr_temp_degraded,
+                )
+                prev_fp = self._last_ai_fingerprint_by_space.get(s_id)
+                if self._is_fingerprint_materially_unchanged(prev_fp, curr_fp):
+                    _LOGGER.debug(
+                        "Safety lease expired for %s with no material changes; renewing silently",
+                        s_id,
+                    )
+                    self.watch_manager.renew_safety_lease(
+                        s_id, next_boundary_utc=next_bnd_utc, now_utc=datetime.now(UTC)
+                    )
+                    return
 
-            await self.async_run_intraday_revision(
-                trigger_event=wake_event.to_trigger_dict(),
-                target_space_ids=[s_id],
-                bypass_cooldown=False,
-            )
+                remaining = self._cooldown_remaining_seconds(s_id)
+                if remaining > 0:
+                    self._schedule_deferred_watch_recheck(s_id, remaining + 1.0)
+                    return
+
+                await self._async_run_intraday_revision_locked(
+                    trigger_event=wake_event.to_trigger_dict(),
+                    target_space_ids=[s_id],
+                    bypass_cooldown=False,
+                )
         finally:
             if not self._unloaded and s_id not in self._deferred_cancels:
                 self.watch_manager.ensure_timer_armed(s_id)
@@ -1798,15 +2051,21 @@ class HvacButlerCoordinator:
         *,
         reference_utc: datetime | None = None,
     ) -> list[str]:
-        """Validate AI-emitted per-space `watch` objects (optional `recheck_at`)."""
+        """Validate AI-emitted per-space `watch` objects (syntax + live satisfaction)."""
         return validate_spaces_watches(
             parsed,
             space_ids,
             reference_utc=reference_utc,
+            live_utc=datetime.now(UTC),
             is_known_entity=lambda eid, sid: self.watch_manager.is_known_entity(
                 eid, space_id=sid
             ),
             is_known_area=self.watch_manager.is_known_area,
+            find_satisfied_triggers=lambda sid, raw_w, now_u: (
+                self.watch_manager.find_already_satisfied_triggers(
+                    sid, raw_w, now_utc=now_u
+                )
+            ),
         )
 
     async def _async_call_ai_task(
@@ -1986,7 +2245,7 @@ class HvacButlerCoordinator:
         self, *, manual: bool = False, weather_recovered: bool = False
     ) -> bool:
         """Run the 21:00 Nightly Macro-Planner across all configured spaces."""
-        async with self._nightly_plan_lock:
+        async with self._planning_lock:
             if self._unloaded:
                 return False
             if weather_recovered and not self._weather_degraded:
@@ -2018,7 +2277,23 @@ class HvacButlerCoordinator:
         target_space_ids: list[str] | None = None,
         bypass_cooldown: bool = False,
     ) -> bool:
-        """Run event-driven Intraday Plan-Revision for affected space(s)."""
+        """Run event-driven Intraday Plan-Revision for affected space(s) under planning lock."""
+        async with self._planning_lock:
+            if self._unloaded:
+                return False
+            return await self._async_run_intraday_revision_locked(
+                trigger_event=trigger_event,
+                target_space_ids=target_space_ids,
+                bypass_cooldown=bypass_cooldown,
+            )
+
+    async def _async_run_intraday_revision_locked(
+        self,
+        trigger_event: dict[str, Any],
+        target_space_ids: list[str] | None = None,
+        bypass_cooldown: bool = False,
+    ) -> bool:
+        """Execute the serialized Intraday Plan-Revision body."""
         return await _run_intraday_revision_impl(
             self,
             trigger_event,

@@ -508,7 +508,16 @@ async def test_anti_spam_lease_renewal_and_ai_failure_retry(
             "hvac_modes": ["heat_cool"],
         },
     )
-    await coordinator._async_handle_lease_expired(wake_ev)
+    watch2 = coordinator.watch_manager.get_space_watch("first_floor")
+    assert watch2 is not None
+    wake_ev2 = WatchWakeEvent(
+        space_id="first_floor",
+        reason=WatchWakeReason.LEASE_EXPIRED,
+        matched_trigger="safety lease expired",
+        watch=watch2,
+        certainty=coordinator.watch_manager.get_space_certainty("first_floor"),
+    )
+    await coordinator._async_handle_lease_expired(wake_ev2)
     assert ai_calls == 2
     await coordinator.async_unload()
 
@@ -803,6 +812,12 @@ async def test_midnight_rollover_anti_spam_and_cooldown_never_unwatches_space(
         ]
     )
     now_utc = datetime.now(UTC)
+    mon_night_utc = datetime(
+        2026, 12, 15, 6, 30, tzinfo=UTC
+    )  # 22:30 PST Mon (in 60F block)
+    tue_early_utc = datetime(
+        2026, 12, 15, 8, 5, tzinfo=UTC
+    )  # 00:05 PST Tue (in 60F block)
 
     # 1. Nightly Plan recorded Monday + Tuesday planned schedules -> Tuesday 00:05 matches cleanly!
     prev_fp = coordinator._build_space_fingerprint(
@@ -813,7 +828,7 @@ async def test_midnight_rollover_anti_spam_and_cooldown_never_unwatches_space(
         calendar_events=[],
         indoor_temp=65.0,
         outdoor_temp=35.0,
-        now_utc=now_utc,
+        now_utc=mon_night_utc,
         planned_tomorrow=("tuesday", tue_blocks),
     )
     curr_fp_tue = coordinator._build_space_fingerprint(
@@ -824,7 +839,7 @@ async def test_midnight_rollover_anti_spam_and_cooldown_never_unwatches_space(
         calendar_events=[],
         indoor_temp=65.2,
         outdoor_temp=34.0,
-        now_utc=now_utc,
+        now_utc=tue_early_utc,
     )
     assert (
         coordinator._is_fingerprint_materially_unchanged(prev_fp, curr_fp_tue) is True

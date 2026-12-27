@@ -21,7 +21,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
-from homeassistant.components.media_player import MediaPlayerState
 from homeassistant.const import STATE_OFF, STATE_ON, Platform
 
 from .const import (
@@ -34,10 +33,13 @@ from .const import (
     MAX_WATCH_FOR_MINUTES,
     MAX_WATCH_TRIGGERS,
     MAX_WATCH_TTL,
+    MEDIA_PLAYER_PLAYING_STATES,
+    MEDIA_PLAYER_TV_ACTIVE_STATES,
     MIN_WATCH_RECHECK,
     PRESENCE_OFF_DEBOUNCE_MINUTES,
     PRESENCE_ON_DEBOUNCE_MINUTES,
     SUPPLEMENTAL_PRESENCE_DOMAINS,
+    TV_LIKE_MEDIA_PLAYER_DEVICE_CLASSES,
     WATCHABLE_AREA_DOMAINS,
     AreaCondition,
     CertaintyAxis,
@@ -75,14 +77,28 @@ def _entity_domain(entity_id: str) -> str:
     return entity_id.split(".", 1)[0].lower() if "." in entity_id else ""
 
 
-def is_entity_active(entity_id: str, state: str) -> bool:
+def media_player_active_states(device_class: str | None = None) -> tuple[str, ...]:
+    """Return active states for a media_player entity based on its device_class.
+
+    TVs and projectors (e.g., Android TV Remote, CEC TVs) commonly report `on`/`off`
+    rather than `playing`, whereas smart speakers sit in `on`/`idle`/`paused` while quiet.
+    """
+    dc = (device_class or "").strip().lower()
+    if dc in TV_LIKE_MEDIA_PLAYER_DEVICE_CLASSES:
+        return MEDIA_PLAYER_TV_ACTIVE_STATES
+    return MEDIA_PLAYER_PLAYING_STATES
+
+
+def is_entity_active(
+    entity_id: str, state: str, device_class: str | None = None
+) -> bool:
     """Return True if an entity's lowercase state represents active presence/activity."""
     norm = state.strip().lower()
     if norm in INVALID_ENTITY_STATES:
         return False
     domain = _entity_domain(entity_id)
     if domain == Platform.MEDIA_PLAYER:
-        return norm == MediaPlayerState.PLAYING
+        return norm in media_player_active_states(device_class)
     if domain in (Platform.LIGHT, Platform.SWITCH, Platform.BINARY_SENSOR):
         return norm == STATE_ON
     return norm in ACTIVE_PRESENCE_STATES
@@ -196,6 +212,7 @@ class ThresholdSideTracker:
         below: float | None = None,
         now_utc: datetime,
         hysteresis: float = 0.0,
+        initial_entered_utc: datetime | None = None,
     ) -> datetime | None:
         """Update side state and return UTC entry timestamp if currently matching."""
         now = _ensure_utc(now_utc)
@@ -219,8 +236,15 @@ class ThresholdSideTracker:
 
         entered = (above is None or val > above) and (below is None or val < below)
         if entered:
-            self._state[key] = _ThresholdSideState(matching=True, entered_utc=now)
-            return now
+            entered_at = (
+                min(now, _ensure_utc(initial_entered_utc))
+                if st is None and initial_entered_utc is not None
+                else now
+            )
+            self._state[key] = _ThresholdSideState(
+                matching=True, entered_utc=entered_at
+            )
+            return entered_at
         self._state[key] = _ThresholdSideState(matching=False, entered_utc=None)
         return None
 
@@ -242,6 +266,10 @@ class ThresholdSideTracker:
         for key in list(self._state):
             if key not in active_keys:
                 del self._state[key]
+
+    def drop(self, subject_id: str, threshold_key: str) -> None:
+        """Remove a single tracked threshold entry (e.g. when installing a fresh watch)."""
+        self._state.pop((subject_id, threshold_key), None)
 
     def clear(self) -> None:
         """Clear all tracked threshold states."""
@@ -312,7 +340,7 @@ def _score_sensor(
     elapsed_min: float,
 ) -> tuple[int, int, bool, str]:
     """Return (occupied_score, unoccupied_score, can_prove_vacancy, reason)."""
-    active = is_entity_active(snap.entity_id, snap.state)
+    active = is_entity_active(snap.entity_id, snap.state, snap.device_class)
     mins = int(elapsed_min)
     state_label = snap.state.strip().lower()
 
@@ -486,7 +514,7 @@ def next_certainty_change_utc(
         )
         if profile is None:
             continue
-        active = is_entity_active(snap.entity_id, snap.state)
+        active = is_entity_active(snap.entity_id, snap.state, snap.device_class)
         if axis == CertaintyAxis.OCCUPIED and not active:
             continue
         if axis == CertaintyAxis.UNOCCUPIED and active:
@@ -497,6 +525,204 @@ def next_certainty_change_utc(
             if step_at > now and (earliest is None or step_at < earliest):
                 earliest = step_at
     return earliest
+
+
+def _parse_snapshot_float(snap: EntitySnapshot) -> float | None:
+    if snap.numeric_value is not None and _is_finite_number(snap.numeric_value):
+        return float(snap.numeric_value)
+    try:
+        parsed = float(snap.state.strip())
+    except (ValueError, AttributeError):
+        return None
+    return parsed if _is_finite_number(parsed) else None
+
+
+def estimate_numeric_entered_utc(
+    snap: EntitySnapshot,
+    now_utc: datetime,
+    *,
+    above: float | None = None,
+    below: float | None = None,
+    history: Sequence[EntityTransition] | None = None,
+) -> datetime | None:
+    """Estimate earliest continuous UTC time `snap` stayed within `(above, below)`.
+
+    Walks `history` (or `snap.recent_transitions`) backward while consecutive numeric
+    values stayed strictly inside the threshold band, preventing newly installed
+    numeric triggers on already-active sensors from resetting `for_minutes` to `now`.
+    """
+    if snap.state.strip().lower() in INVALID_ENTITY_STATES:
+        return None
+    val = _parse_snapshot_float(snap)
+    if val is None:
+        return None
+
+    def _matches(v: float) -> bool:
+        return (above is None or v > above) and (below is None or v < below)
+
+    if not _matches(val):
+        return None
+
+    now = _ensure_utc(now_utc)
+    earliest = (
+        min(now, _ensure_utc(snap.last_changed_utc))
+        if snap.last_changed_utc is not None
+        else now
+    )
+    seq = history if history is not None else snap.recent_transitions
+    for tr in reversed(seq):
+        try:
+            tr_val = float(tr.state.strip())
+        except (ValueError, AttributeError):
+            break
+        if not _is_finite_number(tr_val) or not _matches(tr_val):
+            break
+        tr_at = _ensure_utc(tr.at_utc)
+        if tr_at <= now:
+            earliest = min(earliest, tr_at)
+    return earliest
+
+
+def estimate_certainty_entered_utc(
+    sensor_snapshots: Sequence[EntitySnapshot],
+    now_utc: datetime,
+    *,
+    axis: CertaintyAxis,
+    above: float | None = None,
+    below: float | None = None,
+    alarm_state: str | None = None,
+    alarm_last_changed_utc: datetime | None = None,
+) -> datetime | None:
+    """Back-calculate earliest continuous UTC time certainty satisfied `(above, below)`.
+
+    Walks discrete certainty step boundaries backward from `now_utc` using each
+    sensor's known `last_changed_utc` and `_CERTAINTY_STEP_MINUTES`:
+    - `occupied > above` (unbounded above): monotonic in positive sensors, so sensors
+      whose `last_changed_utc > t` are omitted at `t` (guaranteed lower bound).
+    - `unoccupied > above`: bounded by `max(last_changed_utc)` of vacancy-capable
+      sensors (or `alarm_last_changed_utc` when alarm is armed away).
+    - `below is not None`: bounded by `max(last_changed_utc)` across contributing
+      sensors so unknown earlier states cannot produce false positives.
+    """
+    now = _ensure_utc(now_utc)
+
+    def _matches(score: int) -> bool:
+        return (above is None or score > above) and (below is None or score < below)
+
+    live_cert = compute_space_certainty(sensor_snapshots, now, alarm_state=alarm_state)
+    live_score = (
+        live_cert.occupied if axis == CertaintyAxis.OCCUPIED else live_cert.unoccupied
+    )
+    if not _matches(live_score):
+        return None
+
+    norm_alarm = (alarm_state or "").strip().lower()
+    alarm_away = norm_alarm in AWAY_ALARM_STATES
+    alarm_changed = (
+        min(now, _ensure_utc(alarm_last_changed_utc))
+        if alarm_last_changed_utc is not None
+        else None
+    )
+
+    seen_ids: set[str] = set()
+    valid_sensors: list[tuple[EntitySnapshot, SensorProfileKind, bool]] = []
+    for snap in sensor_snapshots:
+        if snap.entity_id in seen_ids:
+            continue
+        seen_ids.add(snap.entity_id)
+        if snap.state.strip().lower() in INVALID_ENTITY_STATES:
+            continue
+        profile = classify_entity_archetype(
+            snap.entity_id, snap.device_class, snap.profile_override
+        )
+        if profile is None:
+            continue
+        active = is_entity_active(snap.entity_id, snap.state, snap.device_class)
+        valid_sensors.append((snap, profile, active))
+
+    candidates: set[datetime] = {now}
+    for snap, profile, active in valid_sensors:
+        if snap.last_changed_utc is None:
+            continue
+        t0 = _ensure_utc(snap.last_changed_utc)
+        if t0 <= now:
+            candidates.add(t0)
+            for step_min in _CERTAINTY_STEP_MINUTES.get((profile, active), ()):
+                ts = t0 + timedelta(minutes=step_min)
+                if ts <= now:
+                    candidates.add(ts)
+    if alarm_changed is not None and (
+        alarm_away or (axis == CertaintyAxis.UNOCCUPIED and below is not None)
+    ):
+        candidates.add(alarm_changed)
+
+    min_allowed_utc: datetime | None = None
+    if below is not None:
+        if any(s.last_changed_utc is None for s, _p, _a in valid_sensors):
+            min_allowed_utc = now
+        elif valid_sensors:
+            min_allowed_utc = max(
+                _ensure_utc(s.last_changed_utc)
+                for s, _p, _a in valid_sensors
+                if s.last_changed_utc is not None
+            )
+        if (
+            axis == CertaintyAxis.UNOCCUPIED
+            and not alarm_away
+            and alarm_changed is not None
+        ):
+            min_allowed_utc = (
+                max(min_allowed_utc, alarm_changed)
+                if min_allowed_utc is not None
+                else alarm_changed
+            )
+    elif axis == CertaintyAxis.UNOCCUPIED:
+        vacancy_snaps = [
+            s for s, p, _a in valid_sensors if p != SensorProfileKind.SUPPLEMENTAL
+        ]
+        if not vacancy_snaps or any(s.last_changed_utc is None for s in vacancy_snaps):
+            sensor_min = now
+        else:
+            sensor_min = max(
+                _ensure_utc(s.last_changed_utc)
+                for s in vacancy_snaps
+                if s.last_changed_utc is not None
+            )
+        if alarm_away and alarm_changed is not None:
+            min_allowed_utc = min(sensor_min, alarm_changed)
+        else:
+            min_allowed_utc = sensor_min
+
+    earliest_matching = now
+    for t in sorted(candidates, reverse=True):
+        if min_allowed_utc is not None and t < min_allowed_utc:
+            break
+        if axis == CertaintyAxis.OCCUPIED and below is None:
+            sub_snaps = [
+                s
+                for s, _p, _a in valid_sensors
+                if s.last_changed_utc is not None
+                and _ensure_utc(s.last_changed_utc) <= t
+            ]
+        else:
+            sub_snaps = [s for s, _p, _a in valid_sensors]
+        eff_alarm = (
+            alarm_state
+            if (
+                alarm_away
+                and (t == now if alarm_changed is None else alarm_changed <= t)
+            )
+            else None
+        )
+        cert_t = compute_space_certainty(sub_snaps, t, alarm_state=eff_alarm)
+        score_t = (
+            cert_t.occupied if axis == CertaintyAxis.OCCUPIED else cert_t.unoccupied
+        )
+        if _matches(score_t):
+            earliest_matching = t
+        else:
+            break
+    return earliest_matching
 
 
 # ---------------------------------------------------------------------------
@@ -1284,6 +1510,87 @@ def parse_space_watch(
     )
 
 
+def _is_valid_entity_id_syntax(entity_id: str) -> bool:
+    if "." not in entity_id:
+        return False
+    domain, obj = entity_id.split(".", 1)
+    return bool(domain.strip()) and bool(obj.strip())
+
+
+def deserialize_persisted_watch(
+    raw: Any,
+    *,
+    space_id: str,
+    known_entities: MembershipCheck | None = None,
+    known_areas: MembershipCheck | None = None,
+) -> SpaceWatch | None:
+    """Restore a previously persisted `SpaceWatch` verbatim (preserving past recheck_at).
+
+    When `known_entities` / `known_areas` are omitted (e.g. during early HA boot
+    before all integrations finish registering), validates canonical ID syntax only
+    so watches referencing slow-booting integrations are never dropped on startup.
+    """
+    if not isinstance(raw, dict):
+        return None
+    raw_recheck = raw.get("recheck_at_utc")
+    if not isinstance(raw_recheck, str) or not raw_recheck.strip():
+        return None
+    try:
+        recheck_dt = datetime.fromisoformat(raw_recheck.strip())
+    except ValueError:
+        return None
+    if recheck_dt.tzinfo is None:
+        return None
+    recheck_utc = recheck_dt.astimezone(UTC)
+
+    created_utc: datetime | None = None
+    raw_created = raw.get("created_at_utc")
+    if isinstance(raw_created, str) and raw_created.strip():
+        try:
+            parsed_created = datetime.fromisoformat(raw_created.strip())
+        except ValueError:
+            parsed_created = None
+        if parsed_created is not None and parsed_created.tzinfo is not None:
+            created_utc = parsed_created.astimezone(UTC)
+
+    raw_triggers = raw.get("triggers")
+    if not isinstance(raw_triggers, list):
+        return None
+
+    entity_check: MembershipCheck = (
+        known_entities if known_entities is not None else _is_valid_entity_id_syntax
+    )
+    area_check: MembershipCheck = (
+        known_areas if known_areas is not None else (lambda aid: bool(str(aid).strip()))
+    )
+    warnings: list[str] = []
+    triggers: list[WatchTrigger] = []
+    for idx, raw_trig in enumerate(raw_triggers[:MAX_WATCH_TRIGGERS]):
+        parsed = _parse_trigger_item(
+            raw_trig, f"triggers[{idx}]", entity_check, area_check, warnings
+        )
+        if parsed is not None:
+            triggers.append(parsed)
+    if raw_triggers and not triggers:
+        return None
+
+    raw_summary = raw.get("watching_summary")
+    summary = (
+        str(raw_summary).strip()[:_MAX_SUMMARY_LEN]
+        if isinstance(raw_summary, str) and raw_summary.strip()
+        else f"Restored watch ({len(triggers)} trigger(s))."
+    )
+    return SpaceWatch(
+        space_id=space_id,
+        triggers=tuple(triggers),
+        recheck_at_utc=recheck_utc,
+        watching_summary=summary,
+        is_default=bool(raw.get("is_default", False)),
+        is_safety_ceiling=bool(raw.get("is_safety_ceiling", False)),
+        created_at_utc=created_utc,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pure Watch Evaluator
 # ---------------------------------------------------------------------------
@@ -1345,7 +1652,7 @@ def _eval_leaf(
             if snap is None or snap.state.strip().lower() in INVALID_ENTITY_STATES:
                 continue
             available.append(snap)
-            if is_entity_active(eid, snap.state):
+            if is_entity_active(eid, snap.state, snap.device_class):
                 active.append(snap)
 
         if not available:
@@ -1563,14 +1870,14 @@ def build_default_watch(
         eid
         for eid in vacancy_sensors
         if (snap := entity_map.get(eid)) is not None
-        and is_entity_active(eid, snap.state)
+        and is_entity_active(eid, snap.state, snap.device_class)
     ]
     active_supplemental = [
         eid
         for eid in clean_sensors
         if eid not in vacancy_sensors
         and (snap := entity_map.get(eid)) is not None
-        and is_entity_active(eid, snap.state)
+        and is_entity_active(eid, snap.state, snap.device_class)
     ]
 
     triggers: list[WatchTrigger] = []
@@ -1626,10 +1933,13 @@ def build_default_watch(
             if len(triggers) >= MAX_WATCH_TRIGGERS:
                 break
             if _entity_domain(eid) == Platform.MEDIA_PLAYER:
+                snap = entity_map.get(eid)
                 triggers.append(
                     EntityTrigger(
                         entity_id=eid,
-                        not_states=(MediaPlayerState.PLAYING,),
+                        not_states=media_player_active_states(
+                            snap.device_class if snap is not None else None
+                        ),
                         for_minutes=float(PRESENCE_OFF_DEBOUNCE_MINUTES),
                     )
                 )
@@ -1647,15 +1957,18 @@ def build_default_watch(
     else:
         # Currently clear at startup -> wake when any configured presence sensor activates
         for eid in clean_sensors[:MAX_WATCH_TRIGGERS]:
-            target_state = (
-                MediaPlayerState.PLAYING
+            snap = entity_map.get(eid)
+            target_states = (
+                media_player_active_states(
+                    snap.device_class if snap is not None else None
+                )
                 if _entity_domain(eid) == Platform.MEDIA_PLAYER
-                else STATE_ON
+                else (STATE_ON,)
             )
             triggers.append(
                 EntityTrigger(
                     entity_id=eid,
-                    states=(target_state,),
+                    states=target_states,
                     for_minutes=float(PRESENCE_ON_DEBOUNCE_MINUTES),
                 )
             )
@@ -1784,11 +2097,14 @@ def format_watch_capabilities_prompt() -> str:
         "Sub-Butler Watch Capabilities (every space MUST emit a `watch` object with "
         "`triggers`, optional `recheck_at`, and `watching_summary`):\n"
         "- **Exceptions Only & Multi-Sensor Hygiene:** Emit `triggers` strictly for "
-        "**exceptions** that would change the active schedule—never for states that "
-        "merely confirm the current plan/assumption (e.g. don't watch `== on` while "
+        "**future exceptions** starting now that would change the active schedule—never "
+        "for states already satisfied right now or that merely confirm the current "
+        "plan/assumption (e.g. don't watch `== on` or `certainty.occupied > 70` while "
         "already occupied). Prefer `certainty` thresholds or compound `all_of` + "
         "`for_minutes` over bare single-sensor or un-debounced `person.*` triggers in "
-        "multi-sensor spaces / multi-person homes to prevent GPS bounces and single-sensor false wakes.\n"
+        "multi-sensor spaces / multi-person homes to prevent GPS bounces and single-sensor "
+        "false wakes; avoid stacking large `for_minutes` onto `certainty.unoccupied` "
+        "(its curve already embeds per-archetype sensor decay).\n"
         f"- **Optional Expiration (`recheck_at`):** Omit or set to `null` unless a "
         "specific unscheduled or uncertain expectation expires (timezone-aware ISO-8601, "
         f"{limits['min_recheck_minutes']}m–{limits['max_recheck_hours']}h ahead). "

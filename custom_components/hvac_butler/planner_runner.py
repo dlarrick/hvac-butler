@@ -28,6 +28,7 @@ from .const import (
     INTRADAY_COOLDOWN_PERIOD,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
+    RECENT_ENDED_EVENT_GRACE,
     ButlerStatus,
     JournalKind,
     NotebookScope,
@@ -65,6 +66,7 @@ from .schedule_utils import (
     slice_blocks_to_window,
 )
 from .telemetry import ACTIVE_TELEMETRY_CONTEXT, measure_prompt_sections
+from .watch_engine import WatchParseResult
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +123,32 @@ def _filter_calendar_for_spaces(
     return [ev.to_planner_dict() for ev in events]
 
 
+def _collect_recently_ended_events(
+    coordinator: HvacButlerCoordinator,
+    now_local: datetime,
+    space_ids: set[str] | None,
+) -> list[Any]:
+    """Return timed events whose window ended within `RECENT_ENDED_EVENT_GRACE` (strict UTC math)."""
+    now_utc = dt_util.as_utc(now_local)
+    lookback_utc = now_utc - RECENT_ENDED_EVENT_GRACE
+    candidates = coordinator.calendar_store.get_events_in_range(lookback_utc, now_utc)
+    ended: list[Any] = []
+    for ev in candidates:
+        if ev.all_day:
+            continue
+        if space_ids is not None:
+            aff = ev.affected_space_ids()
+            if aff is not None and not space_ids.intersection(aff):
+                continue
+        try:
+            ev_end_utc = dt_util.as_utc(ev.end_dt())
+        except ValueError:
+            continue
+        if lookback_utc <= ev_end_utc <= now_utc:
+            ended.append(ev)
+    return ended
+
+
 def _install_or_retry_watch(
     coordinator: HvacButlerCoordinator,
     *,
@@ -129,19 +157,27 @@ def _install_or_retry_watch(
     raw_watch: Any,
     next_boundary_utc: datetime | None,
     now_utc: datetime,
-) -> None:
+) -> WatchParseResult | None:
     """Install AI-emitted watch on success or arm retry lease when AI failed."""
     if ai_failed:
         coordinator.watch_manager.arm_retry_lease(
             space_id, delay=AI_FAILED_RETRY_LEASE, now_utc=now_utc
         )
-    else:
-        coordinator.watch_manager.install_watch(
+        return None
+    parse_res = coordinator.watch_manager.install_watch(
+        space_id,
+        raw_watch,
+        next_boundary_utc=next_boundary_utc,
+        now_utc=now_utc,
+    )
+    if parse_res is not None and (parse_res.warnings or parse_res.used_fallback):
+        _LOGGER.warning(
+            "Watch for %s adjusted%s: %s",
             space_id,
-            raw_watch,
-            next_boundary_utc=next_boundary_utc,
-            now_utc=now_utc,
+            " (reverted to default)" if parse_res.used_fallback else "",
+            "; ".join(parse_res.warnings) or "used default watch",
         )
+    return parse_res
 
 
 async def async_run_nightly_plan_locked(
@@ -167,6 +203,8 @@ async def async_run_nightly_plan_locked(
     get_utc_now = utc_now_fn or (lambda: datetime.now(UTC))
 
     now_local = get_local_now()
+    now_utc = dt_util.as_utc(now_local)
+    current_alarm_state = coordinator._get_current_alarm_state()
     tonight_day = DAYS_OF_WEEK[now_local.weekday()]
     tomorrow_dt = now_local + timedelta(days=1)
     tomorrow_day = DAYS_OF_WEEK[tomorrow_dt.weekday()]
@@ -228,6 +266,11 @@ async def async_run_nightly_plan_locked(
         )
 
         use_unocc = default_mode != MODE_OCCUPIED and bool(unocc_eid)
+        live_cert = coordinator.watch_manager.get_space_certainty(
+            space_id, now_utc=now_utc
+        )
+        if prev_def := coordinator._deferred_cancels.pop(space_id, None):
+            prev_def()
         space_contexts.append(
             SpaceNightlyContext(
                 space_id=space_id,
@@ -241,6 +284,10 @@ async def async_run_nightly_plan_locked(
                 unoccupied_tomorrow=unocc_tomorrow,
                 supported_hvac_modes=modes,
                 space_notes=coordinator.notebook_store.format_notes_for_scope(space_id),
+                presence_sensors=coordinator.watch_manager.get_space_sensor_states(
+                    space_id, now_utc=now_utc
+                ),
+                occupancy_certainty=live_cert.to_dict(include_contributions=True),
                 temp_sensor_degraded=temp_degraded,
                 temp_confidence_range=temp_range,
             )
@@ -294,7 +341,8 @@ async def async_run_nightly_plan_locked(
     )
     nightly_calendar_events = [ev.to_planner_dict() for ev in nightly_events]
     nightly_playbooks = coordinator.notebook_store.get_reference_playbooks(
-        active_events=nightly_events, weather_summary=weather_summary
+        active_events=nightly_events,
+        weather_summary=weather_summary,
     )
 
     ctx = NightlyPlanContext(
@@ -306,6 +354,7 @@ async def async_run_nightly_plan_locked(
         spaces=space_contexts,
         today_start_time=today_start_time,
         location_context=location_context,
+        current_alarm_state=current_alarm_state,
         house_notes=coordinator.notebook_store.format_notes_for_scope(
             NotebookScope.HOUSE
         ),
@@ -491,7 +540,7 @@ async def async_run_nightly_plan_locked(
             post_ai_local,
             tomorrow_blocks=recorded_tomorrow,
         )
-        _install_or_retry_watch(
+        watch_res = _install_or_retry_watch(
             coordinator,
             space_id=space_id,
             ai_failed=ai_failed,
@@ -545,6 +594,11 @@ async def async_run_nightly_plan_locked(
             "locked": False,
             "comfort_boost": None,
             "guardrail_notes": guardrail_notes,
+            **(
+                {"watch_warnings": list(watch_res.warnings)}
+                if watch_res is not None and watch_res.warnings
+                else {}
+            ),
             **({"watch": active_watch.to_dict()} if active_watch is not None else {}),
             "before_blocks": {
                 tonight_day: [b.to_ha_dict() for b in meta["baseline_tonight"]],
@@ -700,7 +754,22 @@ async def async_run_intraday_revision(
                 _LOGGER.debug(
                     "Skipping intraday revision for %s (cooldown active)", space_id
                 )
+                if trigger_event.get("type") == TriggerType.WATCH_TRIGGERED:
+                    remaining = (
+                        INTRADAY_COOLDOWN_PERIOD - (now_utc - dt_util.as_utc(last_ts))
+                    ).total_seconds()
+                    coordinator._schedule_deferred_watch_dispatch(
+                        space_id,
+                        trigger_event,
+                        remaining + 1.0,
+                        source_watch=coordinator._last_wake_watch_by_space.get(
+                            space_id
+                        ),
+                    )
                 continue
+
+        if prev_def := coordinator._deferred_cancels.pop(space_id, None):
+            prev_def()
 
         curr_temp, preset, modes, is_locked = coordinator._get_climate_info(climate_eid)
         temp_degraded, temp_range = coordinator._get_climate_temp_quality(climate_eid)
@@ -793,7 +862,7 @@ async def async_run_intraday_revision(
                 supported_hvac_modes=modes,
                 space_notes=coordinator.notebook_store.format_notes_for_scope(space_id),
                 presence_sensors=coordinator.watch_manager.get_space_sensor_states(
-                    space_id
+                    space_id, now_utc=now_utc
                 ),
                 occupancy_certainty=live_cert.to_dict(include_contributions=True),
                 previous_watch_warnings=list(
@@ -850,9 +919,15 @@ async def async_run_intraday_revision(
             if ev.affected_space_ids() is None
             or bool(target_set.intersection(ev.affected_space_ids() or ()))
         ]
+    intraday_recently_ended = _collect_recently_ended_events(
+        coordinator,
+        now_local,
+        set(space_meta.keys()) if target_space_ids is not None else None,
+    )
     intraday_calendar_events = [ev.to_planner_dict() for ev in intraday_events]
     intraday_playbooks = coordinator.notebook_store.get_reference_playbooks(
-        active_events=intraday_events, weather_summary=weather_summary
+        active_events=[*intraday_events, *intraday_recently_ended],
+        weather_summary=weather_summary,
     )
     intraday_weather: dict[str, Any] = dict(weather_summary.get("current") or {})
     if weather_summary.get("status") is not None:
@@ -874,6 +949,7 @@ async def async_run_intraday_revision(
             NotebookScope.HOUSE
         ),
         calendar_events=intraday_calendar_events,
+        recently_ended_events=[ev.to_planner_dict() for ev in intraday_recently_ended],
         reference_playbooks=intraday_playbooks,
         other_spaces_summary=other_spaces_summary,
     )
@@ -1043,7 +1119,7 @@ async def async_run_intraday_revision(
             post_ai_local,
             tomorrow_blocks=tomorrow_existing_blocks or None,
         )
-        _install_or_retry_watch(
+        watch_res = _install_or_retry_watch(
             coordinator,
             space_id=space_id,
             ai_failed=ai_failed,
@@ -1075,6 +1151,11 @@ async def async_run_intraday_revision(
             "locked": bool(meta["is_locked"]),
             "comfort_boost": ({**boost, "applied": boost_applied} if boost else None),
             "guardrail_notes": guardrail_notes,
+            **(
+                {"watch_warnings": list(watch_res.warnings)}
+                if watch_res is not None and watch_res.warnings
+                else {}
+            ),
             **({"watch": active_watch.to_dict()} if active_watch is not None else {}),
             "before_blocks": {current_day: [b.to_ha_dict() for b in before_remaining]},
             "after_blocks": {current_day: [b.to_ha_dict() for b in after_remaining]},

@@ -59,6 +59,8 @@ class SpaceNightlyContext:
         default_factory=lambda: list(DEFAULT_HVAC_MODES)
     )
     space_notes: str = ""
+    presence_sensors: dict[str, Any] = field(default_factory=dict)
+    occupancy_certainty: dict[str, Any] | None = None
     temp_sensor_degraded: bool = False
     temp_confidence_range: list[float] | None = None
 
@@ -74,10 +76,14 @@ class SpaceNightlyContext:
             ),
             "active_preset": self.active_preset,
             "space_notes": self.space_notes,
-            "occupied_schedule": {
-                "tonight_remaining": [b.to_ha_dict() for b in self.occupied_tonight],
-                "tomorrow": [b.to_ha_dict() for b in self.occupied_tomorrow],
-            },
+        }
+        if self.occupancy_certainty is not None:
+            out["occupancy_certainty"] = dict(self.occupancy_certainty)
+        if self.presence_sensors:
+            out["presence_sensors"] = dict(self.presence_sensors)
+        out["occupied_schedule"] = {
+            "tonight_remaining": [b.to_ha_dict() for b in self.occupied_tonight],
+            "tomorrow": [b.to_ha_dict() for b in self.occupied_tomorrow],
         }
         if self.unoccupied_tonight or self.unoccupied_tomorrow:
             out["unoccupied_schedule"] = {
@@ -99,6 +105,7 @@ class NightlyPlanContext:
     spaces: list[SpaceNightlyContext]
     today_start_time: str = "21:00:00"
     location_context: dict[str, Any] = field(default_factory=dict)
+    current_alarm_state: str | None = None
     house_notes: str = ""
     calendar_events: list[dict[str, Any]] = field(default_factory=list)
     reference_playbooks: dict[str, str] = field(default_factory=dict)
@@ -183,6 +190,7 @@ class IntradayPlanContext:
     recent_events: list[dict[str, Any]] = field(default_factory=list)
     house_notes: str = ""
     calendar_events: list[dict[str, Any]] = field(default_factory=list)
+    recently_ended_events: list[dict[str, Any]] = field(default_factory=list)
     reference_playbooks: dict[str, str] = field(default_factory=dict)
     other_spaces_summary: list[dict[str, Any]] = field(default_factory=list)
 
@@ -292,7 +300,10 @@ def _calendar_events_guidance(*, include_sensor_override: bool) -> str:
         "delegate a `watch` trigger or `recheck_at` only if an event carries genuine uncertainty."
     )
     return (
-        "\n- **Calendar Events (`calendar_events`):** Apply only within each event's `start`–`end` window. "
+        "\n- **Calendar Events (`calendar_events`):** Apply only within each event's `start`–`end` window "
+        "(when multiple events overlap, honor their union without cutting off the longer window). "
+        "`recently_ended_events` (when present) lists timed events whose window just closed so you can "
+        "interpret lingering slow occupancy sensors and transition cleanly. "
         "Treat occupancy entries as expectations, not guarantees: weigh `people` against the household roster in `house_notes` "
         "plus any active guest or housesitter events. One person being away does not make the house unoccupied while others are still home. "
         f"Use `spaces` for room-specific guidance. {closing}"
@@ -359,7 +370,7 @@ def get_intraday_instruction_prose(
 Domain Context:
 - **Wakeup Skepticism:** `trigger_event` only tells you *why* you woke up—always evaluate skeptically whether it is genuinely actionable right now, especially on `recheck_at` expirations or ambiguous occupancy scores. Occupancy is only one signal: weigh it against `current_alarm_state`, `default_mode`, standing notes, `calendar_events`, and `reference_playbooks`, and leave the schedule unchanged when the signal is uncertain or contradicted by stronger context.
 - **Transitions vs. Steady State:** Only an actual `from` → `to` change in `trigger_event` is a state transition; steady-state values (like `disarmed` during a manual check) are not transitions. On an `armed_away` → `disarmed` (or `armed_home`) arrival transition, room presence sensors naturally still show prior vacancy until they react—transition each space to its `default_mode` baseline (preserving any applicable planned/calendar adjustments) rather than treating pre-arrival sensor vacancy as proof nobody is home. Avoid thrashing on brief sensor lulls or restarts, and avoid overriding normal scheduled setbacks unless notes indicate otherwise.
-- **Dual-Axis Occupancy Certainty & `default_mode`:** `default_mode` is each space's default bias—normally-occupied spaces assume someone is home unless clear evidence says otherwise, while normally-unoccupied spaces assume vacancy unless sustained occupancy or a calendar/note says otherwise. `occupancy_certainty` scores `occupied` (0–100) and `unoccupied` (0–100) independently: lights/switches are capped at 70 occupied (playing `media_player` can score higher, e.g. 75), none of lights/switches/media players can prove vacancy alone, and `contradiction: true` flags conflicting signals (e.g., `armed_away` while a light is on)—inspect context rather than blindly trusting either axis. If `previous_watch_warnings` is present on a space, fix those issues in your new `watch`.
+- **Dual-Axis Occupancy Certainty & `default_mode`:** `default_mode` is each space's default bias—normally-occupied spaces assume someone is home unless clear evidence says otherwise, while normally-unoccupied spaces assume vacancy unless sustained occupancy or a calendar/note says otherwise. `occupancy_certainty` scores `occupied` (0–100) and `unoccupied` (0–100) independently: lights/switches are capped at 70 occupied (`playing` media players—or `on` for TV/projector—can score higher, e.g. 75), none of lights/switches/media players can prove vacancy alone, and `contradiction: true` flags conflicting signals (e.g., `armed_away` while a light is on)—inspect context rather than blindly trusting either axis. If `previous_watch_warnings` is present on a space, fix those issues in your new `watch`.
 - **On-Demand HA Lookups:** If a standing note references an unconfigured entity, HA group, room/area, or zone—or if you need extra attributes from `current_weather.entity_id`—query them on demand with your read-only HA tools rather than guessing. If `current_weather.status` is `"unavailable"`, do not assume or invent weather conditions.{calendar_bullet}{playbooks_bullet}
 - **Degraded Space Temperature:** If a space reports `temp_sensor_degraded: true`, its `current_temp` is unreliable (e.g., an off exterior-wall emitter) and true room temperature likely lies within `temp_confidence_range`—do not issue a `comfort_boost` or schedule shift solely from that reading.
 - **HVAC & `comfort_boost` Mechanics:** `comfort_boost` is a temporary, linearly decaying setpoint offset on top of the active schedule (it only takes physical effect when `active_preset` is `"Butler"`, though `schedule_updates` should still be emitted for any affected space). Because the HVAC system delivers the same full heating/cooling output regardless of how far `current_temp` is from the target, adding a boost during setback recovery won't warm/cool the space faster and tends to cause overshoot—reserve `comfort_boost` for when the scheduled target itself is temporarily uncomfortable, and use `schedule_updates` for multi-hour shifts."""
@@ -385,6 +396,11 @@ def build_nightly_context_payload(
         "tomorrow_day": context.tomorrow_day,
         "is_weekend_tomorrow": context.is_weekend_tomorrow,
         "weather": context.weather_summary,
+        **(
+            {"current_alarm_state": context.current_alarm_state}
+            if context.current_alarm_state is not None
+            else {}
+        ),
         "spaces": {s.space_id: s.to_prompt_dict() for s in context.spaces},
     }
     if context.calendar_events:
@@ -492,6 +508,8 @@ def build_intraday_context_payload(
         payload["recent_events"] = list(context.recent_events)
     if context.calendar_events:
         payload["calendar_events"] = list(context.calendar_events)
+    if context.recently_ended_events:
+        payload["recently_ended_events"] = list(context.recently_ended_events)
     if context.reference_playbooks:
         payload["reference_playbooks"] = dict(context.reference_playbooks)
     return payload, matches_plan_count
@@ -510,7 +528,9 @@ def build_intraday_prompt(
         payload, _matches = build_intraday_context_payload(context, guardrails)
 
     prose = get_intraday_instruction_prose(
-        include_calendar_events=bool(context.calendar_events),
+        include_calendar_events=bool(
+            context.calendar_events or context.recently_ended_events
+        ),
         include_playbooks_bullet=bool(context.reference_playbooks),
     )
     watch_spec = format_watch_capabilities_prompt()
@@ -813,7 +833,7 @@ def build_calendar_triage_prompt(
 Your Goal:
 For each event in `events_to_triage`, decide whether it has meaningful HVAC or occupancy impact using `spaces`, `standing_notes`, and `existing_butler_events`:
 - **`"import"`**: HVAC or occupancy relevance is clear. Emit a curated event (including RFC 5545 `rrule` when `recurring: true` and the cadence is clear so future occurrences sync automatically). Leave `spaces` empty (`{{}}`) unless a specific room has occupancy or comfort guidance (in plain English).
-- **`"ignore"`**: Clearly has no HVAC or occupancy impact, or is already covered by `existing_butler_events`.
+- **`"ignore"`**: Clearly has no HVAC or occupancy impact, or is already covered in full by `existing_butler_events` (same HVAC/people scope and the existing event spans the entire `start`–`end` window; if a second calendar's overlapping event starts earlier or ends later, `"import"` it too so the full union window is preserved).
 - **`"ask"`**: Potentially affects occupancy or comfort, but essential household context is missing (who is going, whether anyone stays home, virtual vs. in-person, or unknown household roster / calendar ownership). Emit a polite 1–2 sentence `question`.
 
 Domain Context:

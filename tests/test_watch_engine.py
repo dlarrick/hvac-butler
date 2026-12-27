@@ -8,7 +8,10 @@ from zoneinfo import ZoneInfo
 import pytest
 from homeassistant.components.alarm_control_panel import AlarmControlPanelState
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
-from homeassistant.components.media_player import MediaPlayerState
+from homeassistant.components.media_player import (
+    MediaPlayerDeviceClass,
+    MediaPlayerState,
+)
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import (
     STATE_OFF,
@@ -21,6 +24,8 @@ from homeassistant.const import (
 from custom_components.hvac_butler.const import (
     DEFAULT_WATCH_TTL,
     MAX_WATCH_TTL,
+    MEDIA_PLAYER_PLAYING_STATES,
+    MEDIA_PLAYER_TV_ACTIVE_STATES,
     AreaCondition,
     CertaintyAxis,
     SensorProfileKind,
@@ -33,6 +38,7 @@ from custom_components.hvac_butler.watch_engine import (
     AreaTrigger,
     CertaintyTrigger,
     EntitySnapshot,
+    EntityTransition,
     EntityTrigger,
     NumericTrigger,
     SpaceWatch,
@@ -42,10 +48,14 @@ from custom_components.hvac_butler.watch_engine import (
     certainty_threshold_key,
     classify_entity_archetype,
     compute_space_certainty,
+    deserialize_persisted_watch,
+    estimate_certainty_entered_utc,
+    estimate_numeric_entered_utc,
     evaluate_watch,
     format_watch_capabilities_prompt,
     get_watch_capabilities,
     is_entity_active,
+    media_player_active_states,
     next_certainty_change_utc,
     numeric_threshold_key,
     parse_space_watch,
@@ -896,7 +906,7 @@ def test_build_default_watch_modes() -> None:
     assert isinstance(w_clear.triggers[0], EntityTrigger)
     assert w_clear.triggers[0].states == (STATE_ON,)
     assert isinstance(w_clear.triggers[1], EntityTrigger)
-    assert w_clear.triggers[1].states == (MediaPlayerState.PLAYING,)
+    assert w_clear.triggers[1].states == MEDIA_PLAYER_PLAYING_STATES
 
     # Startup-active space with 2 vacancy sensors -> watches AllOf both turning off
     w_active = build_default_watch(
@@ -1440,3 +1450,243 @@ def test_watch_capabilities_export_and_emission_remediation() -> None:
         known_areas=_known_area,
     )
     assert quiet == []
+
+
+def test_media_player_tv_projector_vs_speaker_active_states() -> None:
+    """TV & projector media players treat 'on' as active; speakers require playing/buffering."""
+    assert (
+        media_player_active_states(MediaPlayerDeviceClass.TV)
+        == MEDIA_PLAYER_TV_ACTIVE_STATES
+    )
+    assert (
+        media_player_active_states(MediaPlayerDeviceClass.PROJECTOR)
+        == MEDIA_PLAYER_TV_ACTIVE_STATES
+    )
+    assert (
+        media_player_active_states(MediaPlayerDeviceClass.SPEAKER)
+        == MEDIA_PLAYER_PLAYING_STATES
+    )
+    assert (
+        is_entity_active(
+            "media_player.shield", MediaPlayerState.ON, MediaPlayerDeviceClass.TV
+        )
+        is True
+    )
+    assert (
+        is_entity_active(
+            "media_player.sonos", MediaPlayerState.ON, MediaPlayerDeviceClass.SPEAKER
+        )
+        is False
+    )
+    assert (
+        is_entity_active(
+            "media_player.sonos",
+            MediaPlayerState.BUFFERING,
+            MediaPlayerDeviceClass.SPEAKER,
+        )
+        is True
+    )
+
+    now = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    w_tv = build_default_watch(
+        space_id="loft",
+        presence_sensors=["media_player.shield"],
+        has_unoccupied_schedule=True,
+        now_utc=now,
+        entities={
+            "media_player.shield": EntitySnapshot(
+                "media_player.shield",
+                MediaPlayerState.OFF,
+                now,
+                device_class=MediaPlayerDeviceClass.TV,
+            )
+        },
+    )
+    assert isinstance(w_tv.triggers[0], EntityTrigger)
+    assert w_tv.triggers[0].states == MEDIA_PLAYER_TV_ACTIVE_STATES
+
+
+def test_estimate_certainty_and_numeric_entered_utc_and_persisted_watch_roundtrip() -> (
+    None
+):
+    """Historical entry estimation back-calculates exact crossing timestamps; persistence preserves past recheck_at."""
+    t0 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    now = t0 + timedelta(minutes=60)
+
+    # 1. Occupied > 70: sensor A on since t0 (60m), sensor B on since t0+58m (2m) -> crossed at t0!
+    snaps_occ = [
+        EntitySnapshot(
+            "binary_sensor.a",
+            STATE_ON,
+            t0,
+            device_class=BinarySensorDeviceClass.OCCUPANCY,
+        ),
+        EntitySnapshot(
+            "binary_sensor.b",
+            STATE_ON,
+            t0 + timedelta(minutes=58),
+            device_class=BinarySensorDeviceClass.OCCUPANCY,
+        ),
+    ]
+    assert (
+        estimate_certainty_entered_utc(
+            snaps_occ, now, axis=CertaintyAxis.OCCUPIED, above=70.0
+        )
+        == t0
+    )
+    # Occupied > 90 only became true when B turned on at t0+58m!
+    assert estimate_certainty_entered_utc(
+        snaps_occ, now, axis=CertaintyAxis.OCCUPIED, above=90.0
+    ) == t0 + timedelta(minutes=58)
+
+    # 2. Unoccupied > 70: sensor A off at t0, sensor B off at t0+10m -> B crosses 75 at t0+15m!
+    snaps_unocc = [
+        EntitySnapshot(
+            "binary_sensor.a",
+            STATE_OFF,
+            t0,
+            device_class=BinarySensorDeviceClass.OCCUPANCY,
+        ),
+        EntitySnapshot(
+            "binary_sensor.b",
+            STATE_OFF,
+            t0 + timedelta(minutes=10),
+            device_class=BinarySensorDeviceClass.OCCUPANCY,
+        ),
+    ]
+    assert estimate_certainty_entered_utc(
+        snaps_unocc,
+        t0 + timedelta(minutes=25),
+        axis=CertaintyAxis.UNOCCUPIED,
+        above=70.0,
+    ) == t0 + timedelta(minutes=15)
+
+    # 3. Alarm armed_away pins unoccupied=100 since alarm_last_changed_utc
+    alarm_at = t0 + timedelta(minutes=5)
+    assert (
+        estimate_certainty_entered_utc(
+            snaps_occ,
+            now,
+            axis=CertaintyAxis.UNOCCUPIED,
+            above=90.0,
+            alarm_state=AlarmControlPanelState.ARMED_AWAY,
+            alarm_last_changed_utc=alarm_at,
+        )
+        == alarm_at
+    )
+    # 3b. LOW-2: If sensors were ALREADY vacant longer before alarm armed away, preserve earlier timestamp
+    snaps_long_vacant = [
+        EntitySnapshot(
+            "binary_sensor.a",
+            STATE_OFF,
+            t0 - timedelta(hours=2),
+            device_class=BinarySensorDeviceClass.OCCUPANCY,
+        )
+    ]
+    assert estimate_certainty_entered_utc(
+        snaps_long_vacant,
+        now,
+        axis=CertaintyAxis.UNOCCUPIED,
+        above=70.0,
+        alarm_state=AlarmControlPanelState.ARMED_AWAY,
+        alarm_last_changed_utc=now - timedelta(minutes=5),
+    ) == (t0 - timedelta(hours=2) + timedelta(minutes=5))
+
+    # 4. Numeric history back-calculation across wobble stays continuous back to t0
+    num_snap = EntitySnapshot(
+        "sensor.tv_power",
+        "122.0",
+        t0 + timedelta(minutes=58),
+        numeric_value=122.0,
+    )
+    num_hist = (
+        EntityTransition("5.0", t0 - timedelta(minutes=10)),
+        EntityTransition("120.0", t0),
+        EntityTransition("118.5", t0 + timedelta(minutes=20)),
+        EntityTransition("122.0", t0 + timedelta(minutes=58)),
+    )
+    assert (
+        estimate_numeric_entered_utc(num_snap, now, above=50.0, history=num_hist) == t0
+    )
+
+    # 5. Persisted watch round-trip preserves past recheck_at_utc verbatim
+    past_watch = SpaceWatch(
+        space_id="loft",
+        triggers=(
+            AllOfTrigger(
+                leaves=(
+                    EntityTrigger(
+                        "media_player.shield",
+                        not_states=("on", "playing"),
+                        for_minutes=5.0,
+                    ),
+                    EntityTrigger(
+                        "light.movie_light", states=("off",), for_minutes=5.0
+                    ),
+                )
+            ),
+        ),
+        recheck_at_utc=t0,
+        watching_summary="Movie wrap-up",
+        is_default=False,
+        is_safety_ceiling=False,
+        created_at_utc=t0 - timedelta(hours=1),
+    )
+    restored = deserialize_persisted_watch(past_watch.to_dict(), space_id="loft")
+    assert restored is not None
+    assert restored.recheck_at_utc == t0
+    assert restored.watching_summary == "Movie wrap-up"
+    assert len(restored.triggers) == 1
+    assert deserialize_persisted_watch({"bad": True}, space_id="loft") is None
+
+
+def test_validate_spaces_watches_passes_reference_and_live_utc() -> None:
+    """validate_spaces_watches forwards reference_utc (or explicit live_utc) to find_satisfied_triggers."""
+    from custom_components.hvac_butler.ai_validation import validate_spaces_watches
+
+    ref_utc = _utc(2026, 12, 26, 21, 0)
+    live_override = _utc(2026, 12, 26, 21, 1)
+    seen: list[datetime] = []
+
+    def _capture(sid: str, raw_w: object, now_u: datetime) -> list[str]:
+        seen.append(now_u)
+        return []
+
+    payload = {
+        "spaces": {
+            "loft": {
+                "watch": {
+                    "triggers": [{"entity": "light.movie_light", "state": "on"}],
+                    "recheck_at": "2026-12-26T22:00:00+00:00",
+                    "watching_summary": "Watch.",
+                }
+            }
+        }
+    }
+    assert (
+        validate_spaces_watches(
+            payload,
+            ["loft"],
+            reference_utc=ref_utc,
+            is_known_entity=lambda eid, sid: eid == "light.movie_light",
+            is_known_area=lambda aid: False,
+            find_satisfied_triggers=_capture,
+        )
+        == []
+    )
+    assert seen == [ref_utc]
+
+    seen.clear()
+    assert (
+        validate_spaces_watches(
+            payload,
+            ["loft"],
+            reference_utc=ref_utc,
+            live_utc=live_override,
+            is_known_entity=lambda eid, sid: eid == "light.movie_light",
+            is_known_area=lambda aid: False,
+            find_satisfied_triggers=_capture,
+        )
+        == []
+    )
+    assert seen == [live_override]
