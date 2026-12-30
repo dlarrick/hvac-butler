@@ -35,9 +35,19 @@ async def async_get_config_entry_diagnostics(
         return payload
 
     spaces_summary = coordinator.get_spaces_summary()
+    diag_spaces: list[dict[str, Any]] = []
     occupancy_snapshot: dict[str, Any] = {}
     for sp in spaces_summary:
         s_id = sp["space_id"]
+        sp_entry = dict(sp)
+        climate_eid = str(sp.get("climate_entity") or "").strip()
+        if climate_eid:
+            _rooms_ctx, active_ovs, _valid_r, _standby_r = (
+                coordinator._get_climate_room_context(climate_eid)
+            )
+            if active_ovs:
+                sp_entry["active_room_overrides"] = active_ovs
+        diag_spaces.append(sp_entry)
         watch = coordinator.watch_manager.get_space_watch(s_id)
         certainty = coordinator.watch_manager.get_space_certainty(s_id)
         occupancy_snapshot[s_id] = {
@@ -68,7 +78,7 @@ async def async_get_config_entry_diagnostics(
         "butler_schedules": dict(coordinator.butler_schedules),
         "configured_calendars": coordinator.configured_calendars,
         "guardrails": coordinator.guardrails.to_dict(),
-        "spaces": spaces_summary,
+        "spaces": diag_spaces,
     }
     payload["occupancy"] = occupancy_snapshot
     payload["notebook"] = [

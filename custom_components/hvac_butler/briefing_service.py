@@ -25,6 +25,8 @@ from .const import (
     EXTERNAL_CALENDAR_RECURRENCE_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_URGENT_HOURS,
     HVAC_FUSION_DOMAIN,
+    HVAC_FUSION_SERVICE_CLEAR_ROOM_OVERRIDE,
+    HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
     QUESTIONS_NOTIFICATION_ID,
@@ -39,12 +41,13 @@ from .const import (
     ExternalEventState,
     JournalKind,
     NotebookScope,
+    RoomOverrideAction,
     TelemetryContext,
     TriageDecision,
     TriggerType,
 )
 from .external_calendars import async_fetch_external_events, mark_recurring_events
-from .guardrails import validate_comfort_boost
+from .guardrails import validate_comfort_boost, validate_room_override_action
 from .prompts import (
     build_briefing_context_payload,
     build_briefing_prompt,
@@ -111,6 +114,9 @@ def build_briefing_inventory(
     has_comfort_boost = coordinator.hass.services.has_service(
         HVAC_FUSION_DOMAIN, "comfort_boost"
     )
+    has_room_override = coordinator.hass.services.has_service(
+        HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE
+    )
     for space_conf in coordinator.spaces:
         climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
         if not climate_eid:
@@ -127,6 +133,9 @@ def build_briefing_inventory(
             BUTLER_PRESET_NAME in preset_modes and preset != BUTLER_PRESET_NAME
         )
         temp_degraded, temp_range = coordinator._get_climate_temp_quality(climate_eid)
+        rooms_ctx, active_overrides_ctx, _valid_r, _standby_r = (
+            coordinator._get_climate_room_context(climate_eid)
+        )
         space_info: dict[str, Any] = {
             "space_id": space_id,
             "name": space_name,
@@ -139,6 +148,12 @@ def build_briefing_inventory(
                 has_comfort_boost and preset == BUTLER_PRESET_NAME
             ),
         }
+        if rooms_ctx:
+            space_info["rooms"] = rooms_ctx
+        if active_overrides_ctx:
+            space_info["active_room_overrides"] = active_overrides_ctx
+        if has_room_override and (rooms_ctx or active_overrides_ctx):
+            space_info["room_overrides_available"] = bool(preset == BUTLER_PRESET_NAME)
         if in_shadow_mode:
             space_info["shadow_mode"] = True
         if temp_degraded:
@@ -354,13 +369,38 @@ async def async_brief_butler(
     telemetry_ctx = f"call_butler:{mode.value}"
 
     valid_space_ids = {s["space_id"] for s in spaces_info}
+    valid_rooms_by_space: dict[str, set[str]] = {}
+    standby_rooms_by_space: dict[str, set[str]] = {}
+    for space_conf in coordinator.spaces:
+        c_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
+        if not c_eid:
+            continue
+        sp_id = next(
+            (
+                ent["scope"]
+                for ent in entities
+                if ent.get("entity_id") == c_eid
+                and ent.get("category") == BriefingEntityCategory.CLIMATE.value
+            ),
+            None,
+        )
+        if not sp_id:
+            continue
+        _r_ctx, _ov_ctx, valid_r, standby_r = coordinator._get_climate_room_context(
+            c_eid
+        )
+        valid_rooms_by_space[sp_id] = set(valid_r)
+        standby_rooms_by_space[sp_id] = set(standby_r)
     ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(telemetry_ctx)
     try:
         parsed = await coordinator._async_call_ai_task(
             "hvac_butler_briefing",
             prompt,
             validator=lambda res: coordinator._validate_briefing_emission(
-                res, valid_space_ids
+                res,
+                valid_space_ids,
+                valid_rooms_by_space=valid_rooms_by_space,
+                standby_rooms_by_space=standby_rooms_by_space,
             ),
             enable_lookup_tools=True,
             include_history_tool=True,
@@ -381,6 +421,9 @@ async def async_brief_butler(
     comfort_boost_actions = parsed.get("comfort_boost_actions")
     if not isinstance(comfort_boost_actions, list):
         comfort_boost_actions = []
+    room_override_actions = parsed.get("room_override_actions")
+    if not isinstance(room_override_actions, list):
+        room_override_actions = []
     question_resolutions = parsed.get("question_resolutions")
     if not isinstance(question_resolutions, list):
         question_resolutions = []
@@ -392,6 +435,7 @@ async def async_brief_butler(
             or note_actions
             or almanac_actions
             or comfort_boost_actions
+            or room_override_actions
             or question_resolutions
         ),
     )
@@ -414,6 +458,7 @@ async def async_brief_butler(
                     "note_actions": note_actions,
                     "almanac_actions": almanac_actions,
                     "comfort_boost_actions": comfort_boost_actions,
+                    "room_override_actions": room_override_actions,
                     "question_resolutions": question_resolutions,
                 },
             }
@@ -425,6 +470,7 @@ async def async_brief_butler(
         "note_actions": note_actions,
         "almanac_actions": almanac_actions,
         "comfort_boost_actions": comfort_boost_actions,
+        "room_override_actions": room_override_actions,
         "question_resolutions": question_resolutions,
     }
 
@@ -437,6 +483,7 @@ async def async_commit_briefing(
     proposed_question_resolutions: list[dict[str, Any]] | None = None,
     proposed_almanac_actions: list[dict[str, Any]] | None = None,
     proposed_comfort_boost_actions: list[dict[str, Any]] | None = None,
+    proposed_room_override_actions: list[dict[str, Any]] | None = None,
     *,
     user_name: str | None = None,
     session_id: str | None = None,
@@ -444,12 +491,13 @@ async def async_commit_briefing(
     derive_space_fn: Callable[[HomeAssistant, str], tuple[str, str]],
     now_local_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Finalize and commit calendar, standing notebook, Almanac, comfort boost & question actions."""
+    """Finalize and commit calendar, standing notebook, Almanac, comfort boost, room override & question actions."""
     actions = list(proposed_actions or [])
     note_actions = list(proposed_note_actions or [])
     q_resolutions = list(proposed_question_resolutions or [])
     almanac_actions = list(proposed_almanac_actions or [])
     comfort_boost_actions = list(proposed_comfort_boost_actions or [])
+    room_override_actions = list(proposed_room_override_actions or [])
     summary_reply = ""
     finalize_ran = False
     has_user_msg = any(
@@ -463,6 +511,7 @@ async def async_commit_briefing(
         and not q_resolutions
         and not almanac_actions
         and not comfort_boost_actions
+        and not room_override_actions
         and has_user_msg
     ):
         finalize_ran = True
@@ -477,6 +526,7 @@ async def async_commit_briefing(
         note_actions = list(final_res.get("note_actions") or [])
         almanac_actions = list(final_res.get("almanac_actions") or [])
         comfort_boost_actions = list(final_res.get("comfort_boost_actions") or [])
+        room_override_actions = list(final_res.get("room_override_actions") or [])
         q_resolutions = list(final_res.get("question_resolutions") or [])
         summary_reply = str(final_res.get("reply") or "")
 
@@ -513,7 +563,8 @@ async def async_commit_briefing(
     # Progressive enhancement: dispatch hvac_fusion.comfort_boost only if space is on "Butler"
     boost_counts = {"applied": 0, "skipped": 0}
     affected_boosts: list[dict[str, Any]] = []
-    journal_boost_spaces: dict[str, dict[str, Any]] = {}
+    journal_action_spaces: dict[str, dict[str, Any]] = {}
+    journal_summary_parts: dict[str, list[str]] = {}
     if comfort_boost_actions:
         has_comfort_boost = coordinator.hass.services.has_service(
             HVAC_FUSION_DOMAIN, "comfort_boost"
@@ -551,26 +602,135 @@ async def async_commit_briefing(
                     if boost["feeling"] == ComfortBoostFeeling.TOO_COLD
                     else "cooler"
                 )
-                journal_boost_spaces[sid] = {
-                    "name": space_name,
-                    "changed": True,
-                    "summary": (
-                        f"Call Butler applied {direction} comfort boost "
-                        f"({boost['delta_f']:.1f}°F for {boost['duration_minutes']} min)."
-                    ),
-                    "fallback": False,
-                    "locked": False,
-                    "comfort_boost": {**boost, "applied": True},
-                    "guardrail_notes": [],
-                }
+                part = (
+                    f"Call Butler applied {direction} comfort boost "
+                    f"({boost['delta_f']:.1f}°F for {boost['duration_minutes']} min)."
+                )
+                journal_summary_parts.setdefault(sid, []).append(part)
+                sp_rec = journal_action_spaces.setdefault(
+                    sid,
+                    {
+                        "name": space_name,
+                        "changed": True,
+                        "summary": part,
+                        "fallback": False,
+                        "locked": False,
+                        "comfort_boost": None,
+                        "guardrail_notes": [],
+                    },
+                )
+                sp_rec["comfort_boost"] = {**boost, "applied": True}
+                sp_rec["summary"] = " ".join(journal_summary_parts[sid])
             else:
                 boost_counts["skipped"] += 1
                 affected_boosts.append(
                     {"space_id": sid, "name": space_name, **boost, "applied": False}
                 )
 
-    if journal_boost_spaces:
-        boosted_names = ", ".join(r["name"] for r in journal_boost_spaces.values())
+    # Progressive enhancement: dispatch hvac_fusion room overrides only if space is on "Butler"
+    override_counts = {"applied": 0, "skipped": 0}
+    affected_room_overrides: list[dict[str, Any]] = []
+    if room_override_actions:
+        has_set_ov = coordinator.hass.services.has_service(
+            HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE
+        )
+        has_clear_ov = coordinator.hass.services.has_service(
+            HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_CLEAR_ROOM_OVERRIDE
+        )
+        for raw_ov in room_override_actions:
+            if not isinstance(raw_ov, dict):
+                continue
+            sid = str(raw_ov.get("space_id") or "").strip()
+            target = space_lookup.get(sid)
+            if target is None:
+                override_counts["skipped"] += 1
+                continue
+            climate_eid, space_name = target
+            _r_ctx, _ov_ctx, valid_r, standby_r = coordinator._get_climate_room_context(
+                climate_eid
+            )
+            validated = validate_room_override_action(
+                raw_ov,
+                valid_room_ids=valid_r,
+                standby_room_ids=standby_r,
+            )
+            if validated is None:
+                override_counts["skipped"] += 1
+                continue
+            _curr_temp, preset, _modes, _is_locked = coordinator._get_climate_info(
+                climate_eid
+            )
+            verb = validated["action"]
+            applied_ov = False
+            if not coordinator._unloaded and preset == BUTLER_PRESET_NAME:
+                if verb == RoomOverrideAction.SET.value and has_set_ov:
+                    await coordinator.hass.services.async_call(
+                        HVAC_FUSION_DOMAIN,
+                        HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
+                        {
+                            ATTR_ENTITY_ID: climate_eid,
+                            **{k: v for k, v in validated.items() if k != "action"},
+                        },
+                        blocking=False,
+                    )
+                    applied_ov = True
+                elif verb == RoomOverrideAction.CLEAR.value and has_clear_ov:
+                    await coordinator.hass.services.async_call(
+                        HVAC_FUSION_DOMAIN,
+                        HVAC_FUSION_SERVICE_CLEAR_ROOM_OVERRIDE,
+                        {
+                            ATTR_ENTITY_ID: climate_eid,
+                            "override_id": validated["override_id"],
+                        },
+                        blocking=False,
+                    )
+                    applied_ov = True
+            if applied_ov:
+                override_counts["applied"] += 1
+                affected_room_overrides.append(
+                    {"space_id": sid, "name": space_name, **validated, "applied": True}
+                )
+                label = validated.get("override_id") or ", ".join(
+                    validated.get("rooms") or []
+                )
+                ov_part = (
+                    f"Call Butler applied room override ({label}, {validated['duration_minutes']} min)."
+                    if verb == RoomOverrideAction.SET.value
+                    else f"Call Butler cleared room override ({label})."
+                )
+                journal_summary_parts.setdefault(sid, []).append(ov_part)
+                sp_rec = journal_action_spaces.setdefault(
+                    sid,
+                    {
+                        "name": space_name,
+                        "changed": True,
+                        "summary": ov_part,
+                        "fallback": False,
+                        "locked": False,
+                        "comfort_boost": None,
+                        "guardrail_notes": [],
+                    },
+                )
+                sp_rec.setdefault("room_overrides", []).append(
+                    {**validated, "applied": True}
+                )
+                sp_rec["summary"] = " ".join(journal_summary_parts[sid])
+            else:
+                override_counts["skipped"] += 1
+                affected_room_overrides.append(
+                    {"space_id": sid, "name": space_name, **validated, "applied": False}
+                )
+
+    if journal_action_spaces:
+        acted_names = ", ".join(r["name"] for r in journal_action_spaces.values())
+        did_boost = boost_counts["applied"] > 0
+        did_override = override_counts["applied"] > 0
+        if did_boost and did_override:
+            action_noun = "comfort boost & room override"
+        elif did_override:
+            action_noun = "room override"
+        else:
+            action_noun = "comfort boost"
         await coordinator.journal.async_append(
             {
                 "timestamp": now_local.isoformat(),
@@ -581,13 +741,13 @@ async def async_commit_briefing(
                     "type": TriggerType.CALL_BUTLER.value,
                     "label": "Call Butler",
                     "summary": (
-                        f"Comfort boost requested by {user_name}"
+                        f"{action_noun.capitalize()} requested by {user_name}"
                         if user_name
-                        else "Comfort boost requested via Call Butler"
+                        else f"{action_noun.capitalize()} requested via Call Butler"
                     ),
                 },
-                "headline": f"Call Butler comfort boost applied to {boosted_names}",
-                "spaces": journal_boost_spaces,
+                "headline": f"Call Butler {action_noun} applied to {acted_names}",
+                "spaces": journal_action_spaces,
             }
         )
 
@@ -674,6 +834,7 @@ async def async_commit_briefing(
                 "note_actions": note_actions,
                 "almanac_actions": almanac_actions,
                 "comfort_boost_actions": comfort_boost_actions,
+                "room_override_actions": room_override_actions,
                 "question_resolutions": q_resolutions,
             },
             "committed": {
@@ -681,6 +842,7 @@ async def async_commit_briefing(
                 "notes": note_counts,
                 "almanac": almanac_counts,
                 "comfort_boosts": boost_counts,
+                "room_overrides": override_counts,
                 "questions_resolved": resolved_questions,
                 "triggered_reeval": triggered_reeval,
             },
@@ -688,10 +850,11 @@ async def async_commit_briefing(
             "affected_notes": [n.to_prompt_dict() for n in affected_notes],
             "affected_almanac": [e.to_index_dict() for e in affected_almanac],
             "affected_comfort_boosts": affected_boosts,
+            "affected_room_overrides": affected_room_overrides,
         }
     )
     _LOGGER.info(
-        "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, almanac +%d/~%d/-%d, boosts %d/%d, questions_resolved=%d, triggered_reeval=%s",
+        "Call Butler commit by %s: calendar +%d/~%d/-%d, notes +%d/~%d/-%d, almanac +%d/~%d/-%d, boosts %d/%d, room_overrides %d/%d, questions_resolved=%d, triggered_reeval=%s",
         user_name or "unknown",
         counts["added"],
         counts["updated"],
@@ -704,6 +867,8 @@ async def async_commit_briefing(
         almanac_counts["deleted"],
         boost_counts["applied"],
         boost_counts["applied"] + boost_counts["skipped"],
+        override_counts["applied"],
+        override_counts["applied"] + override_counts["skipped"],
         resolved_questions,
         triggered_reeval,
     )
@@ -713,6 +878,7 @@ async def async_commit_briefing(
         "notes_committed": note_counts,
         "almanac_committed": almanac_counts,
         "comfort_boosts_committed": boost_counts,
+        "room_overrides_committed": override_counts,
         "questions_resolved": resolved_questions,
         "summary_reply": summary_reply,
         "triggered_reeval": triggered_reeval,

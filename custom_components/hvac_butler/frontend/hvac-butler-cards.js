@@ -634,6 +634,15 @@ const ComfortBoostFeeling = {
   TOO_COLD: "too_cold",
   TOO_HOT: "too_hot"
 };
+const RoomOverrideAction = {
+  SET: "set",
+  CLEAR: "clear"
+};
+const RoomOccupancyOverride = {
+  OCCUPIED: "occupied",
+  UNOCCUPIED: "unoccupied",
+  NEUTRAL: "neutral"
+};
 const modalShellStyles = i$3`
   :host {
     position: fixed;
@@ -734,6 +743,11 @@ const badgeStyles = i$3`
     color: #ff8a65;
   }
 
+  .badge-override {
+    background: rgba(0, 188, 212, 0.2);
+    color: #4dd0e1;
+  }
+
   .badge-fallback {
     background: rgba(255, 152, 0, 0.22);
     color: #ffb74d;
@@ -746,7 +760,7 @@ const badgeStyles = i$3`
 `;
 const ALL_SPACES_ID = "__all__";
 function isCollapsibleUnchanged(entry, spaceId) {
-  var _a2, _b;
+  var _a2, _b, _c;
   if (entry.kind === JournalEntryKind.PLAN) return false;
   if (entry.status === ButlerStatus.ERROR || entry.status === ButlerStatus.FALLBACK || entry.heuristic) {
     return false;
@@ -756,8 +770,8 @@ function isCollapsibleUnchanged(entry, spaceId) {
     if (records.length === 0) return true;
     return records.every(
       (rec2) => {
-        var _a3;
-        return !rec2.changed && !rec2.fallback && !rec2.locked && !((_a3 = rec2.comfort_boost) == null ? void 0 : _a3.applied);
+        var _a3, _b2;
+        return !rec2.changed && !rec2.fallback && !rec2.locked && !((_a3 = rec2.comfort_boost) == null ? void 0 : _a3.applied) && !((_b2 = rec2.room_overrides) == null ? void 0 : _b2.some((o2) => o2.applied));
       }
     );
   }
@@ -765,6 +779,7 @@ function isCollapsibleUnchanged(entry, spaceId) {
   if (!rec) return false;
   if (rec.changed || rec.fallback || rec.locked) return false;
   if ((_b = rec.comfort_boost) == null ? void 0 : _b.applied) return false;
+  if ((_c = rec.room_overrides) == null ? void 0 : _c.some((o2) => o2.applied)) return false;
   return true;
 }
 function groupTimelineItems(entries, spaceId) {
@@ -1054,7 +1069,7 @@ let ButlerTimelineView = class extends i {
     );
   }
   _renderEntryRow(entry) {
-    var _a2, _b;
+    var _a2, _b, _c;
     const isAll = this.selectedSpaceId === ALL_SPACES_ID;
     const isPlan = entry.kind === JournalEntryKind.PLAN;
     const allRecs = Object.values(entry.spaces || {});
@@ -1067,7 +1082,11 @@ let ButlerTimelineView = class extends i {
       var _a3;
       return (_a3 = r2.comfort_boost) == null ? void 0 : _a3.applied;
     }) : Boolean((_b = rec == null ? void 0 : rec.comfort_boost) == null ? void 0 : _b.applied);
-    const isUnchangedIntraday = !isPlan && !anyChanged && !anyFallback && !isHeuristic && !anyBoost;
+    const anyOverride = isAll ? allRecs.some((r2) => {
+      var _a3;
+      return (_a3 = r2.room_overrides) == null ? void 0 : _a3.some((o2) => o2.applied);
+    }) : Boolean((_c = rec == null ? void 0 : rec.room_overrides) == null ? void 0 : _c.some((o2) => o2.applied));
+    const isUnchangedIntraday = !isPlan && !anyChanged && !anyFallback && !isHeuristic && !anyBoost && !anyOverride;
     let summaryText;
     if (!isAll) {
       summaryText = (rec == null ? void 0 : rec.summary) || entry.headline || "No details recorded.";
@@ -1105,6 +1124,7 @@ let ButlerTimelineView = class extends i {
                     ${isAll && changedRecs.length > 1 ? `${changedRecs.length} Adjusted` : "Adjusted"}
                   </span>` : A}
             ${anyBoost ? b`<span class="badge badge-boost">Comfort Boost</span>` : A}
+            ${anyOverride ? b`<span class="badge badge-override">Room Override</span>` : A}
           </div>
           <span class="time">${formatShortTimestamp(entry.timestamp)}</span>
         </div>
@@ -1434,9 +1454,9 @@ let ButlerDetailModal = class extends i {
     this.dispatchEvent(new CustomEvent("close-modal", { bubbles: true, composed: true }));
   }
   _isNotableSpace(rec) {
-    var _a2;
+    var _a2, _b;
     return Boolean(
-      rec.changed || rec.fallback || rec.locked || ((_a2 = rec.comfort_boost) == null ? void 0 : _a2.applied)
+      rec.changed || rec.fallback || rec.locked || ((_a2 = rec.comfort_boost) == null ? void 0 : _a2.applied) || ((_b = rec.room_overrides) == null ? void 0 : _b.some((o2) => o2.applied))
     );
   }
   _renderBoostDetail(rec) {
@@ -1450,6 +1470,33 @@ let ButlerDetailModal = class extends i {
         ${boost.applied ? "— applied" : "— not applied (space not on Butler preset)"}
       </div>
     `;
+  }
+  _renderRoomOverrideDetails(rec) {
+    const overrides = rec.room_overrides;
+    if (!overrides || overrides.length === 0) return A;
+    return overrides.map((ov) => {
+      if (ov.action === RoomOverrideAction.CLEAR) {
+        return b`
+          <div class="override-detail">
+            Room Override: cleared ${ov.override_id || "override"}
+            ${ov.applied === false ? "— not applied (space not on Butler preset)" : "— applied"}
+          </div>
+        `;
+      }
+      const targets = Array.isArray(ov.rooms) ? ov.rooms.join(", ") : "rooms";
+      const parts = [];
+      if (ov.occupancy) parts.push(`occ=${ov.occupancy}`);
+      if (ov.weight !== void 0) parts.push(`weight=${ov.weight}`);
+      if (ov.duration_minutes !== void 0) parts.push(`${ov.duration_minutes}m`);
+      if (ov.override_id) parts.push(`id=${ov.override_id}`);
+      const detail = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+      return b`
+        <div class="override-detail">
+          Room Override: ${targets}${detail}${ov.reason ? ` · ${ov.reason}` : ""}
+          ${ov.applied === false ? " — not applied (space not on Butler preset)" : " — applied"}
+        </div>
+      `;
+    });
   }
   _renderWatchStrip(rec) {
     const watch = rec.watch;
@@ -1467,6 +1514,7 @@ let ButlerDetailModal = class extends i {
         ${rec.locked ? b`<span class="badge badge-fallback">Edit Locked</span>` : A}
         ${rec.fallback ? b`<span class="badge badge-fallback">Fallback</span>` : rec.changed ? b`<span class="badge badge-adjusted">Adjusted</span>` : b`<span class="badge badge-unchanged">Unchanged</span>`}
         ${rec.comfort_boost ? b`<span class="badge badge-boost">Comfort Boost</span>` : A}
+        ${rec.room_overrides && rec.room_overrides.length > 0 ? b`<span class="badge badge-override">Room Override</span>` : A}
       </div>
     `;
   }
@@ -1508,6 +1556,7 @@ let ButlerDetailModal = class extends i {
         </div>
         <p class="summary-text">${rec.summary}</p>
         ${this._renderBoostDetail(rec)}
+        ${this._renderRoomOverrideDetails(rec)}
         ${this._renderWatchStrip(rec)}
         ${rec.changed ? this._renderSpaceDiff(rec) : A}
       </div>
@@ -1578,6 +1627,7 @@ let ButlerDetailModal = class extends i {
                     </div>
                     <p class="summary-text">${selectedRec.summary}</p>
                     ${this._renderBoostDetail(selectedRec)}
+                    ${this._renderRoomOverrideDetails(selectedRec)}
                     ${this._renderWatchStrip(selectedRec)}
                     ${this._renderSpaceDiff(selectedRec)}
                   </div>
@@ -1733,6 +1783,14 @@ ButlerDetailModal.styles = [
       font-size: 0.82rem;
       color: #ff8a65;
       background: rgba(255, 112, 67, 0.1);
+      padding: 6px 10px;
+      border-radius: 6px;
+    }
+
+    .override-detail {
+      font-size: 0.82rem;
+      color: #4dd0e1;
+      background: rgba(0, 188, 212, 0.1);
       padding: 6px 10px;
       border-radius: 6px;
     }
@@ -1919,6 +1977,7 @@ let ButlerBriefModal = class extends i {
     this._pendingNoteActions = [];
     this._pendingAlmanacActions = [];
     this._pendingComfortBoostActions = [];
+    this._pendingRoomOverrideActions = [];
     this._pendingQuestionResolutions = [];
     this._readyToCommit = false;
     this._confirmDiscard = false;
@@ -2024,6 +2083,11 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         `${this._pendingComfortBoostActions.length} comfort ${this._pendingComfortBoostActions.length === 1 ? "boost" : "boosts"}`
       );
     }
+    if (this._pendingRoomOverrideActions.length > 0) {
+      parts.push(
+        `${this._pendingRoomOverrideActions.length} room ${this._pendingRoomOverrideActions.length === 1 ? "override" : "overrides"}`
+      );
+    }
     if (this._pendingQuestionResolutions.length > 0) {
       parts.push(
         `${this._pendingQuestionResolutions.length} ${this._pendingQuestionResolutions.length === 1 ? "question" : "questions"} resolved`
@@ -2106,6 +2170,10 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         resp.comfort_boost_actions,
         this._pendingComfortBoostActions
       );
+      this._pendingRoomOverrideActions = mergeActions(
+        resp.room_override_actions,
+        this._pendingRoomOverrideActions
+      );
       this._pendingQuestionResolutions = mergeActions(
         resp.question_resolutions,
         this._pendingQuestionResolutions
@@ -2137,12 +2205,14 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
       this._pendingNoteActions = [];
       this._pendingAlmanacActions = [];
       this._pendingComfortBoostActions = [];
+      this._pendingRoomOverrideActions = [];
       this._pendingQuestionResolutions = [];
     }
     const actionsToSend = this._pendingActions;
     const noteActionsToSend = this._pendingNoteActions;
     const almanacActionsToSend = this._pendingAlmanacActions;
     const comfortBoostActionsToSend = this._pendingComfortBoostActions;
+    const roomOverrideActionsToSend = this._pendingRoomOverrideActions;
     const resolutionsToSend = this._pendingQuestionResolutions;
     this._messages = finalMessages;
     this._draft = "";
@@ -2156,6 +2226,7 @@ Tell me how you'd like me to handle them (or which ones to ignore).`;
         note_actions: noteActionsToSend,
         almanac_actions: almanacActionsToSend,
         comfort_boost_actions: comfortBoostActionsToSend,
+        room_override_actions: roomOverrideActionsToSend,
         question_resolutions: resolutionsToSend,
         session_id: this._sessionId,
         mode: this.initialFocus
@@ -2570,6 +2641,9 @@ __decorateClass$1([
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingComfortBoostActions", 2);
+__decorateClass$1([
+  r()
+], ButlerBriefModal.prototype, "_pendingRoomOverrideActions", 2);
 __decorateClass$1([
   r()
 ], ButlerBriefModal.prototype, "_pendingQuestionResolutions", 2);
@@ -3406,6 +3480,8 @@ export {
   ComfortBoostFeeling,
   HvacMode,
   JournalEntryKind,
-  JournalTriggerType
+  JournalTriggerType,
+  RoomOccupancyOverride,
+  RoomOverrideAction
 };
 //# sourceMappingURL=hvac-butler-cards.js.map

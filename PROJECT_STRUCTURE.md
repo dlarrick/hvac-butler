@@ -91,6 +91,7 @@ hvac-butler/
     ├── test_coordinator.py             # End-to-end nightly plan, native schedule write, intraday & shadow-mode tests
     ├── test_diagnostics.py             # Standard HA Diagnostics export tests
     ├── test_external_calendars.py      # External calendar scan, AI triage, time/content sync, deletes & Q&A tests
+    ├── test_fusion_levers.py           # Progressive-enhancement hvac_fusion room_overrides & non-cancellation tests
     ├── test_guardrails.py              # Directed deadband, hard bounds, mode coercion, delta clamp, fallback tests
     ├── test_health_monitor.py          # Proactive Repair Issues for missing/unavailable entities, schedules & stuck locks
     ├── test_heuristics.py              # Deterministic non-AI heuristic fallback & LLM outage degradation tests
