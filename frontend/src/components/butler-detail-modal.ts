@@ -3,6 +3,7 @@ import { customElement, property } from 'lit/decorators.js';
 import {
   ButlerStatus,
   ComfortBoostFeeling,
+  RoomOverrideAction,
   type JournalEntry,
   type JournalSpaceRecord
 } from '../types';
@@ -130,6 +131,14 @@ export class ButlerDetailModal extends LitElement {
       font-size: 0.82rem;
       color: #ff8a65;
       background: rgba(255, 112, 67, 0.1);
+      padding: 6px 10px;
+      border-radius: 6px;
+    }
+
+    .override-detail {
+      font-size: 0.82rem;
+      color: #4dd0e1;
+      background: rgba(0, 188, 212, 0.1);
       padding: 6px 10px;
       border-radius: 6px;
     }
@@ -286,7 +295,11 @@ export class ButlerDetailModal extends LitElement {
 
   private _isNotableSpace(rec: JournalSpaceRecord): boolean {
     return Boolean(
-      rec.changed || rec.fallback || rec.locked || rec.comfort_boost?.applied
+      rec.changed ||
+        rec.fallback ||
+        rec.locked ||
+        rec.comfort_boost?.applied ||
+        rec.room_overrides?.some((o) => o.applied)
     );
   }
 
@@ -303,6 +316,38 @@ export class ButlerDetailModal extends LitElement {
           : '— not applied (space not on Butler preset)'}
       </div>
     `;
+  }
+
+  private _renderRoomOverrideDetails(rec: JournalSpaceRecord) {
+    const overrides = rec.room_overrides;
+    if (!overrides || overrides.length === 0) return nothing;
+    return overrides.map((ov) => {
+      if (ov.action === RoomOverrideAction.CLEAR) {
+        return html`
+          <div class="override-detail">
+            Room Override: cleared ${ov.override_id || 'override'}
+            ${ov.applied === false
+              ? '— not applied (space not on Butler preset)'
+              : '— applied'}
+          </div>
+        `;
+      }
+      const targets = Array.isArray(ov.rooms) ? ov.rooms.join(', ') : 'rooms';
+      const parts: string[] = [];
+      if (ov.occupancy) parts.push(`occ=${ov.occupancy}`);
+      if (ov.weight !== undefined) parts.push(`weight=${ov.weight}`);
+      if (ov.duration_minutes !== undefined) parts.push(`${ov.duration_minutes}m`);
+      if (ov.override_id) parts.push(`id=${ov.override_id}`);
+      const detail = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+      return html`
+        <div class="override-detail">
+          Room Override: ${targets}${detail}${ov.reason ? ` · ${ov.reason}` : ''}
+          ${ov.applied === false
+            ? ' — not applied (space not on Butler preset)'
+            : ' — applied'}
+        </div>
+      `;
+    });
   }
 
   private _renderWatchStrip(rec: JournalSpaceRecord) {
@@ -333,6 +378,9 @@ export class ButlerDetailModal extends LitElement {
             : html`<span class="badge badge-unchanged">Unchanged</span>`}
         ${rec.comfort_boost
           ? html`<span class="badge badge-boost">Comfort Boost</span>`
+          : nothing}
+        ${rec.room_overrides && rec.room_overrides.length > 0
+          ? html`<span class="badge badge-override">Room Override</span>`
           : nothing}
       </div>
     `;
@@ -381,6 +429,7 @@ export class ButlerDetailModal extends LitElement {
         </div>
         <p class="summary-text">${rec.summary}</p>
         ${this._renderBoostDetail(rec)}
+        ${this._renderRoomOverrideDetails(rec)}
         ${this._renderWatchStrip(rec)}
         ${rec.changed ? this._renderSpaceDiff(rec) : nothing}
       </div>
@@ -468,6 +517,7 @@ export class ButlerDetailModal extends LitElement {
                     </div>
                     <p class="summary-text">${selectedRec.summary}</p>
                     ${this._renderBoostDetail(selectedRec)}
+                    ${this._renderRoomOverrideDetails(selectedRec)}
                     ${this._renderWatchStrip(selectedRec)}
                     ${this._renderSpaceDiff(selectedRec)}
                   </div>

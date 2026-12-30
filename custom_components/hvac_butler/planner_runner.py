@@ -15,6 +15,7 @@ from homeassistant.util import dt as dt_util
 if TYPE_CHECKING:
     from .coordinator import HvacButlerCoordinator
 
+from .ai_validation import validate_intraday_room_overrides
 from .const import (
     AI_FAILED_RETRY_LEASE,
     AWAY_ALARM_STATES,
@@ -25,6 +26,8 @@ from .const import (
     CONF_UNOCCUPIED_SCHEDULE,
     DAYS_OF_WEEK,
     HVAC_FUSION_DOMAIN,
+    HVAC_FUSION_SERVICE_CLEAR_ROOM_OVERRIDE,
+    HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
     INTRADAY_COOLDOWN_PERIOD,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
@@ -32,12 +35,17 @@ from .const import (
     ButlerStatus,
     JournalKind,
     NotebookScope,
+    RoomOverrideAction,
     TelemetryContext,
     TriggerType,
     WatchWakeReason,
     WeatherStatus,
 )
-from .guardrails import validate_and_clamp_blocks, validate_comfort_boost
+from .guardrails import (
+    validate_and_clamp_blocks,
+    validate_comfort_boost,
+    validate_room_override_action,
+)
 from .heuristics import (
     build_heuristic_intraday_revision,
     build_heuristic_nightly_plan,
@@ -773,6 +781,17 @@ async def async_run_intraday_revision(
 
         curr_temp, preset, modes, is_locked = coordinator._get_climate_info(climate_eid)
         temp_degraded, temp_range = coordinator._get_climate_temp_quality(climate_eid)
+        rooms_ctx, active_overrides_ctx, valid_room_ids, standby_room_ids = (
+            coordinator._get_climate_room_context(climate_eid)
+        )
+        has_room_override_svc = coordinator.hass.services.has_service(
+            HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE
+        )
+        room_overrides_available = bool(
+            has_room_override_svc
+            and (rooms_ctx or active_overrides_ctx)
+            and preset == BUTLER_PRESET_NAME
+        )
         default_mode = space_conf.get(CONF_DEFAULT_MODE, MODE_OCCUPIED)
 
         occ_week = await read_schedule_fn(coordinator.hass, occ_eid)
@@ -870,6 +889,9 @@ async def async_run_intraday_revision(
                 ),
                 temp_sensor_degraded=temp_degraded,
                 temp_confidence_range=temp_range,
+                rooms=rooms_ctx,
+                active_room_overrides=active_overrides_ctx,
+                room_overrides_available=room_overrides_available,
             )
         )
         space_meta[space_id] = {
@@ -877,6 +899,9 @@ async def async_run_intraday_revision(
             "climate_eid": climate_eid,
             "curr_temp": curr_temp,
             "temp_degraded": temp_degraded,
+            "valid_room_ids": valid_room_ids,
+            "standby_room_ids": standby_room_ids,
+            "room_overrides_available": room_overrides_available,
             "preset": preset,
             "modes": set(modes),
             "is_locked": is_locked,
@@ -967,13 +992,36 @@ async def async_run_intraday_revision(
     target_watch_space_ids = list(space_meta.keys())
     intraday_prompt_utc = get_utc_now()
     ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(intraday_telemetry_ctx)
+    valid_rooms_by_space = {
+        sid: meta["valid_room_ids"] for sid, meta in space_meta.items()
+    }
+    standby_rooms_by_space = {
+        sid: meta["standby_room_ids"] for sid, meta in space_meta.items()
+    }
+
+    allowed_room_override_spaces = {
+        sid for sid, meta in space_meta.items() if meta["room_overrides_available"]
+    }
+
+    def _validate_intraday_response(res: dict[str, Any]) -> list[str]:
+        errs = coordinator._validate_spaces_watches(
+            res, target_watch_space_ids, reference_utc=intraday_prompt_utc
+        )
+        errs.extend(
+            validate_intraday_room_overrides(
+                res,
+                valid_rooms_by_space=valid_rooms_by_space,
+                standby_rooms_by_space=standby_rooms_by_space,
+                allowed_space_ids=allowed_room_override_spaces,
+            )
+        )
+        return errs
+
     try:
         ai_json = await coordinator._async_call_ai_task(
             "hvac_butler_intraday_revision",
             prompt,
-            validator=lambda res: coordinator._validate_spaces_watches(
-                res, target_watch_space_ids, reference_utc=intraday_prompt_utc
-            ),
+            validator=_validate_intraday_response,
             enable_lookup_tools=True,
         )
         ai_spaces = ai_json.get("spaces", {}) if isinstance(ai_json, dict) else {}
@@ -1001,6 +1049,12 @@ async def async_run_intraday_revision(
     guardrails = coordinator.guardrails
     has_comfort_boost = coordinator.hass.services.has_service(
         HVAC_FUSION_DOMAIN, "comfort_boost"
+    )
+    has_set_room_override = coordinator.hass.services.has_service(
+        HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE
+    )
+    has_clear_room_override = coordinator.hass.services.has_service(
+        HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_CLEAR_ROOM_OVERRIDE
     )
 
     for space_id, meta in space_meta.items():
@@ -1087,7 +1141,8 @@ async def async_run_intraday_revision(
             if blocks_changed:
                 spaces_changed += 1
 
-        # 2. Progressive enhancement: dispatch hvac_fusion.comfort_boost only if space is on "Butler"
+        # 2. Progressive enhancement: dispatch hvac_fusion levers only if space is on "Butler"
+        # Invariant: routine intraday checks & heuristic fallbacks NEVER implicitly cancel overrides.
         boost = validate_comfort_boost(ai_entry.get("comfort_boost"))
         boost_applied = False
         if (
@@ -1103,6 +1158,58 @@ async def async_run_intraday_revision(
                 {ATTR_ENTITY_ID: meta["climate_eid"], **boost},
                 blocking=False,
             )
+
+        room_override_records: list[dict[str, Any]] = []
+        any_room_override_applied = False
+        raw_room_ovs = ai_entry.get("room_overrides")
+        if (
+            isinstance(raw_room_ovs, list)
+            and not ai_failed
+            and meta["room_overrides_available"]
+        ):
+            for raw_ov in raw_room_ovs:
+                validated_ov = validate_room_override_action(
+                    raw_ov,
+                    valid_room_ids=meta["valid_room_ids"],
+                    standby_room_ids=meta["standby_room_ids"],
+                )
+                if validated_ov is None:
+                    continue
+                verb = validated_ov["action"]
+                applied_ov = False
+                if not coordinator._unloaded and meta["preset"] == BUTLER_PRESET_NAME:
+                    if verb == RoomOverrideAction.SET.value and has_set_room_override:
+                        payload_data = {
+                            ATTR_ENTITY_ID: meta["climate_eid"],
+                            **{k: v for k, v in validated_ov.items() if k != "action"},
+                        }
+                        await coordinator.hass.services.async_call(
+                            HVAC_FUSION_DOMAIN,
+                            HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
+                            payload_data,
+                            blocking=False,
+                        )
+                        applied_ov = True
+                    elif (
+                        verb == RoomOverrideAction.CLEAR.value
+                        and has_clear_room_override
+                    ):
+                        await coordinator.hass.services.async_call(
+                            HVAC_FUSION_DOMAIN,
+                            HVAC_FUSION_SERVICE_CLEAR_ROOM_OVERRIDE,
+                            {
+                                ATTR_ENTITY_ID: meta["climate_eid"],
+                                "override_id": validated_ov["override_id"],
+                            },
+                            blocking=False,
+                        )
+                        applied_ov = True
+                if applied_ov:
+                    any_room_override_applied = True
+                room_override_records.append({**validated_ov, "applied": applied_ov})
+
+        if (boost_applied or any_room_override_applied) and not blocks_changed:
+            spaces_changed += 1
 
         if coordinator._unloaded:
             return not ai_failed
@@ -1145,11 +1252,18 @@ async def async_run_intraday_revision(
         active_watch = coordinator.watch_manager.get_space_watch(space_id)
         journal_spaces[space_id] = {
             "name": meta["name"],
-            "changed": bool(blocks_changed or boost_applied),
+            "changed": bool(
+                blocks_changed or boost_applied or any_room_override_applied
+            ),
             "summary": explanations[space_id],
             "fallback": bool(used_fallback),
             "locked": bool(meta["is_locked"]),
             "comfort_boost": ({**boost, "applied": boost_applied} if boost else None),
+            **(
+                {"room_overrides": room_override_records}
+                if room_override_records
+                else {}
+            ),
             "guardrail_notes": guardrail_notes,
             **(
                 {"watch_warnings": list(watch_res.warnings)}

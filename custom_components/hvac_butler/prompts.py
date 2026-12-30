@@ -133,6 +133,9 @@ class SpaceIntradayContext:
     previous_watch_warnings: list[str] = field(default_factory=list)
     temp_sensor_degraded: bool = False
     temp_confidence_range: list[float] | None = None
+    rooms: list[dict[str, Any]] = field(default_factory=list)
+    active_room_overrides: list[dict[str, Any]] = field(default_factory=list)
+    room_overrides_available: bool = False
 
     def to_prompt_dict(self) -> tuple[dict[str, Any], bool]:
         """Serialize per-space intraday context; returns `(space_dict, matches_plan)`."""
@@ -151,6 +154,10 @@ class SpaceIntradayContext:
             "active_preset": self.active_preset,
             "space_notes": self.space_notes,
         }
+        if self.rooms:
+            out["rooms"] = list(self.rooms)
+        if self.active_room_overrides:
+            out["active_room_overrides"] = list(self.active_room_overrides)
         if self.occupancy_certainty is not None:
             out["occupancy_certainty"] = dict(self.occupancy_certainty)
         if self.previous_watch_warnings:
@@ -515,6 +522,24 @@ def build_intraday_context_payload(
     return payload, matches_plan_count
 
 
+def _room_overrides_domain_guidance(*, is_briefing: bool) -> str:
+    """Return shared, lean domain-meaning guidance for `room_overrides` / `room_override_actions`."""
+    field_name = "room_override_actions" if is_briefing else "room_overrides"
+    prefix = f"- `{field_name}` →" if is_briefing else f"5. `{field_name}`:"
+    source_line = (
+        "Emit directly for immediate intra-space adjustments, or record future, recurring, or standing room-sensing preferences in `calendar_actions` / `note_actions` (including playbooks) for runtime agents to apply when relevant."
+        if is_briefing
+        else "Use when live conditions, `calendar_events`, standing notes, or `reference_playbooks` call for rebalancing sensing within a space."
+    )
+    return (
+        f"{prefix} TTL-bounded overrides on spaces with `room_overrides_available: true` that activate `standby` sensors or prioritize/deprioritize specific room sensors (via occupancy or weight) to balance perceived comfort **within** a space rather than across spaces. "
+        f"{source_line} "
+        '`"all"` targets non-standby rooms only; `"occupied"`/`"unoccupied"` accept `weight` only; `duration_minutes` (15–720) is required on `set`. '
+        'Supply `"butler:<slug>"` `override_id` if Butler may clear/renew it later, or omit it for fire-and-forget TTL. '
+        'Routine checks never auto-cancel active overrides, and Butler may only `clear` `"butler:*"` IDs (never human/external overrides).'
+    )
+
+
 def build_intraday_prompt(
     context: IntradayPlanContext,
     guardrails: GuardrailConfig,
@@ -535,6 +560,17 @@ def build_intraday_prompt(
     )
     watch_spec = format_watch_capabilities_prompt()
 
+    any_room_ov = any(
+        s.room_overrides_available and (s.rooms or s.active_room_overrides)
+        for s in context.spaces
+    )
+
+    extra_actions_lines = ""
+    extra_schema_lines = ""
+    if any_room_ov:
+        extra_actions_lines += "\n" + _room_overrides_domain_guidance(is_briefing=False)
+        extra_schema_lines += '\n      "room_overrides": [ { "action": "set", "override_id": "butler:<slug> (optional)", "rooms": ["<room_id>|all|standby|coldest|occupied|unoccupied"], "occupancy": "occupied"|"unoccupied"|"neutral", "weight": 0.0, "duration_minutes": 120, "reason": "short reason" } | { "action": "clear", "override_id": "butler:<slug>" } ],'
+
     # Keep the entire instruction + schema prefix free of volatile `now_time` so
     # consecutive intraday runs and multi-turn tool calls hit provider prefix caches.
     return f"""You are the HVAC Butler Intraday Reviser.
@@ -548,7 +584,7 @@ Available Actions per Space:
 1. `schedule_updates`: Replacement blocks covering `now_time` through `24:00:00`, or `null` if no change is needed. Only emit `hvac_mode` values listed in `supported_hvac_modes` (preferring the baseline schedule's mode).
 2. `comfort_boost`: {{"feeling": "too_cold"|"too_hot", "delta_f": number, "duration_minutes": number}}, or `null` if not needed.
 3. `intraday_explanation`: 1 concise sentence if no change is needed, or 1-2 sentences if adjusted explaining what changed and why.
-4. `watch`: Required ephemeral wake delegation (`triggers`, optional `recheck_at`, and concise `watching_summary`) so quiet periods stay silent until an actionable exception occurs.
+4. `watch`: Required ephemeral wake delegation (`triggers`, optional `recheck_at`, and concise `watching_summary`) so quiet periods stay silent until an actionable exception occurs.{extra_actions_lines}
 
 Strict Guardrails:
 - Every block must have `from < to`, no overlaps, and cover `now_time` to `24:00:00` cleanly.
@@ -559,7 +595,7 @@ Output ONLY valid JSON matching this exact structure:
   "spaces": {{
     "<space_id>": {{
       "schedule_updates": [ ...blocks... ] | null,
-      "comfort_boost": {{ "feeling": "too_cold", "delta_f": 2.0, "duration_minutes": 60 }} | null,
+      "comfort_boost": {{ "feeling": "too_cold", "delta_f": 2.0, "duration_minutes": 60 }} | null,{extra_schema_lines}
       "intraday_explanation": "1-2 sentence freeform explanation.",
       "watch": {{
         "triggers": [ ...0 or more exception watch triggers... ],
@@ -687,9 +723,49 @@ def build_briefing_prompt(
         else ""
     )
 
+    any_room_ov = (not is_questions_mode) and any(
+        "room_overrides_available" in s for s in spaces
+    )
+
+    finalize_actions_list = (
+        "`calendar_actions`, `note_actions`, `almanac_actions`, `comfort_boost_actions`, `room_override_actions`, and `question_resolutions`"
+        if any_room_ov
+        else "`calendar_actions`, `note_actions`, `almanac_actions`, `comfort_boost_actions`, and `question_resolutions`"
+    )
     finalize_rule = (
-        "\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Save & Apply / Done. Do NOT ask any more questions. Emit the best concrete `calendar_actions`, `note_actions`, `almanac_actions`, `comfort_boost_actions`, and `question_resolutions` (only for questions actually addressed in the conversation—leave unaddressed questions pending), set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
+        f"\n- **FINALIZE MODE (`finalize_now: true`):** The user clicked Save & Apply / Done. Do NOT ask any more questions. Emit the best concrete {finalize_actions_list} (only for questions actually addressed in the conversation—leave unaddressed questions pending), set `ready_to_commit: true`, and give a 1-sentence confirmation in `reply`."
         if finalize
+        else ""
+    )
+
+    room_override_goal_line = (
+        "\n" + _room_overrides_domain_guidance(is_briefing=True) if any_room_ov else ""
+    )
+    authority_levers = (
+        "calendar, Notebook, Almanac, `comfort_boost`, and `room_override_actions`"
+        if any_room_ov
+        else "calendar, Notebook, Almanac, and `comfort_boost`"
+    )
+    shadow_levers = (
+        "neither Butler's schedule, `comfort_boost`, nor `room_override_actions`"
+        if any_room_ov
+        else "neither Butler's schedule nor `comfort_boost`"
+    )
+    room_override_schema_block = (
+        """
+  "room_override_actions": [
+    {
+      "space_id": "<configured space_id with room_overrides_available=true>",
+      "action": "set" | "clear",
+      "override_id": "butler:<short_slug> (optional on set; required on clear)",
+      "rooms": ["<room_id from space.rooms or selector: all (non-standby only)|standby|coldest|occupied|unoccupied>"],
+      "occupancy": "occupied" | "unoccupied" | "neutral",
+      "weight": 1.0,
+      "duration_minutes": 120,
+      "reason": "short human-readable reason"
+    }
+  ],"""
+        if any_room_ov
         else ""
     )
 
@@ -730,7 +806,7 @@ The homeowner may be telling you about upcoming or recurring plans, standing hou
 Your Goal:
 Interview the homeowner briefly in a warm, concise butler tone so every piece of information you record is grounded, unambiguous, and filed in the right storage tier:
 - `calendar_actions` → `calendar.hvac_butler_notes` for dated one-off or recurring time-bounded events (including immediate temporary temperature or occupancy overrides).
-- `comfort_boost_actions` → immediate, linearly decaying `hvac_fusion.comfort_boost` nudges (`too_cold` / `too_hot`) for generic relative comfort requests when a space reports `comfort_boost_available: true`.
+- `comfort_boost_actions` → immediate, linearly decaying `hvac_fusion.comfort_boost` nudges (`too_cold` / `too_hot`) for generic relative comfort requests when a space reports `comfort_boost_available: true`.{room_override_goal_line}
 - `note_actions` → Butler's Notebook (`scope: "house"`, `"<space_id>"`, or `"playbook"`): succinct, tactical, active-season rules that Nightly, Intraday, or Calendar Triage actually act on. Playbooks are injected only when relevant so event-only exceptions never clutter everyday notes.
 - `almanac_actions` → House Almanac (`upsert` / `delete` named plain-Markdown entries): durable, higher-level structural, hardware, rationale, or historical reference (`layout`, `household`, `equipment`, `sensors`, `seasonal_guidance`, `calibration_log`, `schedule_rationale`, `blind_spots`)—never injected into Nightly/Intraday. Always call `get_almanac_entries(slugs)` to read an existing entry before replacing it so you don't drop details.
 
@@ -739,11 +815,11 @@ Interview the homeowner briefly in a warm, concise butler tone so every piece of
 ---
 
 Guidelines:
-- **Ground every item before filing:** Check each request against `spaces`, `configured_entities`, `guardrails`, and—whenever the homeowner references an unconfigured sensor, light, lock, person tracker, zone, group, or room—look it up with your read-only HA tools first (and use `history__get_history` if helpful to verify active/idle thresholds). Ask 1–2 sharp clarifying questions to confirm exact entities/areas/outcomes (e.g. which lamps or spaces they mean), tell them plainly if a required HA entity or zone does not exist yet so they can add it in Home Assistant, and record verified exact `entity_id`s, canonical `area_id`s, or zone names in concise plain-English Notebook notes so your runtime agents can delegate watches cleanly. Call Butler cannot edit baseline `schedule.*` entities directly (those are edited in Home Assistant or via the external MCP Advisor); politely decline requests outside Butler's calendar, Notebook, Almanac, and `comfort_boost` authority rather than saving dead notes.
+- **Ground every item before filing:** Check each request against `spaces`, `configured_entities`, `guardrails`, and—whenever the homeowner references an unconfigured sensor, light, lock, person tracker, zone, group, or room—look it up with your read-only HA tools first (and use `history__get_history` if helpful to verify active/idle thresholds). Ask 1–2 sharp clarifying questions to confirm exact entities/areas/outcomes (e.g. which lamps or spaces they mean), tell them plainly if a required HA entity or zone does not exist yet so they can add it in Home Assistant, and record verified exact `entity_id`s, canonical `area_id`s, or zone names in concise plain-English Notebook notes so your runtime agents can delegate watches cleanly. Call Butler cannot edit baseline `schedule.*` entities directly (those are edited in Home Assistant or via the external MCP Advisor); politely decline requests outside Butler's {authority_levers} authority rather than saving dead notes.
 - **Immediate temperature, occupancy, & comfort requests:**
   - If the homeowner asks for a temporary adjustment to a space and mentions a **specific end time/duration**, a **specific target temperature**, or an **occupancy state** standing in for comfort/setback (even if phrased as *"set"*, *"raise"*, *"make"*, or *"mark"*, e.g. *"set the first floor to 70° until 2:45"*, *"set the loft to 68°"*, *"make the loft occupied"*), handle it transparently by emitting a timed `calendar_actions` entry (`all_day: false`, starting at `current_timestamp`, scoped to `<space_id>` in `spaces`)—committing a today-scoped event immediately updates the active Butler schedule. Validate any requested temperature against `guardrails` (clarify/decline out-of-bounds values), and if no end time or duration was given, ask 1 quick clarifying question for how long / until when before setting `ready_to_commit: true`.
   - If the homeowner gives a **generic relative comfort nudge** with no specific target temperature, end time/duration, or occupancy state (e.g. *"make the first floor warmer"*, *"it's chilly in the loft"*, *"cool down the bedroom a bit"*), emit a `comfort_boost_actions` entry for that space when `comfort_boost_available` is `true` (bounded to `delta_f` 0.5–4.0°F and `duration_minutes` 15–180). If `comfort_boost_available` is `false` and the space is NOT in `shadow_mode` (standalone HA without `hvac_fusion`), briefly note that and offer a timed calendar entry instead (which immediately updates `schedule.<space>_butler`, asking for target temperature/duration if needed).
-  - **Shadow mode (`shadow_mode: true`):** Whenever an immediate request targets a space with `shadow_mode: true`, include a brief, polite heads-up that the space is currently on its `active_preset` rather than `"Butler"` (in case shadow mode is unintentional), so neither Butler's schedule nor `comfort_boost` will physically change the room until it is switched to `"Butler"` (or adjusted on the thermostat directly)—do not suggest a calendar entry as a physical workaround while in shadow mode.
+  - **Shadow mode (`shadow_mode: true`):** Whenever an immediate request targets a space with `shadow_mode: true`, include a brief, polite heads-up that the space is currently on its `active_preset` rather than `"Butler"` (in case shadow mode is unintentional), so {shadow_levers} will physically change the room until it is switched to `"Butler"` (or adjusted on the thermostat directly)—do not suggest a calendar entry as a physical workaround while in shadow mode.
 - **Trust existing context & never claim saved before commit:** Don't ask about details already covered by `standing_notes` or routine occupancy handled by configured entities. Once you have enough detail, emit the actions, set `ready_to_commit: true`, and confirm concisely what is **ready to apply**—while `finalize_now` is `false`, **never** speak in past tense as if already saved/scheduled (e.g., avoid *"I've scheduled..."* or *"Done, I updated..."*); explicitly remind the homeowner to click **Save & Apply** when ready (or let you know if they'd like to adjust anything).
 - **Playbooks vs. notes & calendar entries:** Store reusable instructions for named events or weather situations once as `scope: "playbook"` with a clear `name`, and reference it from calendar entries via `"playbook"`. For weather-driven playbooks, set `"triggers"` as a conservative, location-aware inclusion gate (all specified keys must match; `conditions` matches any listed Home Assistant weather slug: {weather_slugs}). Leave `"triggers": null` for calendar-only playbooks.
 - **Household Roster & People (`people`):** Keep the standing household roster (who normally lives in the house, plus who owns each external calendar) as a `scope: "house"` standing note; if missing and relevant, ask once and record it. Record temporary visitors (overnight or multi-day guests, housesitters) as single- or multi-day calendar events with `"people": {{"<guest>": "home"}}` (and any guest room in `"spaces"`). Record an individual's away outing as `"people": {{"<person>": "away"}}` and leave `"spaces"` empty unless a specific room is also affected.
@@ -796,7 +872,7 @@ Output ONLY valid JSON matching this exact structure:
       "delta_f": 2.0,
       "duration_minutes": 60
     }}
-  ],
+  ],{room_override_schema_block}
   "question_resolutions": [
     {{
       "question_id": "id from pending_calendar_questions",

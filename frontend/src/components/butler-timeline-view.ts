@@ -244,8 +244,16 @@ export class ButlerTimelineView extends LitElement {
     const anyBoost = isAll
       ? allRecs.some((r) => r.comfort_boost?.applied)
       : Boolean(rec?.comfort_boost?.applied);
+    const anyOverride = isAll
+      ? allRecs.some((r) => r.room_overrides?.some((o) => o.applied))
+      : Boolean(rec?.room_overrides?.some((o) => o.applied));
     const isUnchangedIntraday =
-      !isPlan && !anyChanged && !anyFallback && !isHeuristic && !anyBoost;
+      !isPlan &&
+      !anyChanged &&
+      !anyFallback &&
+      !isHeuristic &&
+      !anyBoost &&
+      !anyOverride;
 
     let summaryText: string;
     if (!isAll) {
@@ -299,6 +307,9 @@ export class ButlerTimelineView extends LitElement {
                 : nothing}
             ${anyBoost
               ? html`<span class="badge badge-boost">Comfort Boost</span>`
+              : nothing}
+            ${anyOverride
+              ? html`<span class="badge badge-override">Room Override</span>`
               : nothing}
           </div>
           <span class="time">${formatShortTimestamp(entry.timestamp)}</span>

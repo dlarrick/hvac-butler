@@ -108,6 +108,11 @@ export const badgeStyles = css`
     color: #ff8a65;
   }
 
+  .badge-override {
+    background: rgba(0, 188, 212, 0.2);
+    color: #4dd0e1;
+  }
+
   .badge-fallback {
     background: rgba(255, 152, 0, 0.22);
     color: #ffb74d;

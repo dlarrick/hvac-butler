@@ -275,6 +275,37 @@ class ComfortBoostFeeling(StrEnum):
     TOO_HOT = "too_hot"
 
 
+class RoomSelector(StrEnum):
+    """Dynamic (floating) room selectors supported by hvac_fusion.set_room_override."""
+
+    ALL = "all"
+    STANDBY = "standby"
+    COLDEST = "coldest"
+    OCCUPIED = "occupied"
+    UNOCCUPIED = "unoccupied"
+
+
+class RoomOccupancyOverride(StrEnum):
+    """Forced room occupancy states supported by hvac_fusion.set_room_override."""
+
+    OCCUPIED = "occupied"
+    UNOCCUPIED = "unoccupied"
+    NEUTRAL = "neutral"
+
+
+class RoomOverrideAction(StrEnum):
+    """Action verbs for Butler progressive-enhancement room_override directives."""
+
+    SET = "set"
+    CLEAR = "clear"
+
+
+BUTLER_OVERRIDE_ID_PREFIX = "butler:"
+HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE = "set_room_override"
+HVAC_FUSION_SERVICE_CLEAR_ROOM_OVERRIDE = "clear_room_override"
+MAX_BUTLER_ROOM_OVERRIDE_DURATION_MINUTES = 720
+
+
 class ChatRole(StrEnum):
     """Valid conversational roles for Call Butler briefing transcripts."""
 

@@ -90,6 +90,21 @@ export const ComfortBoostFeeling = {
 export type ComfortBoostFeelingValue =
   (typeof ComfortBoostFeeling)[keyof typeof ComfortBoostFeeling];
 
+export const RoomOverrideAction = {
+  SET: 'set',
+  CLEAR: 'clear'
+} as const;
+export type RoomOverrideActionValue =
+  (typeof RoomOverrideAction)[keyof typeof RoomOverrideAction];
+
+export const RoomOccupancyOverride = {
+  OCCUPIED: 'occupied',
+  UNOCCUPIED: 'unoccupied',
+  NEUTRAL: 'neutral'
+} as const;
+export type RoomOccupancyOverrideValue =
+  (typeof RoomOccupancyOverride)[keyof typeof RoomOccupancyOverride];
+
 export interface CustomCardEntry {
   type: string;
   name: string;
@@ -114,6 +129,17 @@ export interface ComfortBoostRecord {
   applied?: boolean;
 }
 
+export interface RoomOverrideRecord {
+  action: RoomOverrideActionValue | string;
+  override_id?: string;
+  rooms?: string[];
+  occupancy?: RoomOccupancyOverrideValue | string;
+  weight?: number;
+  duration_minutes?: number;
+  reason?: string;
+  applied?: boolean;
+}
+
 export interface SpaceWatchRecord {
   space_id?: string;
   watching_summary: string;
@@ -131,6 +157,7 @@ export interface JournalSpaceRecord {
   fallback?: boolean;
   locked?: boolean;
   comfort_boost?: ComfortBoostRecord | null;
+  room_overrides?: RoomOverrideRecord[];
   guardrail_notes?: string[];
   watch?: SpaceWatchRecord | null;
   before_blocks?: Record<string, ScheduleBlock[]>;
@@ -265,6 +292,7 @@ export interface BriefTurnResponse {
   note_actions?: Record<string, unknown>[];
   almanac_actions?: Record<string, unknown>[];
   comfort_boost_actions?: Record<string, unknown>[];
+  room_override_actions?: Record<string, unknown>[];
   question_resolutions?: Record<string, unknown>[];
 }
 
@@ -285,6 +313,10 @@ export interface BriefCommitResponse {
     deleted: number;
   };
   comfort_boosts_committed?: {
+    applied: number;
+    skipped: number;
+  };
+  room_overrides_committed?: {
     applied: number;
     skipped: number;
   };

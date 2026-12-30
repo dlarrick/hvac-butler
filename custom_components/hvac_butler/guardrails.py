@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.climate import HVACMode
 
 from .const import (
+    BUTLER_OVERRIDE_ID_PREFIX,
     DEFAULT_MAX_AI_DELTA_F,
     DEFAULT_MAX_COOL_TEMP,
     DEFAULT_MAX_HEAT_TEMP,
     DEFAULT_MIN_COOL_TEMP,
     DEFAULT_MIN_HEAT_TEMP,
     HEATING_REGIME_OUTDOOR_THRESHOLD_F,
+    MAX_BUTLER_ROOM_OVERRIDE_DURATION_MINUTES,
     MIN_DEADBAND_F,
     ComfortBoostFeeling,
+    RoomOccupancyOverride,
+    RoomOverrideAction,
+    RoomSelector,
 )
 from .schedule_utils import ScheduleBlock, parse_ha_blocks, slice_blocks_to_window
 from .store_utils import serialize_dataclass
@@ -353,3 +359,134 @@ def validate_comfort_boost(raw_boost: dict[str, Any] | None) -> dict[str, Any] |
         "duration_minutes": int(_clamp(duration, 15, 180)),
         "decay": True,
     }
+
+
+_FLOATING_ROOM_SELECTORS = frozenset(s.value for s in RoomSelector)
+_OCCUPANCY_STATE_SELECTORS = frozenset(
+    {RoomSelector.OCCUPIED.value, RoomSelector.UNOCCUPIED.value}
+)
+
+
+def is_valid_butler_override_id(raw_id: Any) -> str | None:
+    """Validate a strict Butler-namespaced `override_id` (`butler:<non-empty-slug>`).
+
+    No auto-prefixing or auto-generation: callers either omit `override_id` on `set`
+    (anonymous TTL-only override) or supply an explicit `butler:<slug>` string.
+    """
+    if not isinstance(raw_id, str):
+        return None
+    cleaned = raw_id.strip()
+    if len(cleaned) > 80 or not cleaned.startswith(BUTLER_OVERRIDE_ID_PREFIX):
+        return None
+    suffix = cleaned[len(BUTLER_OVERRIDE_ID_PREFIX) :].strip()
+    if not suffix:
+        return None
+    return cleaned
+
+
+def validate_room_override_action(
+    raw_action: dict[str, Any] | None,
+    *,
+    valid_room_ids: set[str] | None = None,
+    standby_room_ids: set[str] | None = None,
+) -> dict[str, Any] | None:
+    """Validate and clamp a single Butler room override directive (`set` or `clear`)."""
+    if not raw_action or not isinstance(raw_action, dict):
+        return None
+    verb = str(raw_action.get("action") or "").strip().lower()
+    if verb == RoomOverrideAction.CLEAR.value:
+        oid = is_valid_butler_override_id(raw_action.get("override_id"))
+        if oid is None:
+            return None
+        return {"action": RoomOverrideAction.CLEAR.value, "override_id": oid}
+
+    if verb != RoomOverrideAction.SET.value:
+        return None
+
+    raw_rooms = raw_action.get("rooms")
+    if isinstance(raw_rooms, str):
+        raw_rooms = [raw_rooms]
+    if not isinstance(raw_rooms, list) or not raw_rooms:
+        return None
+    rooms: list[str] = []
+    for item in raw_rooms:
+        if not isinstance(item, str) or not item.strip():
+            return None
+        tok = item.strip()
+        norm = tok.lower() if tok.lower() in _FLOATING_ROOM_SELECTORS else tok
+        if (
+            valid_room_ids is not None
+            and norm not in _FLOATING_ROOM_SELECTORS
+            and norm not in valid_room_ids
+        ):
+            return None
+        if norm not in rooms:
+            rooms.append(norm)
+    if not rooms:
+        return None
+
+    occ: str | None = None
+    raw_occ = raw_action.get("occupancy")
+    if raw_occ is not None:
+        occ_str = str(raw_occ).strip().lower()
+        if occ_str not in {o.value for o in RoomOccupancyOverride}:
+            return None
+        if any(r in _OCCUPANCY_STATE_SELECTORS for r in rooms):
+            return None
+        occ = occ_str
+
+    weight: float | None = None
+    raw_weight = raw_action.get("weight")
+    if raw_weight is not None:
+        if isinstance(raw_weight, bool):
+            return None
+        try:
+            w_val = float(raw_weight)
+        except (ValueError, TypeError):
+            return None
+        if not math.isfinite(w_val):
+            return None
+        weight = round(_clamp(w_val, 0.0, 5.0), 2)
+
+    targets_standby = RoomSelector.STANDBY.value in rooms or (
+        standby_room_ids is not None and any(r in standby_room_ids for r in rooms)
+    )
+    if occ is None and weight is None and not targets_standby:
+        return None
+
+    raw_dur = raw_action.get("duration_minutes")
+    if raw_dur is None or isinstance(raw_dur, bool):
+        return None
+    try:
+        dur_val = float(raw_dur)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(dur_val) or dur_val <= 0:
+        return None
+    duration_minutes = int(
+        _clamp(round(dur_val), 15, MAX_BUTLER_ROOM_OVERRIDE_DURATION_MINUTES)
+    )
+
+    oid: str | None = None
+    raw_oid = raw_action.get("override_id")
+    if raw_oid is not None:
+        oid = is_valid_butler_override_id(raw_oid)
+        if oid is None:
+            return None
+
+    out: dict[str, Any] = {
+        "action": RoomOverrideAction.SET.value,
+        "rooms": rooms,
+        "duration_minutes": duration_minutes,
+    }
+    if oid is not None:
+        out["override_id"] = oid
+        out["replace"] = True
+    if occ is not None:
+        out["occupancy"] = occ
+    if weight is not None:
+        out["weight"] = weight
+    raw_reason = raw_action.get("reason")
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        out["reason"] = raw_reason.strip()[:160]
+    return out

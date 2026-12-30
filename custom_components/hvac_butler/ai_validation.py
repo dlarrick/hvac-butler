@@ -15,6 +15,7 @@ from typing import Any
 
 from .almanac_store import normalize_almanac_slug
 from .const import (
+    BUTLER_OVERRIDE_ID_PREFIX,
     DAYS_OF_WEEK,
     HA_WEATHER_CONDITIONS,
     TEMP_DRIFT_INDOOR_F,
@@ -25,8 +26,12 @@ from .const import (
     ExternalEventState,
     NotebookScope,
     PersonPresenceStatus,
+    RoomOccupancyOverride,
+    RoomOverrideAction,
+    RoomSelector,
     TriageDecision,
 )
+from .guardrails import is_valid_butler_override_id
 from .schedule_utils import ScheduleBlock
 from .watch_engine import validate_watch_emission
 
@@ -170,8 +175,150 @@ def is_tool_unsupported_error(err: Exception) -> bool:
     )
 
 
+_VALID_ROOM_SELECTORS = frozenset(s.value for s in RoomSelector)
+_OCCUPANCY_STATE_SELECTORS = frozenset(
+    {RoomSelector.OCCUPIED.value, RoomSelector.UNOCCUPIED.value}
+)
+_VALID_ROOM_OCCUPANCIES = frozenset(o.value for o in RoomOccupancyOverride)
+_VALID_ROOM_OVERRIDE_ACTIONS = frozenset(a.value for a in RoomOverrideAction)
+
+
+def _validate_single_room_override_item(
+    item: Any,
+    *,
+    path: str,
+    valid_room_ids: set[str] | None,
+    standby_room_ids: set[str] | None,
+) -> list[str]:
+    """Validate a single AI-emitted room override item and return error messages."""
+    if not isinstance(item, dict):
+        return [f"{path} must be an object"]
+    errs: list[str] = []
+    verb = str(item.get("action") or "").strip().lower()
+    if verb not in _VALID_ROOM_OVERRIDE_ACTIONS:
+        return [
+            f"{path}.action {verb!r} must be one of {sorted(_VALID_ROOM_OVERRIDE_ACTIONS)}"
+        ]
+
+    if verb == RoomOverrideAction.CLEAR.value:
+        if is_valid_butler_override_id(item.get("override_id")) is None:
+            errs.append(
+                f"{path}.override_id {item.get('override_id')!r} must be an existing "
+                f"'{BUTLER_OVERRIDE_ID_PREFIX}<non-empty-slug>' ID (never clear human/external overrides)"
+            )
+        return errs
+
+    raw_oid = item.get("override_id")
+    if raw_oid is not None and is_valid_butler_override_id(raw_oid) is None:
+        errs.append(
+            f"{path}.override_id {raw_oid!r} must be omitted or start with "
+            f"'{BUTLER_OVERRIDE_ID_PREFIX}<non-empty-slug>' (max 80 chars)"
+        )
+
+    raw_rooms = item.get("rooms")
+    if isinstance(raw_rooms, str):
+        raw_rooms = [raw_rooms]
+    if not isinstance(raw_rooms, list) or not raw_rooms:
+        errs.append(f"{path}.rooms must be a non-empty list of room IDs or selectors")
+        return errs
+
+    rooms: list[str] = []
+    for r in raw_rooms:
+        if not isinstance(r, str) or not r.strip():
+            errs.append(f"{path}.rooms contains invalid entry {r!r}")
+            continue
+        tok = r.strip()
+        norm = tok.lower() if tok.lower() in _VALID_ROOM_SELECTORS else tok
+        if (
+            valid_room_ids is not None
+            and norm not in _VALID_ROOM_SELECTORS
+            and norm not in valid_room_ids
+        ):
+            errs.append(
+                f"{path}.rooms has unknown room_id {tok!r} "
+                f"(valid rooms: {sorted(valid_room_ids)}, selectors: {sorted(_VALID_ROOM_SELECTORS)})"
+            )
+        rooms.append(norm)
+
+    raw_occ = item.get("occupancy")
+    if raw_occ is not None:
+        occ_str = str(raw_occ).strip().lower()
+        if occ_str not in _VALID_ROOM_OCCUPANCIES:
+            errs.append(
+                f"{path}.occupancy {raw_occ!r} must be one of {sorted(_VALID_ROOM_OCCUPANCIES)}"
+            )
+        elif any(r in _OCCUPANCY_STATE_SELECTORS for r in rooms):
+            errs.append(
+                f"{path} cannot set 'occupancy' on floating 'occupied'/'unoccupied' selectors (use 'weight' only)"
+            )
+
+    raw_w = item.get("weight")
+    if raw_w is not None and parse_finite_float(raw_w) is None:
+        errs.append(f"{path}.weight {raw_w!r} must be a finite number in [0.0, 5.0]")
+
+    dur_val = parse_finite_float(item.get("duration_minutes"))
+    if dur_val is None or dur_val <= 0:
+        errs.append(
+            f"{path}.duration_minutes {item.get('duration_minutes')!r} is required "
+            "and must be a positive finite number (15-720)"
+        )
+
+    targets_standby = RoomSelector.STANDBY.value in rooms or (
+        standby_room_ids is not None and any(r in standby_room_ids for r in rooms)
+    )
+    if raw_occ is None and raw_w is None and not targets_standby and not errs:
+        errs.append(f"{path} must set 'occupancy', 'weight', or target a standby room")
+    return errs
+
+
+def validate_intraday_room_overrides(
+    parsed: dict[str, Any],
+    *,
+    valid_rooms_by_space: dict[str, set[str]],
+    standby_rooms_by_space: dict[str, set[str]] | None = None,
+    allowed_space_ids: set[str] | None = None,
+) -> list[str]:
+    """Validate AI-emitted per-space `room_overrides` in Intraday output."""
+    ai_spaces = parsed.get("spaces")
+    if not isinstance(ai_spaces, dict):
+        return []
+    standby_map = standby_rooms_by_space or {}
+    errors: list[str] = []
+    for sid, entry in ai_spaces.items():
+        if not isinstance(entry, dict):
+            continue
+        raw_ovs = entry.get("room_overrides")
+        if raw_ovs is None:
+            continue
+        if not isinstance(raw_ovs, list):
+            errors.append(f"spaces[{sid!r}].room_overrides must be a list")
+            continue
+        if raw_ovs and allowed_space_ids is not None and sid not in allowed_space_ids:
+            errors.append(
+                f"spaces[{sid!r}].room_overrides is not available for this space "
+                "(only spaces with room_overrides_available=true accept room_overrides)"
+            )
+            continue
+        valid_r = valid_rooms_by_space.get(sid)
+        standby_r = standby_map.get(sid, set())
+        for idx, item in enumerate(raw_ovs):
+            errors.extend(
+                _validate_single_room_override_item(
+                    item,
+                    path=f"spaces[{sid!r}].room_overrides[{idx}]",
+                    valid_room_ids=valid_r,
+                    standby_room_ids=standby_r,
+                )
+            )
+    return errors
+
+
 def validate_briefing_emission(
-    parsed: dict[str, Any], valid_space_ids: set[str]
+    parsed: dict[str, Any],
+    valid_space_ids: set[str],
+    *,
+    valid_rooms_by_space: dict[str, set[str]] | None = None,
+    standby_rooms_by_space: dict[str, set[str]] | None = None,
 ) -> list[str]:
     """Check deterministic closed-set fields in Call Butler AI output at emission time."""
     errors: list[str] = []
@@ -302,6 +449,27 @@ def validate_briefing_emission(
             errors.append(
                 f"comfort_boost_actions[{idx}].duration_minutes {act.get('duration_minutes')!r} must be a finite number"
             )
+
+    rooms_by_space = valid_rooms_by_space or {}
+    standby_by_space = standby_rooms_by_space or {}
+    for idx, act in enumerate(parsed.get("room_override_actions") or []):
+        if not isinstance(act, dict):
+            errors.append(f"room_override_actions[{idx}] must be an object")
+            continue
+        raw_sid = str(act.get("space_id") or "").strip()
+        if not raw_sid or (valid_space_ids and raw_sid not in valid_space_ids):
+            errors.append(
+                f"room_override_actions[{idx}].space_id {raw_sid!r} must be one of {sorted(valid_space_ids)}"
+            )
+            continue
+        errors.extend(
+            _validate_single_room_override_item(
+                act,
+                path=f"room_override_actions[{idx}]",
+                valid_room_ids=rooms_by_space.get(raw_sid),
+                standby_room_ids=standby_by_space.get(raw_sid, set()),
+            )
+        )
 
     return errors
 

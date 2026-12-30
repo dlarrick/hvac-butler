@@ -102,6 +102,7 @@ from .const import (
     EXTERNAL_CALENDAR_FAR_LOOKAHEAD_DAYS,
     EXTERNAL_CALENDAR_NEAR_SCAN_MINUTES,
     HVAC_FUSION_DOMAIN,
+    HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
     INTRADAY_COOLDOWN_PERIOD,
     INVALID_ENTITY_STATES,
     MIN_DEADBAND_F,
@@ -859,12 +860,13 @@ class HvacButlerCoordinator:
         proposed_question_resolutions: list[dict[str, Any]] | None = None,
         proposed_almanac_actions: list[dict[str, Any]] | None = None,
         proposed_comfort_boost_actions: list[dict[str, Any]] | None = None,
+        proposed_room_override_actions: list[dict[str, Any]] | None = None,
         *,
         user_name: str | None = None,
         session_id: str | None = None,
         mode: BriefingMode = BriefingMode.GENERAL,
     ) -> dict[str, Any]:
-        """Finalize and commit calendar, standing notebook, Almanac, comfort boost & question actions."""
+        """Finalize and commit calendar, standing notebook, Almanac, comfort boost, room override & question actions."""
         return await _commit_briefing_impl(
             self,
             messages,
@@ -873,6 +875,7 @@ class HvacButlerCoordinator:
             proposed_question_resolutions,
             proposed_almanac_actions,
             proposed_comfort_boost_actions,
+            proposed_room_override_actions,
             user_name=user_name,
             session_id=session_id,
             mode=mode,
@@ -2040,10 +2043,19 @@ class HvacButlerCoordinator:
 
     @staticmethod
     def _validate_briefing_emission(
-        parsed: dict[str, Any], valid_space_ids: set[str]
+        parsed: dict[str, Any],
+        valid_space_ids: set[str],
+        *,
+        valid_rooms_by_space: dict[str, set[str]] | None = None,
+        standby_rooms_by_space: dict[str, set[str]] | None = None,
     ) -> list[str]:
         """Check deterministic closed-set fields in Call Butler AI output at emission time."""
-        return validate_briefing_emission(parsed, valid_space_ids)
+        return validate_briefing_emission(
+            parsed,
+            valid_space_ids,
+            valid_rooms_by_space=valid_rooms_by_space,
+            standby_rooms_by_space=standby_rooms_by_space,
+        )
 
     @staticmethod
     def _validate_triage_emission(
@@ -2260,6 +2272,74 @@ class HvacButlerCoordinator:
             if low is not None and high is not None:
                 conf_range = [round(min(low, high), 1), round(max(low, high), 1)]
         return True, conf_range
+
+    def _get_climate_room_context(
+        self, climate_eid: str
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str], set[str]]:
+        """Return progressive-enhancement `(rooms_compact, active_overrides, valid_room_ids, standby_room_ids)`.
+
+        Enforces the zero-token guard: returns empty prompt lists when `hvac_fusion`
+        room overrides are unavailable or the space has <= 1 non-standby room and no active overrides.
+        """
+        state = self.hass.states.get(climate_eid)
+        if state is None:
+            return [], [], set(), set()
+        attrs = state.attributes
+        raw_contribs = attrs.get("temp_sensor_contributions")
+        raw_overrides = attrs.get("room_overrides")
+
+        rooms_all: list[dict[str, Any]] = []
+        valid_ids: set[str] = set()
+        standby_ids: set[str] = set()
+        if isinstance(raw_contribs, list):
+            for item in raw_contribs:
+                if not isinstance(item, dict):
+                    continue
+                rid = str(item.get("room_id") or "").strip()
+                if not rid:
+                    continue
+                valid_ids.add(rid)
+                is_standby = bool(item.get("is_standby", False))
+                if is_standby:
+                    standby_ids.add(rid)
+                compact: dict[str, Any] = {
+                    "room_id": rid,
+                    "name": str(item.get("room_name") or rid),
+                    "temp_f": item.get("temp_f"),
+                    "weight_pct": item.get("weight_pct"),
+                }
+                if (
+                    item.get("has_occupancy_sensors", True)
+                    or item.get("occupancy_override") is not None
+                ):
+                    compact["occ"] = item.get("occupied_certainty", 0)
+                    compact["unocc"] = item.get("unoccupied_certainty", 0)
+                if is_standby:
+                    compact["standby"] = True
+                if item.get("standby_activated"):
+                    compact["standby_activated"] = True
+                if item.get("degraded"):
+                    compact["degraded"] = True
+                if item.get("occupancy_override") is not None:
+                    compact["occupancy_override"] = item["occupancy_override"]
+                if item.get("weight_override") is not None:
+                    compact["weight_override"] = item["weight_override"]
+                rooms_all.append(compact)
+
+        overrides_clean: list[dict[str, Any]] = (
+            [dict(ov) for ov in raw_overrides if isinstance(ov, dict)]
+            if isinstance(raw_overrides, list)
+            else []
+        )
+
+        has_override_svc = self.hass.services.has_service(
+            HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE
+        )
+        if not has_override_svc:
+            return [], [], valid_ids, standby_ids
+        if len(rooms_all) <= 1 and not standby_ids and not overrides_clean:
+            return [], [], valid_ids, standby_ids
+        return rooms_all, overrides_clean, valid_ids, standby_ids
 
     async def async_run_nightly_plan(
         self, *, manual: bool = False, weather_recovered: bool = False

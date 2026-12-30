@@ -37,13 +37,19 @@ export function isCollapsibleUnchanged(
     const records = Object.values(entry.spaces || {});
     if (records.length === 0) return true;
     return records.every(
-      (rec) => !rec.changed && !rec.fallback && !rec.locked && !rec.comfort_boost?.applied
+      (rec) =>
+        !rec.changed &&
+        !rec.fallback &&
+        !rec.locked &&
+        !rec.comfort_boost?.applied &&
+        !rec.room_overrides?.some((o) => o.applied)
     );
   }
   const rec = entry.spaces?.[spaceId];
   if (!rec) return false;
   if (rec.changed || rec.fallback || rec.locked) return false;
   if (rec.comfort_boost?.applied) return false;
+  if (rec.room_overrides?.some((o) => o.applied)) return false;
   return true;
 }
 
