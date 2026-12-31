@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -750,12 +751,11 @@ async def test_cross_tier_butler_payloads_accepted_by_real_hvac_fusion_services(
     """Every comfort_boost and room_override payload validated by Butler must pass real hvac-fusion service handlers."""
     import sys
 
-    for sibling in (
-        "/home/doug/Projects/hvac-crossover",
-        "/home/doug/Projects/hvac-fusion",
-    ):
-        if sibling not in sys.path:
-            sys.path.insert(0, sibling)
+    workspace_root = Path(__file__).resolve().parents[2]
+    for sibling_name in ("hvac-crossover", "hvac-fusion"):
+        sibling = workspace_root / sibling_name
+        if sibling.is_dir() and str(sibling) not in sys.path:
+            sys.path.insert(0, str(sibling))
     try:
         from custom_components.hvac_fusion.climate import HvacFusionSpaceClimate
         from custom_components.hvac_fusion.services import async_register_services
