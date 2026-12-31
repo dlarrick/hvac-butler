@@ -633,7 +633,10 @@ class UpdateNotebookTool(_ButlerToolBase):
     description = (
         "Add, update, or delete concise, tactical active-season rules or playbooks "
         "in Butler's Notebook (injected into Nightly & Intraday prompts). Keep "
-        "bulky structural/historical rationale in the House Almanac instead."
+        "bulky structural/historical rationale in the House Almanac instead. "
+        "When writing notes or playbooks that instruct Butler to emit `hvac_fusion` "
+        "`room_overrides` with a named `override_id`, always use the `'butler:<slug>'` "
+        "prefix (e.g. `'butler:cold_day_2f_warmup'`; Butler rejects unprefixed IDs)."
     )
     annotations = ToolAnnotations(
         read_only=False, destructive=False, idempotent=True, open_world=False

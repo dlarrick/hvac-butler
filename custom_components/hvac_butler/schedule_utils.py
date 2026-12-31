@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -91,8 +92,22 @@ def parse_ha_blocks(raw_blocks: list[dict[str, Any]] | None) -> list[ScheduleBlo
 
         heat_raw = data.get("heat_to")
         cool_raw = data.get("cool_to")
-        heat_to = float(heat_raw) if heat_raw is not None else None
-        cool_to = float(cool_raw) if cool_raw is not None else None
+        if heat_raw is not None:
+            if isinstance(heat_raw, bool):
+                raise ValueError(f"Invalid boolean heat_to: {heat_raw!r}")
+            heat_to: float | None = float(heat_raw)
+            if not math.isfinite(heat_to):
+                raise ValueError(f"Non-finite heat_to: {heat_raw!r}")
+        else:
+            heat_to = None
+        if cool_raw is not None:
+            if isinstance(cool_raw, bool):
+                raise ValueError(f"Invalid boolean cool_to: {cool_raw!r}")
+            cool_to: float | None = float(cool_raw)
+            if not math.isfinite(cool_to):
+                raise ValueError(f"Non-finite cool_to: {cool_raw!r}")
+        else:
+            cool_to = None
 
         parsed.append(
             ScheduleBlock(

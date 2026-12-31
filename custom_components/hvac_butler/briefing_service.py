@@ -407,6 +407,9 @@ async def async_brief_butler(
         )
         valid_rooms_by_space[sp_id] = set(valid_r)
         standby_rooms_by_space[sp_id] = set(standby_r)
+    allowed_room_override_spaces = {
+        str(sp["space_id"]) for sp in spaces_info if sp.get("room_overrides_available")
+    }
     ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(telemetry_ctx)
     try:
         parsed = await coordinator._async_call_ai_task(
@@ -417,6 +420,7 @@ async def async_brief_butler(
                 valid_space_ids,
                 valid_rooms_by_space=valid_rooms_by_space,
                 standby_rooms_by_space=standby_rooms_by_space,
+                room_override_allowed_space_ids=allowed_room_override_spaces,
             ),
             enable_lookup_tools=True,
             include_history_tool=True,
@@ -687,7 +691,7 @@ async def async_commit_briefing(
                             ATTR_ENTITY_ID: climate_eid,
                             **{k: v for k, v in validated.items() if k != "action"},
                         },
-                        blocking=False,
+                        blocking=True,
                     )
                     applied_ov = True
                 elif verb == RoomOverrideAction.CLEAR.value and has_clear_ov:
@@ -698,7 +702,7 @@ async def async_commit_briefing(
                             ATTR_ENTITY_ID: climate_eid,
                             "override_id": validated["override_id"],
                         },
-                        blocking=False,
+                        blocking=True,
                     )
                     applied_ov = True
             if applied_ov:

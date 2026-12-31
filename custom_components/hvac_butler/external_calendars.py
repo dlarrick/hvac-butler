@@ -233,6 +233,7 @@ async def async_fetch_external_events(
             continue
 
         succeeded.add(cal_eid)
+        seen_title_keys: set[str] = set()
         for raw in raw_events:
             if not isinstance(raw, dict):
                 continue
@@ -259,6 +260,12 @@ async def async_fetch_external_events(
                     f"{summary.lower()}::{norm_start[:10]}".encode()
                 ).hexdigest()[:14]
                 event_key = f"{cal_eid}::title::{slug}"
+                if event_key in seen_title_keys:
+                    time_tag = (
+                        norm_start[11:16] if len(norm_start) >= 16 else norm_start
+                    )
+                    event_key = f"{event_key}::{time_tag}"
+                seen_title_keys.add(event_key)
 
             fetched.append(
                 FetchedExternalEvent(
@@ -625,15 +632,28 @@ class ExternalCalendarStore(JsonStoreBase):
                 needs_triage.append((ev, rec))
             elif time_changed:
                 # Only start/end changed -> deterministic sync (0 AI calls)
+                old_start_date = rec.start[:10]
                 rec.start = ev.start
                 rec.end = ev.end
                 rec.all_day = ev.all_day
+                records_mutated = True
                 if (
                     rec.state == ExternalEventState.IMPORTED.value
                     and rec.butler_event_uid
-                    and rec.butler_event_uid not in rrule_uids
                 ):
-                    time_updates.append((rec, ev))
+                    if rec.butler_event_uid not in rrule_uids:
+                        time_updates.append((rec, ev))
+                    else:
+                        master_ev = next(
+                            (
+                                b
+                                for b in (butler_rrule_events or ())
+                                if b.uid == rec.butler_event_uid
+                            ),
+                            None,
+                        )
+                        if master_ev is not None:
+                            rrule_time_overrides.append((master_ev, old_start_date, ev))
 
         # 3. Detect source deletions for successfully fetched calendars inside the window
         deleted_records: list[ExternalEventRecord] = []

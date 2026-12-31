@@ -1584,7 +1584,7 @@ class HvacButlerCoordinator:
             "summary": f"Baseline schedule edited ({readable})",
         }
         await self.async_replan_and_reconcile(trigger_event=trigger)
-        if self._unloaded or self.status == ButlerStatus.ERROR:
+        if self._unloaded or self.status in (ButlerStatus.ERROR, ButlerStatus.FALLBACK):
             return []
 
         async with self._baseline_poll_lock:
@@ -2221,6 +2221,7 @@ class HvacButlerCoordinator:
         *,
         valid_rooms_by_space: dict[str, set[str]] | None = None,
         standby_rooms_by_space: dict[str, set[str]] | None = None,
+        room_override_allowed_space_ids: set[str] | None = None,
     ) -> list[str]:
         """Check deterministic closed-set fields in Call Butler AI output at emission time."""
         return validate_briefing_emission(
@@ -2228,6 +2229,7 @@ class HvacButlerCoordinator:
             valid_space_ids,
             valid_rooms_by_space=valid_rooms_by_space,
             standby_rooms_by_space=standby_rooms_by_space,
+            room_override_allowed_space_ids=room_override_allowed_space_ids,
         )
 
     @staticmethod

@@ -636,7 +636,7 @@ def _collect_butler_schedule_bindings(
         if not climate_eid:
             continue
         sid, sname = derive_space_id_and_name(hass, climate_eid)
-        _t, active_preset, _modes, is_locked = coordinator._get_climate_info(
+        _t, active_preset, supported_modes, is_locked = coordinator._get_climate_info(
             climate_eid
         )
         occ_eid = str(s_conf.get(CONF_OCCUPIED_SCHEDULE) or "").strip()
@@ -654,6 +654,7 @@ def _collect_butler_schedule_bindings(
                 "name": sname,
                 "climate_entity": climate_eid,
                 "active_preset": active_preset,
+                "supported_hvac_modes": list(supported_modes or []),
                 "locked_for_editing": is_locked,
                 "bindings": [
                     (role, eid)
@@ -731,6 +732,7 @@ async def async_get_space_schedules(
                 "name": sp["name"],
                 "climate_entity": sp["climate_entity"],
                 "active_preset": sp["active_preset"],
+                "supported_hvac_modes": sp["supported_hvac_modes"],
                 "schedules": sched_list,
             }
         )
@@ -904,6 +906,24 @@ async def async_update_space_schedule(
         return {"error": str(err)}
     if not validated_updates:
         return {"error": "'days' must specify at least one weekday to update."}
+
+    # Reject modes unsupported by owning space thermostat(s)
+    for sp in spaces_info:
+        if not any(b_eid == eid for _r, b_eid in sp["bindings"]):
+            continue
+        supported = set(sp.get("supported_hvac_modes") or [])
+        if not supported:
+            continue
+        for day_name, blocks in validated_updates.items():
+            for blk in blocks:
+                blk_mode = (blk.get(CONF_DATA) or {}).get("hvac_mode")
+                if blk_mode and blk_mode not in supported:
+                    return {
+                        "error": (
+                            f"Space '{sp['space_id']}' does not support hvac_mode='{blk_mode}' "
+                            f"(supported: {sorted(supported)}) on {day_name}."
+                        )
+                    }
 
     # Preserve untouched weekdays directly from storage (avoiding dt_time.max rounding)
     merged_days = {

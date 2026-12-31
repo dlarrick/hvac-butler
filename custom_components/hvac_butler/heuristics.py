@@ -286,14 +286,23 @@ def build_heuristic_nightly_plan(
             tomorrow_blocks, boosted_tom = _apply_occupied_heat_offset(
                 tomorrow_blocks, chill_delta_f
             )
-            if cold_and_windy_tonight:
-                tonight_blocks, _ = _apply_occupied_heat_offset(
-                    tonight_blocks, min(chill_delta_f, 1.0)
-                )
             if boosted_tom:
                 reasons.append(
                     f"added +{chill_delta_f:.0f}°F operative heat offset for cold/windy weather"
                 )
+        if can_heat and cold_and_windy_tonight:
+            tonight_delta = min(
+                guardrails.max_ai_delta_f,
+                min(chill_delta_f, 1.0) if chill_delta_f > 0.0 else 1.0,
+            )
+            if tonight_delta > 0.0:
+                tonight_blocks, boosted_tonight = _apply_occupied_heat_offset(
+                    tonight_blocks, tonight_delta
+                )
+                if boosted_tonight and not (can_heat and chill_delta_f > 0.0):
+                    reasons.append(
+                        f"added +{tonight_delta:.0f}°F tonight operative heat offset for cold/windy conditions"
+                    )
 
         # 3. Hot-weather pre-cooling shift
         if can_cool and day_max is not None and day_max >= 90.0:
