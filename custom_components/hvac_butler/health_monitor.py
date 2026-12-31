@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -43,17 +43,26 @@ _NOTEBOOK_ENTITY_RE = re.compile(
 )
 
 
+def extract_entity_ids_from_texts(texts: Iterable[str]) -> list[str]:
+    """Return sorted unique HA entity_ids explicitly referenced in plain-text strings."""
+    found: set[str] = set()
+    for raw in texts:
+        if not isinstance(raw, str) or "." not in raw:
+            continue
+        for match in _NOTEBOOK_ENTITY_RE.finditer(raw):
+            found.add(f"{match.group(1)}.{match.group(2)}")
+    return sorted(found)
+
+
 def extract_notebook_entity_ids(notes: list[Any]) -> list[str]:
     """Return sorted unique HA entity_ids explicitly referenced in Notebook notes."""
-    found: set[str] = set()
+    texts: list[str] = []
     for note in notes:
         for attr in ("name", "text"):
             raw = getattr(note, attr, None)
-            if not isinstance(raw, str) or "." not in raw:
-                continue
-            for match in _NOTEBOOK_ENTITY_RE.finditer(raw):
-                found.add(f"{match.group(1)}.{match.group(2)}")
-    return sorted(found)
+            if isinstance(raw, str):
+                texts.append(raw)
+    return extract_entity_ids_from_texts(texts)
 
 
 class HealthMonitor:

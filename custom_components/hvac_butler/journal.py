@@ -265,18 +265,35 @@ class HvacButlerJournal(JsonStoreBase):
 
         compact: list[dict[str, Any]] = []
         for entry in reversed(since_keyframe):
+            is_plan = entry.get("kind") == JournalKind.PLAN
             spaces_compact: dict[str, dict[str, Any]] = {}
             raw_spaces = entry.get("spaces")
             if isinstance(raw_spaces, dict):
                 for s_id, rec in raw_spaces.items():
                     if not isinstance(rec, dict):
                         continue
+                    changed = bool(rec.get("changed", False))
+                    boost_applied = bool(
+                        (rec.get("comfort_boost") or {}).get("applied")
+                    )
+                    ov_applied = any(
+                        isinstance(ov, dict) and ov.get("applied")
+                        for ov in (rec.get("room_overrides") or [])
+                    )
+                    if not is_plan and not (changed or boost_applied or ov_applied):
+                        continue
                     item: dict[str, Any] = {
-                        "changed": bool(rec.get("changed", False)),
+                        "changed": changed,
                         "summary": str(rec.get("summary") or ""),
                     }
                     if rec.get("comfort_boost"):
                         item["comfort_boost"] = rec["comfort_boost"]
+                    if ov_applied:
+                        item["room_overrides"] = [
+                            ov
+                            for ov in (rec.get("room_overrides") or [])
+                            if isinstance(ov, dict) and ov.get("applied")
+                        ]
                     spaces_compact[s_id] = item
             record: dict[str, Any] = {
                 "timestamp": entry.get("timestamp"),
@@ -284,7 +301,14 @@ class HvacButlerJournal(JsonStoreBase):
                 "trigger": entry.get("trigger"),
                 "spaces": spaces_compact,
             }
-            if entry.get("kind") == JournalKind.PLAN and entry.get("weather_snapshot"):
-                record["weather_snapshot"] = entry["weather_snapshot"]
+            if is_plan and isinstance(entry.get("weather_snapshot"), dict):
+                ws = entry["weather_snapshot"]
+                compact_ws: dict[str, Any] = {}
+                if ws.get("periods"):
+                    compact_ws["periods"] = ws["periods"]
+                if ws.get("tomorrow_daily"):
+                    compact_ws["tomorrow_daily"] = ws["tomorrow_daily"]
+                if compact_ws:
+                    record["weather_snapshot"] = compact_ws
             compact.append(record)
         return compact

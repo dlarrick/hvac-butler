@@ -168,6 +168,14 @@ class AdvisorGuideSource(StrEnum):
     BUNDLED = "bundled"
 
 
+class RetryKind(StrEnum):
+    """Classifier for AI task retry causes recorded in telemetry."""
+
+    VALIDATION = "validation"
+    PARSE = "parse"
+    ERROR = "error"
+
+
 class ScheduleOrigin(StrEnum):
     """Backing storage origin of a Home Assistant schedule.* entity."""
 
@@ -590,6 +598,9 @@ STARTUP_WATCH_MAX_WAIT = timedelta(seconds=90)
 BASELINE_SCHEDULE_POLL_INTERVAL = timedelta(minutes=5)
 TEMP_DRIFT_INDOOR_F = 2.0
 TEMP_DRIFT_OUTDOOR_F = 12.0
+PLANNED_RECOVERY_GRACE_MINUTES = 90
+MAX_REFERENCED_ENTITIES = 20
+QUESTIONS_CALENDAR_WINDOW_DAYS = 14
 
 # External calendar scanning & proactive Q&A defaults
 BUTLER_CALENDAR_ENTITY_ID = "calendar.hvac_butler_notes"

@@ -169,6 +169,7 @@ class WatchWakeEvent:
     matched_trigger: str | None
     watch: SpaceWatch
     certainty: SpaceCertainty
+    event_seq: int | None = None
 
     def to_trigger_dict(self) -> dict[str, Any]:
         """Serialize as a standard `watch_triggered` trigger_event dict."""
@@ -220,6 +221,7 @@ class _SpaceWatchRuntime:
     cached_area_snapshots: dict[str, AreaSnapshot] = field(default_factory=dict)
     used_persisted: bool = False
     next_boundary_utc: datetime | None = None
+    last_state_change_seq: int | None = None
 
 
 def _numeric_hysteresis(above: float | None, below: float | None) -> float:
@@ -260,12 +262,14 @@ class WatchManager:
         get_alarm_state: Callable[[], str | None],
         get_alarm_last_changed: Callable[[], datetime | None] | None = None,
         on_watch_persisted: Callable[[str, SpaceWatch], None] | None = None,
+        next_causal_seq: Callable[..., int] | None = None,
     ) -> None:
         self._hass = hass
         self._on_wake = on_wake
         self._get_alarm_state = get_alarm_state
         self._get_alarm_last_changed = get_alarm_last_changed
         self._on_watch_persisted = on_watch_persisted
+        self._next_causal_seq = next_causal_seq
 
         self._spaces: dict[str, _SpaceWatchRuntime] = {}
         self._hygiene: dict[str, _EntityHygiene] = {}
@@ -492,9 +496,17 @@ class WatchManager:
         )
 
     def get_space_sensor_states(
-        self, space_id: str, *, now_utc: datetime | None = None
+        self,
+        space_id: str,
+        *,
+        now_utc: datetime | None = None,
+        compact: bool = False,
     ) -> dict[str, dict[str, Any]]:
-        """Return rich live sensor metadata including archetype, for_minutes, and transitions."""
+        """Return live sensor metadata including archetype, for_minutes, and transitions.
+
+        When `compact=True` (used by Nightly Planner), returns minimal `{state, for_minutes}`
+        dicts since `occupancy_certainty` already summarizes the space's occupancy score.
+        """
         rt = self._spaces.get(space_id)
         if rt is None:
             return {}
@@ -523,28 +535,34 @@ class WatchManager:
             snap = self._build_entity_snapshot(
                 eid, now, override=rt.config.sensor_overrides.get(eid)
             )
-            profile = classify_entity_archetype(
-                eid, snap.device_class, snap.profile_override
-            )
             info: dict[str, Any] = {
                 "state": snap.state,
             }
-            if profile is not None:
-                info["profile"] = profile.value
             if snap.last_changed_utc is not None:
                 delta_min = max(
                     0, int((now - snap.last_changed_utc).total_seconds() // 60)
                 )
                 info["for_minutes"] = delta_min
-            if snap.friendly_name:
-                info["name"] = snap.friendly_name
-            if snap.device_class:
-                info["device_class"] = snap.device_class
-            if snap.area_id:
-                info["area_id"] = snap.area_id
             if snap.is_stale_unavailable:
                 info["unavailable_grace"] = True
-            if snap.recent_transitions:
+            if compact:
+                result[eid] = info
+                continue
+            profile = classify_entity_archetype(
+                eid, snap.device_class, snap.profile_override
+            )
+            if profile is not None:
+                info["profile"] = profile.value
+            elif snap.device_class:
+                info["device_class"] = snap.device_class
+            if snap.friendly_name:
+                info["name"] = snap.friendly_name
+            if snap.area_id:
+                info["area_id"] = snap.area_id
+            if snap.recent_transitions and not (
+                len(snap.recent_transitions) == 1
+                and snap.recent_transitions[0].state == snap.state
+            ):
                 info["recent_transitions"] = [
                     {
                         "state": tr.state,
@@ -587,15 +605,33 @@ class WatchManager:
     def get_watched_state_signature(
         self, space_id: str, *, now_utc: datetime | None = None
     ) -> dict[str, Any]:
-        """Return a comparable signature of watched entities & areas for anti-spam gating."""
+        """Return a comparable signature of actively watched entities/areas for anti-spam gating.
+
+        Scopes strictly to entities referenced by the active watch's triggers (plus
+        configured space sensors only on default fallback watches) so unwatched room
+        sensor flickers never break silent safety-lease renewal.
+        """
         rt = self._spaces.get(space_id)
         if rt is None:
             return {}
         now = now_utc or datetime.now(UTC)
         self._refresh_trackers_for_space(space_id, now)
+        watched_ids: set[str] = set(rt.watch.referenced_entities())
+        for area_trig in rt.watch.referenced_areas():
+            watched_ids.update(
+                resolve_area_entity_ids(
+                    self._hass,
+                    area_trig.area_id,
+                    domain=area_trig.domain,
+                    exclude=area_trig.exclude,
+                )
+            )
+        if rt.watch.is_default:
+            watched_ids.update(rt.config.sensors)
+
         ent_states: dict[str, Any] = {}
         num_triggers = rt.watch.referenced_numeric_triggers()
-        for eid in sorted(self._collect_space_subscribed_entities(rt)):
+        for eid in sorted(watched_ids):
             if self._is_numeric_only_for_space(rt, eid):
                 # Track side-of-threshold booleans so wattage wobble never defeats anti-spam
                 ent_states[eid] = {
@@ -1476,7 +1512,7 @@ class WatchManager:
                 for sid in list(self._entity_to_spaces.get(entity_id, ())):
                     rt = self._spaces.get(sid)
                     if rt is not None and not rt.watch.is_default:
-                        self._schedule_coalesced_eval(sid)
+                        self._schedule_coalesced_eval(sid, event=event)
                     else:
                         self._schedule_initial_timer(sid, now_utc)
             return
@@ -1535,7 +1571,7 @@ class WatchManager:
                 for sid in list(self._entity_to_spaces.get(entity_id, ())):
                     rt = self._spaces.get(sid)
                     if rt is not None and not rt.watch.is_default:
-                        self._schedule_coalesced_eval(sid)
+                        self._schedule_coalesced_eval(sid, event=event)
                     else:
                         self._schedule_initial_timer(sid, now_utc)
                 return
@@ -1545,7 +1581,7 @@ class WatchManager:
                 self._record_numeric_history(hyg, new_val, now_utc)
             # Always re-evaluate affected spaces on recovery from unavailable
             for sid in list(self._entity_to_spaces.get(entity_id, ())):
-                self._schedule_coalesced_eval(sid)
+                self._schedule_coalesced_eval(sid, event=event)
             return
 
         # 3. Valid -> valid state change
@@ -1569,12 +1605,12 @@ class WatchManager:
                 return
             hyg.transitions.append(EntityTransition(state=new_val, at_utc=now_utc))
             for sid in list(self._entity_to_spaces.get(entity_id, ())):
-                self._schedule_coalesced_eval(sid)
+                self._schedule_coalesced_eval(sid, event=event)
             return
 
         hyg.transitions.append(EntityTransition(state=new_val, at_utc=now_utc))
         for sid in list(self._entity_to_spaces.get(entity_id, ())):
-            self._schedule_coalesced_eval(sid)
+            self._schedule_coalesced_eval(sid, event=event)
 
     def _cancel_space_timers(self, rt: _SpaceWatchRuntime) -> None:
         if rt.timer_cancel is not None:
@@ -1586,12 +1622,18 @@ class WatchManager:
             rt.coalesce_cancel = None
 
     @callback
-    def _schedule_coalesced_eval(self, space_id: str) -> None:
+    def _schedule_coalesced_eval(
+        self, space_id: str, *, event: Event | None = None
+    ) -> None:
         """Coalesce multi-sensor / multi-bulb bursts over 5s (fixed window, no starvation)."""
         if self._startup_deferred:
             return
         rt = self._spaces.get(space_id)
-        if rt is None or rt.coalesce_cancel is not None:
+        if rt is None:
+            return
+        if self._next_causal_seq is not None:
+            rt.last_state_change_seq = self._next_causal_seq(event)
+        if rt.coalesce_cancel is not None:
             return
 
         @callback
@@ -1701,6 +1743,18 @@ class WatchManager:
 
         if decision.should_wake and decision.reason is not None:
             assert ctx.certainty is not None
+            ev_seq = (
+                rt.last_state_change_seq
+                if (
+                    decision.reason == WatchWakeReason.TRIGGER
+                    and rt.last_state_change_seq is not None
+                )
+                else (
+                    self._next_causal_seq()
+                    if self._next_causal_seq is not None
+                    else None
+                )
+            )
             self._on_wake(
                 WatchWakeEvent(
                     space_id=space_id,
@@ -1708,6 +1762,7 @@ class WatchManager:
                     matched_trigger=decision.matched_trigger,
                     watch=rt.watch,
                     certainty=ctx.certainty,
+                    event_seq=ev_seq,
                 )
             )
             return

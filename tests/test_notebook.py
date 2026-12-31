@@ -339,22 +339,23 @@ async def test_call_butler_live_inventory_notebook_commit_sensor_and_reeval(
     )
     assert len(turn1["note_actions"]) == 2
     brief_prompt_1 = captured_prompts[-1][1]
-    assert '"speaker": "Doug"' in brief_prompt_1
-    assert "binary_sensor.tv_room_motion" in brief_prompt_1
-    assert '"current_state": "off"' in brief_prompt_1
+    assert '"speaker":"Doug"' in brief_prompt_1
     assert "alarm_control_panel.home" in brief_prompt_1
+    assert '"current_state":"disarmed"' in brief_prompt_1
+    # Per-space presence sensors are omitted from Call Butler configured_entities (looked up on demand)
+    assert "binary_sensor.tv_room_motion" not in brief_prompt_1
 
-    # Flip live sensor state -> next turn sees fresh "on" state!
+    # Flip live core entity state -> next turn sees fresh "armed_home" state!
     hass.states.async_set(
-        "binary_sensor.tv_room_motion",
-        "on",
-        {"friendly_name": "TV Room Motion", "device_class": "motion"},
+        "alarm_control_panel.home",
+        "armed_home",
+        {"friendly_name": "Home Alarm"},
     )
     await coordinator.async_brief_butler(
-        [{"role": "user", "content": "I walked into the TV Room—do you see it now?"}]
+        [{"role": "user", "content": "I armed the perimeter alarm—do you see it now?"}]
     )
     brief_prompt_2 = captured_prompts[-1][1]
-    assert '"current_state": "on"' in brief_prompt_2
+    assert '"current_state":"armed_home"' in brief_prompt_2
 
     # Commit note_actions -> updates notebook sensor & triggers immediate re-evaluation
     commit_res = await coordinator.async_commit_briefing(

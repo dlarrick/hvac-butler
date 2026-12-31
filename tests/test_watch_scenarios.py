@@ -1670,7 +1670,8 @@ async def test_s13_armed_away_before_2100_nightly_passes_live_alarm_and_sensors(
 
     nightly = [c for c in h.ai_calls if c.task_name == "hvac_butler_nightly_plan"][-1]
     assert (
-        nightly.context.get("current_alarm_state") == AlarmControlPanelState.ARMED_AWAY
+        nightly.context.get("current_alarm", {}).get("state")
+        == AlarmControlPanelState.ARMED_AWAY
     )
     assert nightly.context["spaces"]["loft"]["occupancy_certainty"]["unoccupied"] == 100
     assert "presence_sensors" in nightly.context["spaces"]["loft"]
@@ -2182,17 +2183,16 @@ async def test_s16_call_butler_movie_night_done_now_cleanly_replaces_watch(
     )
     await hass.async_block_till_done()
 
-    # For update_end_now, Intraday reconcile must see Movie Night in recently_ended_events + playbook
-    # (while Nightly stays strictly forward-looking without ended events!)
+    # For update_end_now, single-call replan must see Movie Night in recently_ended_events + playbook
     if cancel_mode == "update_end_now":
-        last_intraday = [
-            c for c in h.ai_calls if c.task_name == "hvac_butler_intraday_revision"
+        last_plan = [
+            c for c in h.ai_calls if c.task_name == "hvac_butler_nightly_plan"
         ][-1]
         assert any(
             ev["summary"] == "Movie Night"
-            for ev in (last_intraday.context.get("recently_ended_events") or [])
+            for ev in (last_plan.context.get("recently_ended_events") or [])
         )
-        assert "Movie Night" in (last_intraday.context.get("reference_playbooks") or {})
+        assert "Movie Night" in (last_plan.context.get("reference_playbooks") or {})
 
     assert h.loft_heat_at("20:50") == 56.0
     diag = await h.get_diagnostics()
@@ -2345,8 +2345,10 @@ async def test_s17_call_butler_extend_movie_night_preserves_watches(
     assert loft_watch["is_default"] is False
     assert "media_player.shield" in json.dumps(loft_watch["triggers"])
     assert "light.movie_light" in json.dumps(loft_watch["triggers"])
-    # Safety ceiling should align to 22:00 EST (= 03:00 UTC next day)
-    assert loft_watch["recheck_at_utc"] == "2026-12-27T03:00:00+00:00"
+    # Silent safety ceiling uses DEFAULT_WATCH_TTL (4h from replan time), not clipped to schedule boundary
+    assert loft_watch["is_safety_ceiling"] is True
+    expected_recheck = (dt_util.as_utc(h.now) + timedelta(hours=4)).isoformat()
+    assert loft_watch["recheck_at_utc"] == expected_recheck
     await h.teardown()
 
 
