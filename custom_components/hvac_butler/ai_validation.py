@@ -319,6 +319,7 @@ def validate_briefing_emission(
     *,
     valid_rooms_by_space: dict[str, set[str]] | None = None,
     standby_rooms_by_space: dict[str, set[str]] | None = None,
+    room_override_allowed_space_ids: set[str] | None = None,
 ) -> list[str]:
     """Check deterministic closed-set fields in Call Butler AI output at emission time."""
     errors: list[str] = []
@@ -460,6 +461,15 @@ def validate_briefing_emission(
         if not raw_sid or (valid_space_ids and raw_sid not in valid_space_ids):
             errors.append(
                 f"room_override_actions[{idx}].space_id {raw_sid!r} must be one of {sorted(valid_space_ids)}"
+            )
+            continue
+        if (
+            room_override_allowed_space_ids is not None
+            and raw_sid not in room_override_allowed_space_ids
+        ):
+            errors.append(
+                f"room_override_actions[{idx}].space_id {raw_sid!r} does not support room overrides "
+                f"(eligible: {sorted(room_override_allowed_space_ids)})"
             )
             continue
         errors.extend(

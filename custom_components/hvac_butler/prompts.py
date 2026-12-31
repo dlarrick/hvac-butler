@@ -171,6 +171,8 @@ class SpaceIntradayContext:
         }
         if self.rooms:
             out["rooms"] = list(self.rooms)
+        if self.room_overrides_available:
+            out["room_overrides_available"] = True
         if self.active_room_overrides:
             out["active_room_overrides"] = list(self.active_room_overrides)
         if self.occupancy_certainty is not None:
@@ -473,8 +475,8 @@ def build_nightly_prompt(
 
     if context.trigger_event:
         window_intro = (
-            "You are re-planning today (00:00:00-24:00:00) and tomorrow (00:00:00-24:00:00) "
-            "for each space in response to `trigger_event`."
+            f"You are re-planning today ({context.today_start_time}-24:00:00) and tomorrow "
+            "(00:00:00-24:00:00) for each space in response to `trigger_event`."
         )
     elif context.today_start_time == "00:00:00":
         window_intro = (
@@ -640,7 +642,7 @@ def build_intraday_prompt(
     extra_schema_lines = ""
     if any_room_ov:
         extra_actions_lines += "\n" + _room_overrides_domain_guidance(is_briefing=False)
-        extra_schema_lines += '\n      "room_overrides": [ { "action": "set", "override_id": "butler:<slug> (optional)", "rooms": ["<room_id>|all|standby|coldest|occupied|unoccupied"], "occupancy": "occupied"|"unoccupied"|"neutral", "weight": 0.0, "duration_minutes": 120, "reason": "short reason" } | { "action": "clear", "override_id": "butler:<slug>" } ],'
+        extra_schema_lines += '\n      "room_overrides": [ { "action": "set", "override_id": "butler:<slug> (optional)", "rooms": ["<room_id>|all|standby|coldest|occupied|unoccupied"], "occupancy": "occupied"|"unoccupied"|"neutral (optional)", "weight": "optional relative multiplier (0.0 excludes, >1.0 boosts)", "duration_minutes": 120, "reason": "short reason" } | { "action": "clear", "override_id": "butler:<slug>" } ],'
 
     # Keep the entire instruction + schema prefix free of volatile `now_time` so
     # consecutive intraday runs and multi-turn tool calls hit provider prefix caches.
@@ -834,8 +836,8 @@ def build_briefing_prompt(
       "action": "set" | "clear",
       "override_id": "butler:<short_slug> (optional on set; required on clear)",
       "rooms": ["<room_id from space.rooms or selector: all (non-standby only)|standby|coldest|occupied|unoccupied>"],
-      "occupancy": "occupied" | "unoccupied" | "neutral",
-      "weight": 1.0,
+      "occupancy": "occupied" | "unoccupied" | "neutral (optional)",
+      "weight": "optional relative multiplier (0.0 excludes, >1.0 boosts)",
       "duration_minutes": 120,
       "reason": "short human-readable reason"
     }
@@ -937,12 +939,12 @@ Guidelines:
 - **Ground every item before filing:** Check each request against `spaces`, `configured_entities`, `guardrails`, and—whenever the homeowner references an unconfigured sensor, light, lock, person tracker, zone, group, or room—look it up with your read-only HA tools first (and use `history__get_history` if helpful to verify active/idle thresholds). Ask 1–2 sharp clarifying questions to confirm exact entities/areas/outcomes (e.g. which lamps or spaces they mean), tell them plainly if a required HA entity or zone does not exist yet so they can add it in Home Assistant, and record verified exact `entity_id`s, canonical `area_id`s, or zone names in concise plain-English Notebook notes so your runtime agents can delegate watches cleanly. Call Butler cannot edit baseline `schedule.*` entities directly (those are edited in Home Assistant or via the external MCP Advisor); politely decline requests outside Butler's {authority_levers} authority rather than saving dead notes.
 - **Immediate temperature, occupancy, & comfort requests:**
   - If the homeowner asks for a temporary adjustment to a space and mentions a **specific end time/duration**, a **specific target temperature**, or an **occupancy state** standing in for comfort/setback (even if phrased as *"set"*, *"raise"*, *"make"*, or *"mark"*, e.g. *"set the first floor to 70° until 2:45"*, *"set the loft to 68°"*, *"make the loft occupied"*), handle it transparently by emitting a timed `calendar_actions` entry (`all_day: false`, starting at `current_timestamp`, scoped to `<space_id>` in `spaces`)—committing a today-scoped event immediately updates the active Butler schedule. Validate any requested temperature against `guardrails` (clarify/decline out-of-bounds values), and if no end time or duration was given, ask 1 quick clarifying question for how long / until when before setting `ready_to_commit: true`.
-  - If the homeowner gives a **generic relative comfort nudge** with no specific target temperature, end time/duration, or occupancy state (e.g. *"make the first floor warmer"*, *"it's chilly in the loft"*, *"cool down the bedroom a bit"*), emit a `comfort_boost_actions` entry for that space when `comfort_boost_available` is `true` (bounded to `delta_f` 0.5–4.0°F and `duration_minutes` 15–180). If `comfort_boost_available` is `false` and the space is NOT in `shadow_mode` (standalone HA without `hvac_fusion`), briefly note that and offer a timed calendar entry instead (which immediately updates `schedule.<space>_butler`, asking for target temperature/duration if needed).
+  - If the homeowner gives a **generic relative comfort nudge** without a specific target temperature or occupancy state (e.g. *"make the first floor warmer"*, *"it's chilly in the loft"*, *"warm up the living room for an hour or two"*), emit a `comfort_boost_actions` entry for that space when `comfort_boost_available` is `true` (bounded to `delta_f` 0.5–4.0°F and `duration_minutes` 15–180). If `comfort_boost_available` is `false` and the space is NOT in `shadow_mode` (standalone HA without `hvac_fusion`), briefly note that and offer a timed calendar entry instead (which immediately updates `schedule.<space>_butler`, asking for target temperature/duration if needed).
   - **Shadow mode (`shadow_mode: true`):** Whenever an immediate request targets a space with `shadow_mode: true`, include a brief, polite heads-up that the space is currently on its `active_preset` rather than `"Butler"` (in case shadow mode is unintentional), so {shadow_levers} will physically change the room until it is switched to `"Butler"` (or adjusted on the thermostat directly)—do not suggest a calendar entry as a physical workaround while in shadow mode.
 - **Trust existing context & never claim saved before commit:** Don't ask about details already covered by `standing_notes` or routine occupancy handled by configured entities. Once you have enough detail, emit the actions, set `ready_to_commit: true`, and confirm concisely what is **ready to apply**—while `finalize_now` is `false`, **never** speak in past tense as if already saved/scheduled (e.g., avoid *"I've scheduled..."* or *"Done, I updated..."*); explicitly remind the homeowner to click **Save & Apply** when ready (or let you know if they'd like to adjust anything).
 - **Playbooks vs. notes & calendar entries:** Store reusable instructions for named events or weather situations once as `scope: "playbook"` with a clear `name`, and reference it from calendar entries via `"playbook"`. For weather-driven playbooks, set `"triggers"` as a conservative, location-aware inclusion gate (all specified keys must match; `conditions` matches any listed Home Assistant weather slug: {weather_slugs}). Leave `"triggers": null` for calendar-only playbooks.
 - **Household Roster & People (`people`):** Keep the standing household roster (who normally lives in the house, plus who owns each external calendar) as a `scope: "house"` standing note; if missing and relevant, ask once and record it. Record temporary visitors (overnight or multi-day guests, housesitters) as single- or multi-day calendar events with `"people": {{"<guest>": "home"}}` (and any guest room in `"spaces"`). Record an individual's away outing as `"people": {{"<person>": "away"}}` and leave `"spaces"` empty unless a specific room is also affected.
-- **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day or partial-time events, prefer `"all_day": true` with an exclusive `"end"` date (`YYYY-MM-DD`, the day after the last day—spanning multiple days when applicable). Timed events (`"all_day": false`) are baked into the active schedule at Nightly Plan (or immediately when added/updated for today) and rely on runtime `watch` triggers or `recheck_at` when carrying uncertainty. Leave `"spaces": {{}}` for whole-house events; only populate `"spaces"` with configured `<space_id>` keys when an event carries room-specific occupancy or comfort guidance (in plain English).
+- **Calendar formatting:** Derive exact ISO dates/datetimes from `current_timestamp` and `today_day_of_week` (preserving local timezone offset). For all-day or multi-day events without specific start/end times, prefer `"all_day": true` with an exclusive `"end"` date (`YYYY-MM-DD`, the day after the last day—spanning multiple days when applicable). Timed events (`"all_day": false`) are baked into the active schedule at Nightly Plan (or immediately when added/updated for today) and rely on runtime `watch` triggers or `recheck_at` when carrying uncertainty. Leave `"spaces": {{}}` for whole-house events; only populate `"spaces"` with configured `<space_id>` keys when an event carries room-specific occupancy or comfort guidance (in plain English).
 - **Updating or deleting:** Reference `existing_calendar_events` or `standing_notes` by `uid` (or House Almanac entries by `slug`) when modifying or removing existing items.{questions_rule}{checkin_rule}{finalize_rule}
 
 Output ONLY valid JSON matching this exact structure:

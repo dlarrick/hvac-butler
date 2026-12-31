@@ -348,11 +348,18 @@ def validate_comfort_boost(raw_boost: dict[str, Any] | None) -> dict[str, Any] |
     feeling = str(raw_boost.get("feeling", "")).lower()
     if feeling not in (ComfortBoostFeeling.TOO_COLD, ComfortBoostFeeling.TOO_HOT):
         return None
+    raw_delta = raw_boost.get("delta_f", 2.0)
+    raw_duration = raw_boost.get("duration_minutes", 60)
+    if isinstance(raw_delta, bool) or isinstance(raw_duration, bool):
+        return None
     try:
-        delta_f = float(raw_boost.get("delta_f", 2.0))
-        duration = int(raw_boost.get("duration_minutes", 60))
+        delta_f = float(raw_delta)
+        duration_f = float(raw_duration)
     except (ValueError, TypeError):
         return None
+    if not (math.isfinite(delta_f) and math.isfinite(duration_f)):
+        return None
+    duration = int(duration_f)
     return {
         "feeling": feeling,
         "delta_f": round(_clamp(abs(delta_f), 0.5, 4.0), 1),

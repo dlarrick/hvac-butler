@@ -98,6 +98,7 @@ hvac-butler/
     ├── test_journal.py                 # Journal persistence, pruning, schema versioning, and WebSocket API tests
     ├── test_llm_mcp.py                 # Admin MCP tools, Assist isolation, OpenAPI parity, Advisor store & backup/restore tests
     ├── test_notebook.py                # Standing Notebook store, sensor, live inventory & Call Butler note_actions tests
+    ├── test_problem_space_audit.py     # Prompt/prefix contracts, guardrail fuzzing, calendar/rrule/DST matrix, coordinator seams & Butler<->Fusion contracts
     ├── test_prompts.py                 # Forecast condensation, nightly/intraday/briefing prompt & watch contract tests
     ├── test_schedule_utils.py          # Time parsing, slicing, merging, 7-day payload tests
     ├── test_telemetry_and_hygiene.py   # Prefix caching, matches_plan trimming, BriefingMode & rolling telemetry tests

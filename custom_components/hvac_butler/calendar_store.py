@@ -34,6 +34,7 @@ from .store_utils import (
 
 _LOGGER = logging.getLogger(__name__)
 _RRULE_UNTIL_UTC_RE = re.compile(r"(UNTIL=)(\d{8}T\d{6})Z\b", re.IGNORECASE)
+_RRULE_UNTIL_DATE_RE = re.compile(r"(UNTIL=)(\d{8})(?!T)\b", re.IGNORECASE)
 
 CALENDAR_STORAGE_VERSION = 1
 CALENDAR_STORAGE_KEY = f"{DOMAIN}.calendar_notes"
@@ -43,14 +44,15 @@ _VALID_EVENT_KINDS = frozenset(k.value for k in EventKind)
 
 
 def _localize_rrule_until(rrule_str: str) -> str:
-    """Convert UTC `UNTIL=YYYYMMDDTHHMMSSZ` into naive local wall time for dateutil."""
+    """Convert UTC `UNTIL=...Z` to local wall time and expand date-only `UNTIL=YYYYMMDD` to end-of-day."""
 
     def _repl(m: re.Match[str]) -> str:
         utc_dt = datetime.strptime(m.group(2), "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
         local_naive = dt_util.as_local(utc_dt).replace(tzinfo=None)
         return f"{m.group(1)}{local_naive.strftime('%Y%m%dT%H%M%S')}"
 
-    return _RRULE_UNTIL_UTC_RE.sub(_repl, rrule_str)
+    localized = _RRULE_UNTIL_UTC_RE.sub(_repl, rrule_str)
+    return _RRULE_UNTIL_DATE_RE.sub(r"\g<1>\g<2>T235959", localized)
 
 
 def normalize_event_spaces(
@@ -1218,8 +1220,10 @@ class ButlerCalendarStore(JsonStoreBase):
                         existing.spaces = spaces
                     if has_people_field:
                         existing.people = people
-                    existing.rrule = rrule
-                    existing.playbook = playbook
+                    if "rrule" in raw:
+                        existing.rrule = rrule
+                    if "playbook" in raw:
+                        existing.playbook = playbook
                     if (
                         existing.is_advisor_checkin
                         and start_iso != old_start

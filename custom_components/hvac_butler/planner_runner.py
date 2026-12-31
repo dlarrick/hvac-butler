@@ -1325,7 +1325,7 @@ async def async_run_intraday_revision(
                             HVAC_FUSION_DOMAIN,
                             HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
                             payload_data,
-                            blocking=False,
+                            blocking=True,
                         )
                         applied_ov = True
                     elif (
@@ -1339,7 +1339,7 @@ async def async_run_intraday_revision(
                                 ATTR_ENTITY_ID: meta["climate_eid"],
                                 "override_id": validated_ov["override_id"],
                             },
-                            blocking=False,
+                            blocking=True,
                         )
                         applied_ov = True
                 if applied_ov:
@@ -1363,19 +1363,43 @@ async def async_run_intraday_revision(
             now_utc=post_ai_utc,
         )
         if not ai_failed and not meta["is_locked"] and (not raw_updates or write_ok):
-            coordinator._last_ai_fingerprint_by_space[space_id] = (
-                coordinator._build_space_fingerprint(
-                    space_id=space_id,
-                    current_day=current_day,
-                    unsliced_today_blocks=post_write_today,
-                    alarm_state=current_alarm_state,
-                    calendar_events=intraday_calendar_events,
-                    indoor_temp=meta.get("curr_temp"),
-                    outdoor_temp=outdoor_temp,
-                    now_utc=post_ai_utc,
-                    indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
-                )
+            prev_fp = coordinator._last_ai_fingerprint_by_space.get(space_id)
+            prev_planned_scheds = (
+                dict(prev_fp.get("planned_schedules") or {})
+                if isinstance(prev_fp, dict)
+                else {}
             )
+            prev_planned_cals = (
+                dict(prev_fp.get("planned_calendars") or {})
+                if isinstance(prev_fp, dict)
+                else {}
+            )
+            space_cals = [
+                ev
+                for ev in intraday_calendar_events
+                if not ev.get("spaces") or space_id in ev.get("spaces", {})
+            ]
+            fresh_alarm = coordinator._get_current_alarm_state()
+            new_fp = coordinator._build_space_fingerprint(
+                space_id=space_id,
+                current_day=current_day,
+                unsliced_today_blocks=post_write_today,
+                alarm_state=fresh_alarm
+                if fresh_alarm is not None
+                else current_alarm_state,
+                calendar_events=space_cals,
+                indoor_temp=meta.get("curr_temp"),
+                outdoor_temp=outdoor_temp,
+                now_utc=post_ai_utc,
+                indoor_temp_degraded=bool(meta.get("temp_degraded", False)),
+            )
+            # Preserve tomorrow's nightly planned schedule/calendar across post-21:00 intraday runs
+            next_day = DAYS_OF_WEEK[(DAYS_OF_WEEK.index(current_day) + 1) % 7]
+            if next_day in prev_planned_scheds:
+                new_fp["planned_schedules"][next_day] = prev_planned_scheds[next_day]
+            if next_day in prev_planned_cals:
+                new_fp["planned_calendars"][next_day] = prev_planned_cals[next_day]
+            coordinator._last_ai_fingerprint_by_space[space_id] = new_fp
 
         active_watch = coordinator.watch_manager.get_space_watch(space_id)
         journal_spaces[space_id] = {
