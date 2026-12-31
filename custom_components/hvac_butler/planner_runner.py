@@ -188,11 +188,48 @@ def _install_or_retry_watch(
     return parse_res
 
 
+def _collect_entity_mining_texts(
+    *,
+    house_notes: str,
+    space_notes_list: list[str],
+    playbooks: dict[str, str],
+    calendar_events: list[dict[str, Any]],
+    trigger_event: dict[str, Any] | None = None,
+) -> list[str]:
+    """Collect active prompt prose strings to mine for referenced HA entity IDs."""
+    texts: list[str] = []
+    if house_notes:
+        texts.append(house_notes)
+    for note in space_notes_list:
+        if note:
+            texts.append(note)
+    for pb_text in playbooks.values():
+        if pb_text:
+            texts.append(pb_text)
+    for ev in calendar_events:
+        for k in ("summary", "description"):
+            val = ev.get(k)
+            if isinstance(val, str) and val:
+                texts.append(val)
+        sp_map = ev.get("spaces")
+        if isinstance(sp_map, dict):
+            for sp_note in sp_map.values():
+                if isinstance(sp_note, str) and sp_note:
+                    texts.append(sp_note)
+    if isinstance(trigger_event, dict):
+        for k in ("summary", "matched_trigger", "watching_summary"):
+            val = trigger_event.get(k)
+            if isinstance(val, str) and val:
+                texts.append(val)
+    return texts
+
+
 async def async_run_nightly_plan_locked(
     coordinator: HvacButlerCoordinator,
     *,
     manual: bool = False,
     weather_recovered: bool = False,
+    trigger_event: dict[str, Any] | None = None,
     derive_space_fn: Callable[[HomeAssistant, str], tuple[str, str]],
     ensure_schedule_fn: Callable[..., Any] = async_ensure_butler_schedule,
     read_schedule_fn: Callable[..., Any] = async_read_schedule,
@@ -212,7 +249,9 @@ async def async_run_nightly_plan_locked(
 
     now_local = get_local_now()
     now_utc = dt_util.as_utc(now_local)
+    now_min = min(1439, now_local.hour * 60 + now_local.minute)
     current_alarm_state = coordinator._get_current_alarm_state()
+    current_alarm_ctx = coordinator._get_current_alarm_context(now_utc)
     tonight_day = DAYS_OF_WEEK[now_local.weekday()]
     tomorrow_dt = now_local + timedelta(days=1)
     tomorrow_day = DAYS_OF_WEEK[tomorrow_dt.weekday()]
@@ -277,6 +316,22 @@ async def async_run_nightly_plan_locked(
         live_cert = coordinator.watch_manager.get_space_certainty(
             space_id, now_utc=now_utc
         )
+        # Include current_butler_remaining only when it actually differs from default baseline
+        butler_schedule_eid = coordinator.butler_schedules.get(space_id)
+        current_butler_rem: list[ScheduleBlock] = []
+        if butler_schedule_eid:
+            butler_week = await read_schedule_fn(coordinator.hass, butler_schedule_eid)
+            butler_today_blocks = butler_week.get(tonight_day, [])
+            if butler_today_blocks:
+                live_rem = slice_blocks_to_window(butler_today_blocks, now_min, 1440)
+                default_today_blocks = (
+                    unocc_week[tonight_day] if use_unocc else occ_week[tonight_day]
+                )
+                default_rem = slice_blocks_to_window(
+                    default_today_blocks, now_min, 1440
+                )
+                if live_rem and live_rem != default_rem:
+                    current_butler_rem = live_rem
         if prev_def := coordinator._deferred_cancels.pop(space_id, None):
             prev_def()
         space_contexts.append(
@@ -293,11 +348,12 @@ async def async_run_nightly_plan_locked(
                 supported_hvac_modes=modes,
                 space_notes=coordinator.notebook_store.format_notes_for_scope(space_id),
                 presence_sensors=coordinator.watch_manager.get_space_sensor_states(
-                    space_id, now_utc=now_utc
+                    space_id, now_utc=now_utc, compact=True
                 ),
                 occupancy_certainty=live_cert.to_dict(include_contributions=True),
                 temp_sensor_degraded=temp_degraded,
                 temp_confidence_range=temp_range,
+                current_butler_remaining=current_butler_rem,
             )
         )
         space_meta[space_id] = {
@@ -348,9 +404,35 @@ async def async_run_nightly_plan_locked(
         event_window_start, tomorrow_end_dt
     )
     nightly_calendar_events = [ev.to_planner_dict() for ev in nightly_events]
+    nightly_recently_ended = (
+        _collect_recently_ended_events(coordinator, now_local, None)
+        if trigger_event is not None
+        else []
+    )
+    nightly_recently_ended_dicts = [
+        ev.to_planner_dict() for ev in nightly_recently_ended
+    ]
     nightly_playbooks = coordinator.notebook_store.get_reference_playbooks(
-        active_events=nightly_events,
+        active_events=[*nightly_events, *nightly_recently_ended],
         weather_summary=weather_summary,
+    )
+
+    house_notes_text = coordinator.notebook_store.format_notes_for_scope(
+        NotebookScope.HOUSE
+    )
+    nightly_exclude_ids: set[str] = {
+        eid for sc in space_contexts for eid in sc.presence_sensors
+    }
+    nightly_referenced = coordinator._collect_referenced_entities(
+        _collect_entity_mining_texts(
+            house_notes=house_notes_text,
+            space_notes_list=[sc.space_notes for sc in space_contexts],
+            playbooks=nightly_playbooks,
+            calendar_events=[*nightly_calendar_events, *nightly_recently_ended_dicts],
+            trigger_event=trigger_event,
+        ),
+        exclude_ids=nightly_exclude_ids,
+        now_utc=now_utc,
     )
 
     ctx = NightlyPlanContext(
@@ -363,10 +445,13 @@ async def async_run_nightly_plan_locked(
         today_start_time=today_start_time,
         location_context=location_context,
         current_alarm_state=current_alarm_state,
-        house_notes=coordinator.notebook_store.format_notes_for_scope(
-            NotebookScope.HOUSE
-        ),
+        current_alarm=current_alarm_ctx,
+        curated_calendars=coordinator.configured_calendars,
+        referenced_entities=nightly_referenced,
+        trigger_event=trigger_event,
+        house_notes=house_notes_text,
         calendar_events=nightly_calendar_events,
+        recently_ended_events=nightly_recently_ended_dicts,
         reference_playbooks=nightly_playbooks,
     )
     prompt_payload = build_nightly_context_payload(ctx, coordinator.guardrails)
@@ -382,6 +467,9 @@ async def async_run_nightly_plan_locked(
         sid for sid, meta in space_meta.items() if not meta["is_locked"]
     ]
     nightly_prompt_utc = get_utc_now()
+    nightly_prompt_seq = coordinator._next_causal_seq()
+    for _sid in unlocked_space_ids:
+        coordinator._last_ai_prompt_seq_by_space[_sid] = nightly_prompt_seq
     ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(TelemetryContext.NIGHTLY.value)
     try:
         ai_json = await coordinator._async_call_ai_task(
@@ -543,17 +631,12 @@ async def async_run_nightly_plan_locked(
             return False
         post_ai_utc = get_utc_now()
         post_ai_local = get_local_now()
-        next_bnd_utc = coordinator._next_schedule_boundary_utc(
-            post_write_today,
-            post_ai_local,
-            tomorrow_blocks=recorded_tomorrow,
-        )
         watch_res = _install_or_retry_watch(
             coordinator,
             space_id=space_id,
             ai_failed=ai_failed,
             raw_watch=ai_entry.get("watch"),
-            next_boundary_utc=next_bnd_utc,
+            next_boundary_utc=None,
             now_utc=post_ai_utc,
         )
         if not ai_failed and write_ok:
@@ -650,13 +733,30 @@ async def async_run_nightly_plan_locked(
     else:
         coordinator._disarm_weather_recovery_listener()
 
-    trigger_type = (
-        TriggerType.WEATHER_RECOVERED.value
-        if weather_recovered
-        else TriggerType.MANUAL_PLAN.value
-        if manual
-        else TriggerType.SCHEDULED_PLAN.value
-    )
+    if weather_recovered:
+        plan_trigger: dict[str, Any] = {
+            "type": TriggerType.WEATHER_RECOVERED.value,
+            "label": "Weather Recovery Plan",
+            "manual": manual,
+        }
+    elif trigger_event is not None:
+        raw_t = str(trigger_event.get("type") or TriggerType.SCHEDULED_PLAN.value)
+        plan_trigger = {
+            **trigger_event,
+            "type": raw_t,
+            "label": _resolve_trigger_label(raw_t, trigger_event),
+            "manual": manual,
+        }
+    else:
+        plan_trigger = {
+            "type": (
+                TriggerType.MANUAL_PLAN.value
+                if manual
+                else TriggerType.SCHEDULED_PLAN.value
+            ),
+            "label": "Plan",
+            "manual": manual,
+        }
     await coordinator.journal.async_append(
         {
             "timestamp": now_local.isoformat(),
@@ -664,11 +764,7 @@ async def async_run_nightly_plan_locked(
             "status": coordinator.status,
             "heuristic": bool(ai_failed),
             "weather_degraded": weather_degraded,
-            "trigger": {
-                "type": trigger_type,
-                "label": "Weather Recovery Plan" if weather_recovered else "Plan",
-                "manual": manual,
-            },
+            "trigger": plan_trigger,
             "target_days": [tonight_day, tomorrow_day],
             "weather_snapshot": weather_summary,
             "headline": coordinator.daily_plan_headline,
@@ -719,6 +815,20 @@ async def async_run_intraday_revision(
     )
 
     current_alarm_state = coordinator._get_current_alarm_state()
+    current_alarm_ctx = coordinator._get_current_alarm_context(now_utc)
+    has_room_override_svc_global = coordinator.hass.services.has_service(
+        HVAC_FUSION_DOMAIN, HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE
+    )
+    any_space_supports_room_overrides = False
+    if has_room_override_svc_global:
+        for _sc in coordinator.spaces:
+            _c_eid = str(_sc.get(CONF_CLIMATE_ENTITY) or "").strip()
+            if not _c_eid:
+                continue
+            _r_ctx, _ov_ctx, _vr, _sr = coordinator._get_climate_room_context(_c_eid)
+            if _r_ctx or _ov_ctx:
+                any_space_supports_room_overrides = True
+                break
 
     latest_plan_spaces = coordinator._get_valid_latest_plan_spaces(now_utc)
 
@@ -771,6 +881,9 @@ async def async_run_intraday_revision(
                         trigger_event,
                         remaining + 1.0,
                         source_watch=coordinator._last_wake_watch_by_space.get(
+                            space_id
+                        ),
+                        event_seq=coordinator._last_wake_event_seq_by_space.get(
                             space_id
                         ),
                     )
@@ -961,6 +1074,26 @@ async def async_run_intraday_revision(
         intraday_weather["source"] = weather_summary["source"]
     if weather_summary.get("note"):
         intraday_weather["note"] = weather_summary["note"]
+    house_notes_text = coordinator.notebook_store.format_notes_for_scope(
+        NotebookScope.HOUSE
+    )
+    intraday_recently_ended_dicts = [
+        ev.to_planner_dict() for ev in intraday_recently_ended
+    ]
+    intraday_exclude_ids: set[str] = {
+        eid for sc in space_contexts for eid in sc.presence_sensors
+    }
+    intraday_referenced = coordinator._collect_referenced_entities(
+        _collect_entity_mining_texts(
+            house_notes=house_notes_text,
+            space_notes_list=[sc.space_notes for sc in space_contexts],
+            playbooks=intraday_playbooks,
+            calendar_events=[*intraday_calendar_events, *intraday_recently_ended_dicts],
+            trigger_event=trigger_event,
+        ),
+        exclude_ids=intraday_exclude_ids,
+        now_utc=now_utc,
+    )
     ctx = IntradayPlanContext(
         timestamp_iso=now_local.isoformat(),
         current_day=current_day,
@@ -969,12 +1102,14 @@ async def async_run_intraday_revision(
         current_weather=intraday_weather,
         spaces=space_contexts,
         current_alarm_state=current_alarm_state,
+        current_alarm=current_alarm_ctx,
+        curated_calendars=coordinator.configured_calendars,
+        referenced_entities=intraday_referenced,
+        any_space_supports_room_overrides=any_space_supports_room_overrides,
         recent_events=recent_events,
-        house_notes=coordinator.notebook_store.format_notes_for_scope(
-            NotebookScope.HOUSE
-        ),
+        house_notes=house_notes_text,
         calendar_events=intraday_calendar_events,
-        recently_ended_events=[ev.to_planner_dict() for ev in intraday_recently_ended],
+        recently_ended_events=intraday_recently_ended_dicts,
         reference_playbooks=intraday_playbooks,
         other_spaces_summary=other_spaces_summary,
     )
@@ -991,6 +1126,9 @@ async def async_run_intraday_revision(
     ai_failed = False
     target_watch_space_ids = list(space_meta.keys())
     intraday_prompt_utc = get_utc_now()
+    intraday_prompt_seq = coordinator._next_causal_seq()
+    for _sid in target_watch_space_ids:
+        coordinator._last_ai_prompt_seq_by_space[_sid] = intraday_prompt_seq
     ctx_tok = ACTIVE_TELEMETRY_CONTEXT.set(intraday_telemetry_ctx)
     valid_rooms_by_space = {
         sid: meta["valid_room_ids"] for sid, meta in space_meta.items()
@@ -1216,22 +1354,12 @@ async def async_run_intraday_revision(
 
         # 3. Install ephemeral watch (or arm retry lease on AI outage) & update anti-spam fingerprint
         post_ai_utc = get_utc_now()
-        post_ai_local = get_local_now()
-        tomorrow_day_idx = DAYS_OF_WEEK[(post_ai_local.weekday() + 1) % 7]
-        tomorrow_existing_blocks = meta["existing_butler_week"].get(
-            tomorrow_day_idx, []
-        )
-        next_bnd_utc = coordinator._next_schedule_boundary_utc(
-            post_write_today,
-            post_ai_local,
-            tomorrow_blocks=tomorrow_existing_blocks or None,
-        )
         watch_res = _install_or_retry_watch(
             coordinator,
             space_id=space_id,
             ai_failed=ai_failed,
             raw_watch=ai_entry.get("watch"),
-            next_boundary_utc=next_bnd_utc,
+            next_boundary_utc=None,
             now_utc=post_ai_utc,
         )
         if not ai_failed and not meta["is_locked"] and (not raw_updates or write_ok):

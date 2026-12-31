@@ -258,7 +258,7 @@ async def test_weather_all_unavailable_degraded_plan_repair_issue_and_recovery_r
         await coord.async_run_nightly_plan()
 
         assert len(captured_prompts) == 1
-        assert '"status": "unavailable"' in captured_prompts[0]
+        assert '"status":"unavailable"' in captured_prompts[0]
         assert (
             "do not assume or invent weather conditions" in captured_prompts[0].lower()
         )
@@ -289,11 +289,11 @@ async def test_weather_all_unavailable_degraded_plan_repair_issue_and_recovery_r
         assert coord.get_weather_status()["recovery_listener_armed"] is False
         assert len(debounce_callbacks) == 1
 
-        # Fire debounce timer -> triggers catch-up re-plan + immediate intraday reconciliation
+        # Fire debounce timer -> triggers single live-aware catch-up re-plan
         debounce_callbacks[0](datetime.now(UTC))
         await hass.async_block_till_done()
 
-        assert len(captured_prompts) == 3
+        assert len(captured_prompts) == 2
         recovered_plan = coord.journal.get_latest_plan()
         assert recovered_plan is not None
         assert recovered_plan["weather_degraded"] is False
@@ -302,7 +302,7 @@ async def test_weather_all_unavailable_degraded_plan_repair_issue_and_recovery_r
             coord.journal.entries[0]["trigger"]["type"]
             == TriggerType.WEATHER_RECOVERED.value
         )
-        assert coord.journal.entries[0]["kind"] == "intraday"
+        assert coord.journal.entries[0]["kind"] == "plan"
         assert coord.get_weather_status()["degraded"] is False
         assert (
             ir.async_get(hass).async_get_issue(DOMAIN, WEATHER_OUTAGE_ISSUE_ID) is None

@@ -314,13 +314,12 @@ async def test_watch_manager_burst_coalescing_unavailable_grace_and_recovery(
         assert len(scheduled_timers) == 1
         scheduled_timers.pop(0)[1](datetime.now(UTC))
         assert len(wakes) == 1
+        assert len(mgr._hygiene["binary_sensor.ecobee_ff"].transitions) >= 1
         assert (
-            len(
-                mgr.get_space_sensor_states("first_floor")["binary_sensor.ecobee_ff"][
-                    "recent_transitions"
-                ]
-            )
-            >= 1
+            mgr.get_space_sensor_states("first_floor")["binary_sensor.ecobee_ff"][
+                "for_minutes"
+            ]
+            == 0
         )
         mgr.clear()
 

@@ -156,8 +156,8 @@ def test_build_intraday_prompt() -> None:
     prompt = build_intraday_prompt(ctx, GuardrailConfig())
     assert "10:00:00" in prompt
     assert '"guest_room"' in prompt
-    assert '"current_alarm_state": "disarmed"' in prompt
-    assert '"for_minutes": 4' in prompt
+    assert '"current_alarm_state":"disarmed"' in prompt
+    assert '"for_minutes":4' in prompt
     assert '"recent_events"' in prompt
     assert "mmWave presence sensor is very accurate" in prompt
     assert "Respect the Plan's Intent" in prompt
@@ -339,7 +339,7 @@ def test_stage4_prompts_include_watch_capabilities_speaker_and_certainty() -> No
         speaker="Doug",
         messages=[{"role": "user", "content": "When I arrive at the train station..."}],
     )
-    assert '"speaker": "Doug"' in brief
+    assert '"speaker":"Doug"' in brief
     assert "search__search" in brief
     assert "homeassistant__render_template" in brief
     assert "history__get_history" in brief
@@ -353,12 +353,13 @@ def test_stage4_prompts_include_watch_capabilities_speaker_and_certainty() -> No
         get_nightly_instruction_prose,
     )
 
-    for prompt_txt in (nightly, intraday, brief):
+    for prompt_txt in (nightly, intraday):
         assert "Exceptions Only" in prompt_txt
         assert "Optional Expiration (`recheck_at`)" in prompt_txt
         assert "Never** set `recheck_at` for future block transitions" in prompt_txt
         assert "all_of" in prompt_txt
         assert "for_minutes" in prompt_txt
+    assert "all_of" in brief and "for_minutes" in brief and "recheck_at" in brief
     assert "do not wake you at start/end" in get_intraday_instruction_prose(
         include_calendar_events=True
     )

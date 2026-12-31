@@ -349,16 +349,16 @@ async def test_calendar_entity_brief_commit_and_day_notes_integration(
     assert res["committed"] == {"added": 1, "updated": 0, "deleted": 0}
     assert res["triggered_reeval"] is True
 
-    # Confirm the immediately triggered intraday revision received structured `calendar_events`
-    intraday_prompts = [
+    # Confirm the immediately triggered single-call replan received structured `calendar_events`
+    plan_prompts = [
         instr
         for tname, instr in captured_prompts
-        if tname == "hvac_butler_intraday_revision"
+        if tname == "hvac_butler_nightly_plan"
     ]
-    assert len(intraday_prompts) == 1
-    assert "Guest staying overnight" in intraday_prompts[0]
-    assert '"calendar_events"' in intraday_prompts[0]
-    assert "Calendar Events" in intraday_prompts[0]
+    assert len(plan_prompts) == 1
+    assert "Guest staying overnight" in plan_prompts[0]
+    assert '"calendar_events"' in plan_prompts[0]
+    assert "Calendar Events" in plan_prompts[0]
 
     # Confirm calendar entity now reflects the active event
     cal_state_after = hass.states.get("calendar.hvac_butler_notes")
@@ -656,10 +656,11 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
     assert res_shorten["triggered_reeval"] is True
     assert [t[0] for t in captured_tasks] == [
         "hvac_butler_nightly_plan",
-        "hvac_butler_intraday_revision",
     ]
-    # Nightly re-plan should NOT include the now-ended Movie Night
-    assert "Movie Night" not in captured_tasks[0][1]
+    # Single-call replan sees Movie Night in recently_ended_events (not active calendar_events)
+    assert '"calendar_events"' not in captured_tasks[0][1]
+    assert '"recently_ended_events"' in captured_tasks[0][1]
+    assert "Movie Night" in captured_tasks[0][1]
 
     # 2. Call Butler briefing still sees the recently ended Movie Night (since yesterday's 21:00 plan)
     captured_tasks.clear()
@@ -670,7 +671,7 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
     assert captured_tasks[0][0] == "hvac_butler_briefing"
     assert "Movie Night" in captured_tasks[0][1]
 
-    # 3. Deleting Movie Night via Call Butler also triggers re-plan then immediate intraday reconciliation
+    # 3. Deleting Movie Night via Call Butler triggers a single live-aware replan with deleted trigger
     captured_tasks.clear()
     res_delete = await coordinator.async_commit_briefing(
         [{"role": "user", "content": "Delete Movie Night."}],
@@ -682,9 +683,8 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
     assert res_delete["triggered_reeval"] is True
     assert [t[0] for t in captured_tasks] == [
         "hvac_butler_nightly_plan",
-        "hvac_butler_intraday_revision",
     ]
-    assert '"phase": "deleted"' in captured_tasks[1][1]
+    assert '"phase":"deleted"' in captured_tasks[0][1]
 
     # 4. Adding and deleting a far-future event (next week) does NOT trigger re-plan
     captured_tasks.clear()
@@ -730,9 +730,8 @@ async def test_briefing_early_end_and_delete_trigger_replan_and_reconcile(
 
     assert [t[0] for t in captured_tasks] == [
         "hvac_butler_nightly_plan",
-        "hvac_butler_intraday_revision",
     ]
-    assert '"phase": "deleted"' in captured_tasks[1][1]
+    assert '"phase":"deleted"' in captured_tasks[0][1]
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

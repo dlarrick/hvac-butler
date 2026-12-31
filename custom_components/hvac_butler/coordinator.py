@@ -64,7 +64,7 @@ from .briefing_service import (
 from .briefing_service import (
     build_briefing_inventory as _build_briefing_inventory_impl,
 )
-from .butler_llm_api import ButlerLookupAPI
+from .butler_llm_api import ButlerLookupAPI, entity_exists
 from .calendar_store import ButlerCalendarEvent, ButlerCalendarStore
 from .const import (
     ADVISOR_CHECKIN_NOTIFICATION_ID,
@@ -105,11 +105,13 @@ from .const import (
     HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
     INTRADAY_COOLDOWN_PERIOD,
     INVALID_ENTITY_STATES,
+    MAX_REFERENCED_ENTITIES,
     MIN_DEADBAND_F,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
     NIGHTLY_PLAN_MINUTE,
     PLAN_MAX_AGE,
+    PLANNED_RECOVERY_GRACE_MINUTES,
     STARTUP_WATCH_MAX_WAIT,
     STARTUP_WATCH_SETTLE_DELAY,
     TIMER_COALESCE_WINDOW_SECONDS,
@@ -117,13 +119,14 @@ from .const import (
     ButlerStatus,
     CalendarBoundaryPhase,
     JournalKind,
+    RetryKind,
     TriggerType,
     WatchWakeReason,
     is_hvac_fusion_installed,
 )
 from .external_calendars import ExternalCalendarStore, get_own_calendar_entity_ids
 from .guardrails import GuardrailConfig
-from .health_monitor import HealthMonitor
+from .health_monitor import HealthMonitor, extract_entity_ids_from_texts
 from .journal import HvacButlerJournal
 from .notebook_store import ButlerNotebookStore
 from .planner_runner import (
@@ -264,7 +267,11 @@ class HvacButlerCoordinator:
         self._unsub_listeners: list[Callable[[], None]] = []
         self._deferred_cancels: dict[str, Callable[[], None]] = {}
         self._last_wake_watch_by_space: dict[str, SpaceWatch] = {}
+        self._last_wake_event_seq_by_space: dict[str, int | None] = {}
         self._last_intraday_by_space: dict[str, datetime] = {}
+        self._causal_seq: int = 0
+        self._last_causal_event: tuple[Event, int] | None = None
+        self._last_ai_prompt_seq_by_space: dict[str, int] = {}
         self._last_ai_fingerprint_by_space: dict[str, dict[str, Any]] = {}
         self._baseline_schedule_fingerprints: dict[str, tuple[Any, ...]] = {}
         self._pending_baseline_fingerprints: dict[str, tuple[Any, ...]] = {}
@@ -323,6 +330,7 @@ class HvacButlerCoordinator:
             get_alarm_state=self._get_current_alarm_state,
             get_alarm_last_changed=self._get_current_alarm_last_changed,
             on_watch_persisted=self._handle_watch_persisted,
+            next_causal_seq=self._next_causal_seq,
         )
         self._calendar_scan_lock = asyncio.Lock()
         self._startup_scan_cancel: Callable[[], None] | None = None
@@ -799,7 +807,7 @@ class HvacButlerCoordinator:
         trigger_event: dict[str, Any],
         weather_recovered: bool = False,
     ) -> None:
-        """Re-run the macro-planner to refresh the Plan, then immediately reconcile live intraday state."""
+        """Re-run the live-aware macro-planner in a single call with trigger & active context."""
         async with self._planning_lock:
             if self._unloaded:
                 return
@@ -807,14 +815,11 @@ class HvacButlerCoordinator:
                 return
             if weather_recovered:
                 self._disarm_weather_recovery_listener()
-            ran = await self._async_run_nightly_plan_locked(
-                manual=False, weather_recovered=weather_recovered
+            await self._async_run_nightly_plan_locked(
+                manual=False,
+                weather_recovered=weather_recovered,
+                trigger_event=trigger_event,
             )
-            if ran and not self._unloaded:
-                await self._async_run_intraday_revision_locked(
-                    trigger_event=trigger_event,
-                    bypass_cooldown=True,
-                )
 
     async def async_delete_calendar_event(
         self,
@@ -1275,6 +1280,81 @@ class HvacButlerCoordinator:
         lc = alarm_st.last_changed
         return lc.astimezone(UTC) if lc.tzinfo is not None else lc.replace(tzinfo=UTC)
 
+    def _get_current_alarm_context(
+        self, now_utc: datetime | None = None
+    ) -> dict[str, Any] | None:
+        """Return compact `{entity_id, state, for_minutes}` for the configured alarm entity."""
+        alarm_eid = str(self.config.get(CONF_ALARM_ENTITY) or "").strip()
+        if not alarm_eid:
+            return None
+        state_val = self._get_current_alarm_state()
+        if state_val is None:
+            return None
+        ctx: dict[str, Any] = {
+            "entity_id": alarm_eid,
+            "state": state_val,
+        }
+        lc = self._get_current_alarm_last_changed()
+        if lc is not None:
+            ref_utc = now_utc or datetime.now(UTC)
+            ctx["for_minutes"] = max(0, int((ref_utc - lc).total_seconds() // 60))
+        return ctx
+
+    def _collect_referenced_entities(
+        self,
+        texts: list[str],
+        *,
+        exclude_ids: set[str],
+        now_utc: datetime,
+    ) -> dict[str, dict[str, Any]]:
+        """Auto-inline compact live states for enabled HA entities cited in active notes/events."""
+        candidates = extract_entity_ids_from_texts(texts)
+        if not candidates:
+            return {}
+        excluded = {e.strip().lower() for e in exclude_ids if e}
+        # Never inline configured external calendars (triaged into calendar_events)
+        excluded.update(c.lower() for c in self.configured_calendars)
+        alarm_eid = str(self.config.get(CONF_ALARM_ENTITY) or "").strip().lower()
+        if alarm_eid:
+            excluded.add(alarm_eid)
+        excluded.update(w.lower() for w in self.configured_weather_entities)
+        for space_conf in self.spaces:
+            for key in (
+                CONF_CLIMATE_ENTITY,
+                CONF_OCCUPIED_SCHEDULE,
+                CONF_UNOCCUPIED_SCHEDULE,
+            ):
+                val = str(space_conf.get(key) or "").strip().lower()
+                if val:
+                    excluded.add(val)
+        excluded.update(s.lower() for s in self.butler_schedules.values() if s)
+
+        result: dict[str, dict[str, Any]] = {}
+        for eid in candidates:
+            if len(result) >= MAX_REFERENCED_ENTITIES:
+                break
+            norm = eid.lower()
+            if norm in excluded:
+                continue
+            domain = norm.split(".", 1)[0]
+            if domain in ("calendar", "schedule", "climate"):
+                continue
+            if not entity_exists(self.hass, norm):
+                continue
+            st = self.hass.states.get(norm)
+            if st is None:
+                continue
+            entry: dict[str, Any] = {"state": str(st.state)}
+            if st.last_changed is not None:
+                lc = (
+                    st.last_changed.astimezone(UTC)
+                    if st.last_changed.tzinfo is not None
+                    else st.last_changed.replace(tzinfo=UTC)
+                )
+                entry["for_minutes"] = max(0, int((now_utc - lc).total_seconds() // 60))
+            result[norm] = entry
+        return result
+
     def _get_spaces_by_id(self) -> dict[str, dict[str, Any]]:
         """Return configured spaces mapped by derived canonical space_id."""
         result: dict[str, dict[str, Any]] = {}
@@ -1522,32 +1602,69 @@ class HvacButlerCoordinator:
         blocks: list[ScheduleBlock],
         now_utc: datetime,
     ) -> float | None:
-        """Signed °F deviation of indoor_temp outside the active block's setpoint band."""
+        """Signed °F deviation of indoor_temp outside the active block's setpoint band.
+
+        Applies a planned-recovery grace (`PLANNED_RECOVERY_GRACE_MINUTES`) after a
+        scheduled setpoint step-up (heat) or step-down (cool) so normal morning warm-ups
+        do not falsely trip `TEMP_DRIFT_INDOOR_F`, while real failures below the prior
+        block's floor (or persisting past the grace window) still register.
+        """
         if indoor_temp is None or not blocks:
             return None
         local_dt = dt_util.as_local(now_utc)
         now_min = local_dt.hour * 60 + local_dt.minute
-        active = next(
-            (b for b in blocks if b.start_min <= now_min < b.end_min),
-            None,
-        )
-        if active is None:
+        active_idx: int | None = None
+        for idx, blk in enumerate(blocks):
+            if blk.start_min <= now_min < blk.end_min:
+                active_idx = idx
+                break
+        if active_idx is None:
             return None
+        active = blocks[active_idx]
         if active.hvac_mode == HVACMode.OFF:
             return 0.0
+
+        heat_floor = active.heat_to
+        cool_ceil = active.cool_to
+        elapsed_in_block = now_min - active.start_min
+        if active_idx > 0 and elapsed_in_block < PLANNED_RECOVERY_GRACE_MINUTES:
+            prev = blocks[active_idx - 1]
+            if active.hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL) and (
+                heat_floor is not None
+            ):
+                if prev.hvac_mode == HVACMode.OFF:
+                    heat_floor = None
+                elif (
+                    prev.hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL)
+                    and prev.heat_to is not None
+                    and prev.heat_to < heat_floor
+                ):
+                    heat_floor = prev.heat_to
+            if active.hvac_mode in (HVACMode.COOL, HVACMode.HEAT_COOL) and (
+                cool_ceil is not None
+            ):
+                if prev.hvac_mode == HVACMode.OFF:
+                    cool_ceil = None
+                elif (
+                    prev.hvac_mode in (HVACMode.COOL, HVACMode.HEAT_COOL)
+                    and prev.cool_to is not None
+                    and prev.cool_to > cool_ceil
+                ):
+                    cool_ceil = prev.cool_to
+
         temp = float(indoor_temp)
         if (
             active.hvac_mode in (HVACMode.HEAT, HVACMode.HEAT_COOL)
-            and active.heat_to is not None
-            and temp < active.heat_to
+            and heat_floor is not None
+            and temp < heat_floor
         ):
-            return round(temp - active.heat_to, 2)
+            return round(temp - heat_floor, 2)
         if (
             active.hvac_mode in (HVACMode.COOL, HVACMode.HEAT_COOL)
-            and active.cool_to is not None
-            and temp > active.cool_to
+            and cool_ceil is not None
+            and temp > cool_ceil
         ):
-            return round(temp - active.cool_to, 2)
+            return round(temp - cool_ceil, 2)
         return 0.0
 
     @staticmethod
@@ -1661,6 +1778,9 @@ class HvacButlerCoordinator:
             "from": old_val,
             "to": new_val,
         }
+        # Reserve this HA Event's causal sequence before eager task execution so sibling
+        # state-change listeners on the exact same Event share the same causal sequence.
+        self._next_causal_seq(event)
         self._spawn_task(
             self.async_run_intraday_revision(
                 trigger_event=trigger, bypass_cooldown=True
@@ -1864,11 +1984,46 @@ class HvacButlerCoordinator:
 
         trigger = wake_event.to_trigger_dict()
         self._last_wake_watch_by_space[s_id] = wake_event.watch
+        self._last_wake_event_seq_by_space[s_id] = wake_event.event_seq
         self._spawn_task(
             self._async_dispatch_watch_intraday(
-                s_id, trigger=trigger, bypass_cooldown=bypass
+                s_id,
+                trigger=trigger,
+                bypass_cooldown=bypass,
+                source_watch=wake_event.watch,
+                event_seq=wake_event.event_seq,
             )
         )
+
+    def _next_causal_seq(self, event: Event | None = None) -> int:
+        """Advance and return a monotonic causal sequence (shared across listeners of one Event)."""
+        if event is not None:
+            if (
+                self._last_causal_event is not None
+                and self._last_causal_event[0] is event
+            ):
+                return self._last_causal_event[1]
+            self._causal_seq += 1
+            self._last_causal_event = (event, self._causal_seq)
+            return self._causal_seq
+        self._causal_seq += 1
+        return self._causal_seq
+
+    def _is_watch_wake_superseded(
+        self,
+        space_id: str,
+        source_watch: SpaceWatch | None,
+        event_seq: int | None,
+    ) -> bool:
+        """Return True only if a newer AI run read its prompt AFTER the trigger and replaced the watch."""
+        if source_watch is None:
+            return False
+        if self.watch_manager.get_space_watch(space_id) is source_watch:
+            return False
+        last_prompt_seq = self._last_ai_prompt_seq_by_space.get(space_id)
+        if last_prompt_seq is None or event_seq is None:
+            return False
+        return last_prompt_seq > event_seq
 
     @callback
     def _schedule_deferred_watch_dispatch(
@@ -1878,6 +2033,7 @@ class HvacButlerCoordinator:
         delay_seconds: float,
         *,
         source_watch: SpaceWatch | None = None,
+        event_seq: int | None = None,
     ) -> None:
         """Defer an already-fired watch wake whose queued run hit cooldown inside _planning_lock."""
         if self._unloaded:
@@ -1891,9 +2047,16 @@ class HvacButlerCoordinator:
             _sid: str = space_id,
             _trig: dict[str, Any] = trigger,
             _src_watch: SpaceWatch | None = source_watch,
+            _ev_seq: int | None = event_seq,
         ) -> None:
             self._deferred_cancels.pop(_sid, None)
             if self._unloaded:
+                return
+            if self._is_watch_wake_superseded(_sid, _src_watch, _ev_seq):
+                _LOGGER.debug(
+                    "Skipping superseded deferred watch dispatch for %s",
+                    _sid,
+                )
                 return
             if (
                 _src_watch is not None
@@ -1906,7 +2069,11 @@ class HvacButlerCoordinator:
                 return
             self._spawn_task(
                 self._async_dispatch_watch_intraday(
-                    _sid, trigger=_trig, bypass_cooldown=False
+                    _sid,
+                    trigger=_trig,
+                    bypass_cooldown=False,
+                    source_watch=_src_watch,
+                    event_seq=_ev_seq,
                 )
             )
 
@@ -1915,7 +2082,13 @@ class HvacButlerCoordinator:
         )
 
     async def _async_dispatch_watch_intraday(
-        self, space_id: str, *, trigger: dict[str, Any], bypass_cooldown: bool
+        self,
+        space_id: str,
+        *,
+        trigger: dict[str, Any],
+        bypass_cooldown: bool,
+        source_watch: SpaceWatch | None = None,
+        event_seq: int | None = None,
     ) -> None:
         """Run watch-triggered intraday revision and guarantee the space stays armed."""
         try:
@@ -1923,6 +2096,11 @@ class HvacButlerCoordinator:
                 trigger_event=trigger,
                 target_space_ids=[space_id],
                 bypass_cooldown=bypass_cooldown,
+                expected_watch=(
+                    (space_id, source_watch, event_seq)
+                    if source_watch is not None
+                    else None
+                ),
             )
         finally:
             if not self._unloaded and space_id not in self._deferred_cancels:
@@ -1948,7 +2126,6 @@ class HvacButlerCoordinator:
                 now_local = dt_util.now()
                 now_utc = dt_util.as_utc(now_local)
                 current_day = DAYS_OF_WEEK[now_local.weekday()]
-                tomorrow_day = DAYS_OF_WEEK[(now_local.weekday() + 1) % 7]
                 butler_eid = self.butler_schedules.get(s_id)
                 butler_week = (
                     await async_read_schedule(self.hass, butler_eid)
@@ -1958,10 +2135,6 @@ class HvacButlerCoordinator:
                 if self._unloaded:
                     return
                 today_blocks = butler_week.get(current_day, [])
-                tomorrow_blocks = butler_week.get(tomorrow_day, [])
-                next_bnd_utc = self._next_schedule_boundary_utc(
-                    today_blocks, now_local, tomorrow_blocks=tomorrow_blocks
-                )
 
                 climate_eid = str(space_conf.get(CONF_CLIMATE_ENTITY) or "").strip()
                 curr_temp, _preset, _modes, _locked = (
@@ -2017,7 +2190,7 @@ class HvacButlerCoordinator:
                         s_id,
                     )
                     self.watch_manager.renew_safety_lease(
-                        s_id, next_boundary_utc=next_bnd_utc, now_utc=datetime.now(UTC)
+                        s_id, next_boundary_utc=None, now_utc=datetime.now(UTC)
                     )
                     return
 
@@ -2187,6 +2360,7 @@ class HvacButlerCoordinator:
                             fallback_err,
                         )
                         if attempt < len(AI_RETRY_DELAYS_SECONDS):
+                            self.telemetry.record_retry(RetryKind.ERROR)
                             await asyncio.sleep(AI_RETRY_DELAYS_SECONDS[attempt])
                         continue
                 else:
@@ -2199,6 +2373,7 @@ class HvacButlerCoordinator:
                         err,
                     )
                     if attempt < len(AI_RETRY_DELAYS_SECONDS):
+                        self.telemetry.record_retry(RetryKind.ERROR)
                         await asyncio.sleep(AI_RETRY_DELAYS_SECONDS[attempt])
                     continue
             try:
@@ -2214,10 +2389,13 @@ class HvacButlerCoordinator:
                     total_attempts,
                     err,
                 )
+                if attempt < total_attempts - 1:
+                    self.telemetry.record_retry(RetryKind.PARSE)
             else:
                 if validator is not None:
                     validation_errors = validator(parsed)
                     if validation_errors and attempt < total_attempts - 1:
+                        self.telemetry.record_retry(RetryKind.VALIDATION)
                         _LOGGER.warning(
                             "AI task '%s' attempt %d/%d emitted invalid field value(s); retrying: %s",
                             task_name,
@@ -2342,7 +2520,11 @@ class HvacButlerCoordinator:
         return rooms_all, overrides_clean, valid_ids, standby_ids
 
     async def async_run_nightly_plan(
-        self, *, manual: bool = False, weather_recovered: bool = False
+        self,
+        *,
+        manual: bool = False,
+        weather_recovered: bool = False,
+        trigger_event: dict[str, Any] | None = None,
     ) -> bool:
         """Run the 21:00 Nightly Macro-Planner across all configured spaces."""
         async with self._planning_lock:
@@ -2352,17 +2534,24 @@ class HvacButlerCoordinator:
                 return False
             self._disarm_weather_recovery_listener()
             return await self._async_run_nightly_plan_locked(
-                manual=manual, weather_recovered=weather_recovered
+                manual=manual,
+                weather_recovered=weather_recovered,
+                trigger_event=trigger_event,
             )
 
     async def _async_run_nightly_plan_locked(
-        self, *, manual: bool = False, weather_recovered: bool = False
+        self,
+        *,
+        manual: bool = False,
+        weather_recovered: bool = False,
+        trigger_event: dict[str, Any] | None = None,
     ) -> bool:
         """Execute the serialized Nightly Macro-Planner body."""
         return await _run_nightly_plan_locked_impl(
             self,
             manual=manual,
             weather_recovered=weather_recovered,
+            trigger_event=trigger_event,
             derive_space_fn=derive_space_id_and_name,
             ensure_schedule_fn=async_ensure_butler_schedule,
             read_schedule_fn=async_read_schedule,
@@ -2376,11 +2565,20 @@ class HvacButlerCoordinator:
         trigger_event: dict[str, Any],
         target_space_ids: list[str] | None = None,
         bypass_cooldown: bool = False,
+        expected_watch: tuple[str, SpaceWatch, int | None] | None = None,
     ) -> bool:
         """Run event-driven Intraday Plan-Revision for affected space(s) under planning lock."""
         async with self._planning_lock:
             if self._unloaded:
                 return False
+            if expected_watch is not None:
+                exp_sid, exp_w, exp_ev_seq = expected_watch
+                if self._is_watch_wake_superseded(exp_sid, exp_w, exp_ev_seq):
+                    _LOGGER.debug(
+                        "Skipping superseded watch intraday dispatch for %s",
+                        exp_sid,
+                    )
+                    return True
             return await self._async_run_intraday_revision_locked(
                 trigger_event=trigger_event,
                 target_space_ids=target_space_ids,

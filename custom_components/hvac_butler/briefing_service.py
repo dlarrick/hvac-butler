@@ -29,6 +29,7 @@ from .const import (
     HVAC_FUSION_SERVICE_SET_ROOM_OVERRIDE,
     MODE_OCCUPIED,
     NIGHTLY_PLAN_HOUR,
+    QUESTIONS_CALENDAR_WINDOW_DAYS,
     QUESTIONS_NOTIFICATION_ID,
     AlmanacActor,
     BriefingEntityCategory,
@@ -62,8 +63,14 @@ def build_briefing_inventory(
     coordinator: HvacButlerCoordinator,
     *,
     derive_space_fn: Callable[[HomeAssistant, str], tuple[str, str]],
+    include_presence_sensors: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Build fresh space summaries and uniform live entity inventory for Call Butler."""
+    """Build fresh space summaries and core live entity inventory for Call Butler.
+
+    By default omits per-space presence sensors from `configured_entities` since Call
+    Butler has read-only HA lookup tools (`search__search`, `homeassistant__render_template`)
+    to inspect any sensor on demand.
+    """
     spaces_info: list[dict[str, Any]] = []
     entities: list[dict[str, Any]] = []
 
@@ -162,10 +169,11 @@ def build_briefing_inventory(
                 space_info["temp_confidence_range"] = temp_range
         spaces_info.append(space_info)
         _append_entity(climate_eid, BriefingEntityCategory.CLIMATE, space_id)
-        for sensor_eid in space_conf.get(CONF_PRESENCE_SENSORS) or []:
-            s_eid = str(sensor_eid or "").strip()
-            if s_eid:
-                _append_entity(s_eid, BriefingEntityCategory.PRESENCE, space_id)
+        if include_presence_sensors:
+            for sensor_eid in space_conf.get(CONF_PRESENCE_SENSORS) or []:
+                s_eid = str(sensor_eid or "").strip()
+                if s_eid:
+                    _append_entity(s_eid, BriefingEntityCategory.PRESENCE, space_id)
 
     return spaces_info, entities
 
@@ -324,13 +332,21 @@ async def async_brief_butler(
     """Run one conversational briefing turn via ai_task.generate_data."""
     now_local = (now_local_fn or dt_util.now)()
     today_day = DAYS_OF_WEEK[now_local.weekday()]
+    is_questions_mode = mode == BriefingMode.QUESTIONS
     spaces_info, entities = coordinator._build_briefing_inventory()
+    prompt_spaces = (
+        [{"space_id": s["space_id"], "name": s["name"]} for s in spaces_info]
+        if is_questions_mode
+        else spaces_info
+    )
+    prompt_entities = [] if is_questions_mode else entities
 
     plan_period_start = coordinator._get_plan_period_start(now_local)
+    upcoming_days = QUESTIONS_CALENDAR_WINDOW_DAYS if is_questions_mode else 31
     upcoming = [
         ev.to_prompt_dict()
         for ev in coordinator.calendar_store.get_upcoming_events(
-            plan_period_start, days=31
+            plan_period_start, days=upcoming_days
         )
     ]
     standing_notes = [n.to_prompt_dict() for n in coordinator.notebook_store.notes]
@@ -349,8 +365,8 @@ async def async_brief_butler(
     prompt_kwargs: dict[str, Any] = {
         "now_iso": now_local.isoformat(),
         "today_day": today_day,
-        "spaces": spaces_info,
-        "entities": entities,
+        "spaces": prompt_spaces,
+        "entities": prompt_entities,
         "guardrails": coordinator.guardrails,
         "standing_notes": standing_notes,
         "upcoming_events": upcoming,
@@ -1080,7 +1096,15 @@ async def async_scan_external_calendars(
                             item["existing_butler_note"] = b_ev.to_prompt_dict()
                 triage_payload.append(item)
 
-            spaces_info, _entities = coordinator._build_briefing_inventory()
+            raw_spaces_info, _entities = coordinator._build_briefing_inventory()
+            spaces_info = [
+                {
+                    "space_id": s["space_id"],
+                    "name": s["name"],
+                    "default_mode": s.get("default_mode", MODE_OCCUPIED),
+                }
+                for s in raw_spaces_info
+            ]
             standing_notes = [
                 n.to_prompt_dict() for n in coordinator.notebook_store.notes
             ]

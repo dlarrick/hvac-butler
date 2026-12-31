@@ -42,11 +42,12 @@ Review every entry across `notebook`, `almanac.entries`, and `calendar_events` a
 ### 4. Prompt & Tool Telemetry Meta-Analysis (`telemetry` in Snapshot)
 Lead with `telemetry.season_90d` (the 90-day seasonal aggregate so deep-season heating/cooling patterns aren't hidden by recent shoulder weeks), using the top-level `telemetry.by_context` and `telemetry.tool_calls` (recent 30-day window) to verify recent tweaks or an initial post-setup check-in:
 1. **Frequently requested tools/targets (`telemetry.tool_calls`):**
-   - If runtime (`nightly` / `intraday:*`) repeatedly calls `homeassistant__render_template` or `search__search` on a specific unconfigured entity (e.g., a reading lamp or door sensor), propose promoting it into that space's `presence_sensors` (via `hvac_butler__update_space_config`) or recording its exact `entity_id` in a crisp Notebook note so watches don't have to rediscover it.
+   - If runtime (`nightly` / `intraday:*`) repeatedly calls `homeassistant__render_template` or `search__search` on a specific unconfigured entity (e.g., a reading lamp or door sensor), propose promoting it into that space's `presence_sensors` (via `hvac_butler__update_space_config`) or recording its exact `entity_id` in a crisp Notebook note or calendar event so runtime agents automatically inline its live state without extra tool round-trips.
    - If `call_butler:general` repeatedly pulls a specific Almanac slug via `get_almanac_entries`, check whether a 1-line summary belongs in Notebook.
    - If an Almanac entry is never pulled and never needed by runtime, that's healthy—confirm it stays out of Notebook.
-2. **High no-op wake rates (`telemetry.by_context["intraday:*"].noop_rate`):**
+2. **High no-op wake rates & retries (`telemetry.by_context["intraday:*"].noop_rate`, `retries`):**
    - High `noop_rate` (e.g., `> 0.70` with many runs) on `intraday:watch_triggered` indicates overly twitchy presence sensors, missing duration/debounce guidance (e.g., `for_minutes`), or noisy single-sensor triggers. Cross-check `recent_journal` and `get_presence_history` to recommend sensor cleanup (`update_space_config`, preserving kept sensors) or a tighter Notebook watch hint.
+   - Elevated `retries` (`retry_breakdown.validation` or `parse`) indicate the configured `ai_task` model is struggling with JSON or watch-trigger constraints (consider raising thinking level or switching to a stronger model).
 3. **Prompt section sizes (`avg_section_chars`):**
    - Flag if inline `house` + `<space>` Notebook notes (excluding `playbook` entries, which are only injected when relevant) have grown bloated—aim for crisp, scannable active-season bullets (roughly `~1,500 chars` as a soft guideline, without over-pruning legitimate tactical rules)—or if `almanac_index` summaries have gotten wordy.
 

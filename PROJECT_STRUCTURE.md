@@ -101,6 +101,7 @@ hvac-butler/
     ├── test_prompts.py                 # Forecast condensation, nightly/intraday/briefing prompt & watch contract tests
     ├── test_schedule_utils.py          # Time parsing, slicing, merging, 7-day payload tests
     ├── test_telemetry_and_hygiene.py   # Prefix caching, matches_plan trimming, BriefingMode & rolling telemetry tests
+    ├── test_token_economy_scenarios.py # Wake & token-economy scenarios (silent lease renewal, alarm echoes, single-call replan, entity mining, retries)
     ├── test_watch_engine.py            # Pure-Python dual-axis certainty, watch triggers, capabilities & validation tests
     ├── test_watch_manager.py           # WatchManager hygiene, on-demand Area watches, anti-spam & baseline edit tests
     └── test_weather_resilience.py      # Weather failover, anti-hallucination, recovery re-plan, degraded temp & Repair Issue tests

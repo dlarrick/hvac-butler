@@ -207,7 +207,14 @@ async def test_journal_keyframed_short_term_memory_and_cap_fallback(
             "kind": "plan",
             "trigger": {"type": "scheduled_plan", "label": "Plan"},
             "weather_snapshot": {
-                "current": {"temperature": 32.0, "condition": "rainy"}
+                "current": {"temperature": 32.0, "condition": "rainy"},
+                "periods": {
+                    "morning": {
+                        "temp_min": 30.0,
+                        "temp_max": 36.0,
+                        "conditions": ["rainy"],
+                    }
+                },
             },
             "spaces": {
                 "first_floor": {"changed": False, "summary": "Today plan"},
@@ -250,7 +257,8 @@ async def test_journal_keyframed_short_term_memory_and_cap_fallback(
     )
     assert len(mem) == 3
     assert mem[0]["kind"] == "plan"
-    assert mem[0]["weather_snapshot"]["current"]["condition"] == "rainy"
+    assert mem[0]["weather_snapshot"]["periods"]["morning"]["conditions"] == ["rainy"]
+    assert "current" not in mem[0]["weather_snapshot"]
     assert mem[0]["spaces"]["first_floor"]["summary"] == "Today plan"
     assert "loft" in mem[1]["spaces"]
     assert "weather_snapshot" not in mem[1]

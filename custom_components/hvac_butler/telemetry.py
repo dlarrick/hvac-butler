@@ -31,6 +31,7 @@ from .const import (
     TOOL_GET_SETUP_HELP,
     TOOL_RENDER_TEMPLATE,
     TOOL_SEARCH,
+    RetryKind,
     TelemetryContext,
 )
 from .store_utils import JsonStoreBase
@@ -98,12 +99,12 @@ def extract_tool_targets(tool_name: str, tool_args: dict[str, Any]) -> list[str]
 
 
 def measure_prompt_sections(prompt: str, payload: dict[str, Any]) -> dict[str, int]:
-    """Measure character sizes of major prompt sections (matching indent=2 prompt JSON)."""
+    """Measure character sizes of major prompt sections (matching compact prompt JSON)."""
 
     def _jlen(obj: Any) -> int:
         if not obj:
             return 0
-        return len(json.dumps(obj, indent=2))
+        return len(json.dumps(obj, separators=(",", ":")))
 
     notebook_chars = _jlen(payload.get("house_notes")) + _jlen(
         payload.get("standing_notes")
@@ -175,6 +176,7 @@ class ButlerTelemetryStore(JsonStoreBase):
         self._days: dict[str, dict[str, Any]] = {}
 
     def _load_from_data(self, data: dict[str, Any] | None) -> None:
+        buffered = dict(self._days)
         if isinstance(data, dict) and isinstance(data.get("days"), dict):
             self._days = {
                 str(k): dict(v)
@@ -183,6 +185,39 @@ class ButlerTelemetryStore(JsonStoreBase):
             }
         else:
             self._days = {}
+        # Merge any in-memory counts recorded before initial disk load
+        for day_key, buf_bucket in buffered.items():
+            dst = self._days.setdefault(day_key, {"contexts": {}, "tools": {}})
+            for ctx, b_stats in (buf_bucket.get("contexts") or {}).items():
+                d_stats = dst["contexts"].setdefault(
+                    ctx,
+                    {
+                        "runs": 0,
+                        "changed": 0,
+                        "noop": 0,
+                        "tool_calls": 0,
+                        "validation_retries": 0,
+                        "parse_retries": 0,
+                        "error_retries": 0,
+                        "matches_plan_spaces": 0,
+                        "total_spaces": 0,
+                        "section_chars": {},
+                    },
+                )
+                for num_k in (
+                    "runs",
+                    "changed",
+                    "noop",
+                    "tool_calls",
+                    "validation_retries",
+                    "parse_retries",
+                    "error_retries",
+                    "matches_plan_spaces",
+                    "total_spaces",
+                ):
+                    d_stats[num_k] = int(d_stats.get(num_k, 0)) + int(
+                        b_stats.get(num_k, 0)
+                    )
         self._prune(datetime.now(UTC))
 
     def _dump_to_data(self) -> dict[str, Any]:
@@ -224,6 +259,9 @@ class ButlerTelemetryStore(JsonStoreBase):
                 "changed": 0,
                 "noop": 0,
                 "tool_calls": 0,
+                "validation_retries": 0,
+                "parse_retries": 0,
+                "error_retries": 0,
                 "matches_plan_spaces": 0,
                 "total_spaces": 0,
                 "section_chars": {},
@@ -249,6 +287,37 @@ class ButlerTelemetryStore(JsonStoreBase):
             ):
                 target_counts[clean] = int(target_counts.get(clean, 0)) + 1
 
+    def record_retry(
+        self,
+        retry_kind: RetryKind,
+        *,
+        context: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Record an AI retry attempt in memory (persisted with the completed run)."""
+        ts = now_utc or datetime.now(UTC)
+        ctx = (
+            context or ACTIVE_TELEMETRY_CONTEXT.get() or TelemetryContext.UNKNOWN.value
+        )
+        bucket = self._day_bucket(ts)
+        ctx_stats = bucket["contexts"].setdefault(
+            ctx,
+            {
+                "runs": 0,
+                "changed": 0,
+                "noop": 0,
+                "tool_calls": 0,
+                "validation_retries": 0,
+                "parse_retries": 0,
+                "error_retries": 0,
+                "matches_plan_spaces": 0,
+                "total_spaces": 0,
+                "section_chars": {},
+            },
+        )
+        key = f"{retry_kind.value}_retries"
+        ctx_stats[key] = int(ctx_stats.get(key, 0)) + 1
+
     async def async_record_run(
         self,
         context: str,
@@ -272,6 +341,9 @@ class ButlerTelemetryStore(JsonStoreBase):
                     "changed": 0,
                     "noop": 0,
                     "tool_calls": 0,
+                    "validation_retries": 0,
+                    "parse_retries": 0,
+                    "error_retries": 0,
                     "matches_plan_spaces": 0,
                     "total_spaces": 0,
                     "section_chars": {},
@@ -322,6 +394,9 @@ class ButlerTelemetryStore(JsonStoreBase):
                         "changed": 0,
                         "noop": 0,
                         "tool_calls": 0,
+                        "validation_retries": 0,
+                        "parse_retries": 0,
+                        "error_retries": 0,
                         "matches_plan_spaces": 0,
                         "total_spaces": 0,
                         "section_chars": {},
@@ -332,6 +407,9 @@ class ButlerTelemetryStore(JsonStoreBase):
                     "changed",
                     "noop",
                     "tool_calls",
+                    "validation_retries",
+                    "parse_retries",
+                    "error_retries",
                     "matches_plan_spaces",
                     "total_spaces",
                 ):
@@ -365,9 +443,24 @@ class ButlerTelemetryStore(JsonStoreBase):
             avg_sections = (
                 {k: round(v / runs) for k, v in sec_totals.items()} if runs > 0 else {}
             )
+            total_retries = (
+                acc["validation_retries"] + acc["parse_retries"] + acc["error_retries"]
+            )
             out_ctx: dict[str, Any] = {
                 "runs": runs,
                 "tool_calls": acc["tool_calls"],
+                "retries": total_retries,
+                **(
+                    {
+                        "retry_breakdown": {
+                            k: acc[f"{k}_retries"]
+                            for k in ("validation", "parse", "error")
+                            if acc[f"{k}_retries"] > 0
+                        }
+                    }
+                    if total_retries > 0
+                    else {}
+                ),
                 "avg_prompt_chars": avg_sections.get("total", 0),
                 "approx_avg_prompt_tokens": round(avg_sections.get("total", 0) / 4)
                 if runs > 0
